@@ -51,7 +51,12 @@ from .egress_failure import (
 )
 from .browser_environment import remote_cua_surface
 from .contract import AgentContract
-from .diagnostics import DiagnosticLocation, RepairOwner
+from .diagnostics import (
+    DiagnosticLocation,
+    RepairOwner,
+    UnfillableCallable,
+    unfillable_callables,
+)
 from .failure_reasons import (
     REASON_OWNERS,
     FailureReason,
@@ -945,9 +950,6 @@ _MISSING_MODULE_RE = re.compile(
     r"No module named ['\"]([\w.\-]+)['\"]"
     r"|Cannot find (?:module|package) ['\"]([@\w./\-]+)['\"]"
 )
-_UNFILLABLE_CALLABLE_RE = re.compile(
-    r"cannot satisfy required parameters of\s+['\"]([^'\"\n]+)['\"](?::\s*([^\n\"}\]]+))?"
-)
 
 
 def missing_module_names(detail: str) -> set[str]:
@@ -959,45 +961,24 @@ def missing_module_names(detail: str) -> set[str]:
     }
 
 
-def unfillable_callable_signatures(detail: str) -> set[str]:
-    """Signatures of callables whose required parameters the callback adapter cannot satisfy."""
-    trusted = detail.split("<untrusted_", 1)[0]
-    found: set[str] = set()
-    for target, params in _UNFILLABLE_CALLABLE_RE.findall(trusted):
-        target_name = target.strip()
-        if not target_name:
-            continue
-        cleaned_params = ", ".join(
-            part.strip().strip("'\"")
-            for part in (params or "").split(",")
-            if part.strip().strip("'\"")
-        )
-        found.add(f"{target_name}: {cleaned_params}" if cleaned_params else target_name)
-    return found
-
-
 def _unfillable_callable_has_alternative_ingress(
-    source: Path, authoring: Path, signatures: set[str]
+    source: Path, authoring: Path, failed_methods: frozenset[str]
 ) -> bool:
-    contract_path = authoring / "contract.json"
-    if not contract_path.is_file():
-        return True
+    from .chat_ingress_scan import has_alternative_ingress_for_unfillable_callable
+
     try:
         saved = AgentContract.model_validate_json(
-            contract_path.read_text(encoding="utf-8")
+            (authoring / "contract.json").read_text(encoding="utf-8")
         )
-    except (OSError, ValueError):
-        return True
-    from .runtime_repair import has_alternative_ingress_for_unfillable_callable
-
-    failed_methods = frozenset(
-        sig.split(":", 1)[0].strip() for sig in signatures if sig.split(":", 1)[0].strip()
-    )
-    try:
         return has_alternative_ingress_for_unfillable_callable(
             source, saved, failed_methods=failed_methods
         )
-    except (OSError, RuntimeError, ValueError):
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(
+            "runtime validation: could not check the source for another chat entry "
+            f"({type(exc).__name__}); the unfillable callable goes to repair",
+            flush=True,
+        )
         return True
 
 
@@ -5906,7 +5887,7 @@ async def _validate_and_repair(
         last_validation = 0.0
         last_drivable: dict[str, str | None] | None = None
         unresolved_modules: set[str] = set()
-        unresolved_unfillable_callables: set[str] = set()
+        unresolved_unfillable_callables: set[UnfillableCallable] = set()
         last_error: RuntimeValidationError | None = None
         ask_loop_headroom = MAX_QUESTIONS_PER_BUILD if policy.enabled else 0
         attempt = 0
@@ -6002,25 +5983,22 @@ async def _validate_and_repair(
                     )
                     raise
                 unresolved_modules |= missing_module_names(str(exc))
-                current_unfillable = unfillable_callable_signatures(str(exc))
-                for item in diagnostics:
-                    current_unfillable |= unfillable_callable_signatures(
-                        item.redacted_message
-                    )
-                if current_unfillable:
+                if current_unfillable := unfillable_callables(diagnostics):
                     if repeated := current_unfillable & unresolved_unfillable_callables:
                         print(
                             "runtime validation: a repair did not resolve the unfillable "
-                            f"callable parameters ({', '.join(sorted(repeated))}); not repairable",
+                            f"callable parameters ({', '.join(sorted(map(str, repeated)))}); not repairable",
                             flush=True,
                         )
                         raise
                     if not _unfillable_callable_has_alternative_ingress(
-                        source, authoring, current_unfillable
+                        source,
+                        authoring,
+                        frozenset(item.name for item in current_unfillable),
                     ):
                         print(
                             "runtime validation: callable has unfillable required parameters "
-                            f"({', '.join(sorted(current_unfillable))}) and no alternative "
+                            f"({', '.join(sorted(map(str, current_unfillable)))}) and no alternative "
                             "chat ingress exists; not repairable",
                             flush=True,
                         )

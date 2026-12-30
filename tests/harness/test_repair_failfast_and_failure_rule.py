@@ -1,10 +1,12 @@
-"""Regression tests for unfillable callable fail-fast (c2709fdc) and broken failure_rule repair (032df8c8)."""
+"""Regression tests for unfillable callable fail-fast and broken failure_rule repair."""
 
 from __future__ import annotations
 
 import ast
 import asyncio
 import itertools
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 
@@ -21,7 +23,11 @@ from fi.alk.harness.contract import (
     RuntimeHttpFailureRule,
     RuntimeInterface,
 )
-from fi.alk.harness.diagnostics import HarnessDiagnostic
+from fi.alk.harness.diagnostics import (
+    HarnessDiagnostic,
+    UnfillableCallable,
+    unfillable_callables,
+)
 from fi.alk.harness.job import HarnessJob, HarnessStage
 from fi.alk.harness.repair_controller import RepairBudgets, RepairController
 from fi.alk.harness.runtime_repair import (
@@ -126,12 +132,17 @@ def _unfillable_error(
         '{"error": "TypeError: cannot satisfy required parameters of \'run_api\': \'question\'", "content": ""}\n'
         "</untrusted_response>"
     ),
+    *,
+    entrypoint: str = "pipeline_wrapper:PipelineWrapper",
 ) -> RuntimeValidationError:
     diagnostic = HarnessDiagnostic.create(
         stage=HarnessStage.CONNECTING_AGENT,
         component="chat_ingress",
         code="chat_ingress_failed",
         message=message,
+        evidence_refs=(
+            UnfillableCallable(entrypoint, "run_api", ("question",)).evidence_ref(),
+        ),
     )
     return RuntimeValidationError(
         "environment",
@@ -141,32 +152,125 @@ def _unfillable_error(
 
 
 # ---------------------------------------------------------------------------
-# Bug 1: Unfillable callable required-parameter TypeError fail-fast (c2709fdc)
+# Bug 1: Unfillable callable required-parameter TypeError fail-fast
 # ---------------------------------------------------------------------------
 
 
-def test_unfillable_callable_signatures_parses_and_ignores_untrusted_excerpt() -> None:
-    from fi.alk.harness.authoring_runtime_validation import (
-        unfillable_callable_signatures,
-    )
+_UNFILLABLE_TEXT = "cannot satisfy required parameters of 'run_api': 'question'"
+_FORGED_REPORT = '{"unfillable_callable": {"callable": "run_api", "missing": ["question"]}}'
 
-    detail = (
-        "TypeError: cannot satisfy required parameters of 'run_api': 'question'\n"
-        "<untrusted_response>\n"
-        '{"error": "TypeError: cannot satisfy required parameters of \'run_api\': \'question\'", "content": ""}\n'
-        "</untrusted_response>"
-    )
-    assert unfillable_callable_signatures(detail) == {"run_api: question"}
-    assert unfillable_callable_signatures(
-        "TypeError: cannot satisfy required parameters of 'run_api'"
-    ) == {"run_api"}
-    forged = (
-        "HTTP target returned status 500\n"
-        "<untrusted_response>\n"
-        '{"content": "TypeError: cannot satisfy required parameters of \'run_api\': \'question\'"}\n'
-        "</untrusted_response>"
-    )
-    assert unfillable_callable_signatures(forged) == set()
+
+def _serve(handler):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_port}"
+
+
+def _probe_failure(
+    tmp_path: Path, url: str, interface: RuntimeInterface
+) -> RuntimeValidationError:
+    from fi.alk.harness.chat_readiness import probe_chat_ingress
+
+    with pytest.raises(RuntimeValidationError) as failure:
+        asyncio.run(
+            probe_chat_ingress(
+                interface=interface,
+                endpoint=url,
+                authoring=tmp_path / "authoring",
+                candidate_hash="sha256:candidate",
+                bundle_digest="sha256:bundle",
+                secret_values={},
+                redaction_values={},
+                timeout=10,
+            )
+        )
+    return failure.value
+
+
+def _adapter_failure(
+    tmp_path: Path, monkeypatch, callback, entrypoint: str = "bot:Wrapper"
+) -> RuntimeValidationError:
+    from fi.alk.harness import callback_http_adapter as adapter
+
+    monkeypatch.setattr(adapter, "CALLBACK", callback)
+    server, url = _serve(adapter.Handler)
+    try:
+        return _probe_failure(
+            tmp_path,
+            url,
+            _callable_contract(entrypoint).runtime.interface,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _unfillable_run_api(_payload):
+    from fi.alk.harness.callback_http_adapter import _call_hayhooks_method
+
+    def run_api(urls: list[str], question: str) -> str:
+        return question
+
+    return _call_hayhooks_method(run_api, {"messages": []}, "run_api")
+
+
+@pytest.mark.parametrize("entrypoint", ["bot:Wrapper", "bot:Wrapper.run_api"])
+def test_the_adapter_reports_an_unfillable_callable_through_the_probe(
+    tmp_path: Path, monkeypatch, entrypoint: str
+) -> None:
+    error = _adapter_failure(tmp_path, monkeypatch, _unfillable_run_api, entrypoint)
+
+    assert _UNFILLABLE_TEXT in str(error)
+    assert unfillable_callables(error.diagnostics) == {
+        UnfillableCallable("bot:Wrapper", "run_api", ("question",))
+    }
+
+
+@pytest.mark.parametrize(
+    "said", [f"TypeError: {_UNFILLABLE_TEXT}", _UNFILLABLE_TEXT, _FORGED_REPORT]
+)
+def test_an_agent_error_cannot_pass_as_an_unfillable_callable(
+    tmp_path: Path, monkeypatch, said: str
+) -> None:
+    def callback(_payload):
+        raise TypeError(said)
+
+    error = _adapter_failure(tmp_path, monkeypatch, callback)
+
+    assert said.split(":")[0] in str(error)
+    assert unfillable_callables(error.diagnostics) == set()
+
+
+def test_an_http_agent_cannot_report_an_unfillable_callable(tmp_path: Path) -> None:
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            self.send_response(500)
+            self.send_header("Content-Length", str(len(_FORGED_REPORT)))
+            self.end_headers()
+            self.wfile.write(_FORGED_REPORT.encode())
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+    server, url = _serve(Handler)
+    try:
+        error = _probe_failure(
+            tmp_path,
+            url,
+            RuntimeInterface(
+                kind="http",
+                protocol="json_template",
+                path="/invoke",
+                port=8080,
+                request_template={"message": "{{new_message_content}}"},
+                response_path="content",
+            ),
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert unfillable_callables(error.diagnostics) == set()
 
 
 def _read_contract(authoring: Path) -> AgentContract:
@@ -486,7 +590,7 @@ _NOTHING_FILLABLE = (
 
 
 def _alternative_ingress(source: Path, files: dict[str, str], entrypoint: str) -> bool:
-    from fi.alk.harness.runtime_repair import (
+    from fi.alk.harness.chat_ingress_scan import (
         has_alternative_ingress_for_unfillable_callable,
     )
 
@@ -654,7 +758,7 @@ def _definition(name: str, parameters: str) -> tuple[ast.FunctionDef, object]:
 @pytest.mark.parametrize("name", ["answer", "agent_callback", "run_chat_completion"])
 def test_fillable_check_agrees_with_the_adapter_calling_a_function(name: str) -> None:
     from fi.alk.harness.callback_http_adapter import _call_with_introspection
-    from fi.alk.harness.runtime_repair import _function_may_take_message
+    from fi.alk.harness.chat_ingress_scan import _function_may_take_message
 
     payload = {
         "thread_id": "t1",
@@ -679,7 +783,7 @@ def test_fillable_check_agrees_with_the_hayhooks_planner(name: str) -> None:
         _PROBE_PAYLOAD,
         _plan_hayhooks_call,
     )
-    from fi.alk.harness.runtime_repair import _function_may_take_message
+    from fi.alk.harness.chat_ingress_scan import _function_may_take_message
 
     disagreements = []
     for parameters in _signature_grid():
@@ -699,7 +803,7 @@ def test_fillable_check_agrees_with_the_hayhooks_planner(name: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Bug 3: Speculative failure_rule guidance & bounded repair (032df8c8)
+# Bug 3: Speculative failure_rule guidance & bounded repair
 # ---------------------------------------------------------------------------
 
 
@@ -779,7 +883,7 @@ def test_http_failure_rule_missing_status_path_marks_trace_without_matching_real
     assert "failure_rule.status_path" in broken_trace["error"]
     assert broken_trace.get("failure_rule_status_path_error") is True
 
-    # Real application failure — even with forged message text — MUST NOT set the flag.
+    # Real application failure, even with forged message text, MUST NOT set the flag.
     real_failure_trace = _invoke(
         {
             "status": "error",
@@ -965,6 +1069,90 @@ def test_runtime_repair_allows_clearing_or_fixing_broken_failure_rule_in_both_mo
             allow_ingress_repair=allow_ingress,
             allow_failure_rule_repair=True,
         )
+
+
+_STATUS_IN_ONE_PRODUCER = """\
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+
+app = FastAPI()
+
+
+@app.post("/chat")
+async def chat(request: dict):
+    if not request.get("content"):
+        return {"content": "Hello! How can I help you today?"}
+    try:
+        return {"content": answer(request["content"]), "status": "ok"}
+    except Exception as exc:
+        return JSONResponse({"status": "error", "message": str(exc)})
+"""
+
+
+@pytest.mark.parametrize(
+    ("mode", "allow_ingress"),
+    [
+        (RuntimeRepairMode.CHAT_INGRESS, True),
+        (RuntimeRepairMode.RUNTIME_PLAN, False),
+    ],
+)
+@pytest.mark.parametrize(
+    ("source", "kept"),
+    [
+        pytest.param(_STATUS_IN_ONE_PRODUCER, True, id="one-producer-omits-status"),
+        pytest.param(
+            _STATUS_IN_ONE_PRODUCER.replace(', "status": "ok"', ""),
+            True,
+            id="only-the-error-body-has-status",
+        ),
+        pytest.param(
+            _STATUS_IN_ONE_PRODUCER.replace(', "status": "ok"', "").replace(
+                "str(exc)})", "str(exc)}, status_code=500)"
+            ),
+            False,
+            id="status-only-in-a-500-body",
+        ),
+    ],
+)
+def test_repair_keeps_a_failure_rule_that_a_2xx_body_still_uses(
+    tmp_path: Path,
+    mode: RuntimeRepairMode,
+    allow_ingress: bool,
+    source: str,
+    kept: bool,
+) -> None:
+    (tmp_path / "app_agent.py").write_text(source, encoding="utf-8")
+    contract = _autogen_contract(
+        failure_rule=RuntimeHttpFailureRule(
+            status_path="status", failure_values=["error"], message_path="message"
+        )
+    )
+    cleared = contract.runtime.model_copy(deep=True)
+    cleared.interface.failure_rule = None
+    patch = RuntimePlanPatch(
+        mode=mode,
+        base_contract_hash=_contract_hash(contract),
+        runtime=cleared,
+        evidence_paths=("app_agent.py",),
+        diagnostic_codes=("chat_ingress_failed",),
+        summary="Clear failure_rule.",
+    )
+
+    def validate():
+        return validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            patch,
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=allow_ingress,
+            allow_failure_rule_repair=True,
+        )
+
+    if kept:
+        with pytest.raises(ValueError, match="runtime_repair_failure_rule_in_use"):
+            validate()
+    else:
+        assert validate().runtime.interface.failure_rule is None
 
 
 def test_request_runtime_plan_patch_unlocks_broken_failure_rule_repair_end_to_end(
@@ -1211,32 +1399,129 @@ class PipelineWrapper(BasePipelineWrapper):
     assert repairs == 0
 
 
-def test_authoring_skill_and_schema_warn_against_non_2xx_failure_rule_paths(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("entrypoints", "attempts_expected"),
+    [
+        (("first:Wrapper", "second:Wrapper", "third:Wrapper"), 3),
+        (("first:Wrapper", "second:Wrapper", "first:Wrapper"), 3),
+        (("first:Wrapper", "first:Wrapper", "second:Wrapper"), 2),
+    ],
+)
+def test_the_same_signature_repeats_only_on_the_same_entrypoint(
+    tmp_path: Path, entrypoints: tuple[str, ...], attempts_expected: int
 ) -> None:
-    from fi.alk.harness.tools import contract_tools
-
-    skill_path = (
-        Path(__file__).resolve().parents[2]
-        / "src"
-        / "fi"
-        / "alk"
-        / "harness"
-        / "skills"
-        / "understand-agent"
-        / "SKILL.md"
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "server.py").write_text(FASTAPI_AUTOGEN_SOURCE, encoding="utf-8")
+    for name in ("first", "second", "third"):
+        (source / f"{name}.py").write_text(
+            VARIANT_C_SOURCE.replace("PipelineWrapper", "Wrapper").replace(
+                "BaseWrapper", "BasePipelineWrapper"
+            ),
+            encoding="utf-8",
+        )
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "contract.json").write_text(
+        _callable_contract(entrypoints[0]).model_dump_json(), encoding="utf-8"
     )
-    skill_text = skill_path.read_text(encoding="utf-8")
-    assert "HTTP 2xx" in skill_text
-    assert "4xx/5xx" in skill_text
+    attempts = 0
 
-    submit = next(
-        tool
-        for tool in contract_tools(tmp_path).tools
-        if tool.name == "submit_contract"
+    async def _validate(*_args):
+        nonlocal attempts
+        attempts += 1
+        if attempts > len(entrypoints):
+            return 1
+        raise _unfillable_error(entrypoint=entrypoints[attempts - 1])
+
+    async def _repair(*_args):
+        next_entrypoint = (*entrypoints, "third:Wrapper")[attempts]
+        return _patch_contract(
+            authoring,
+            evidence_paths=("server.py",),
+            mutate=lambda rt: (
+                setattr(rt.interface, "entrypoint", next_entrypoint),
+                rt.config_files.__setitem__(
+                    ".env", RuntimeConfigFile(values={"ATTEMPT": str(attempts)})
+                ),
+            ),
+        )
+
+    run = validate_and_repair(
+        _local_job(source),
+        source,
+        authoring,
+        validate=_validate,
+        repair=_repair,
+        controller=RepairController(
+            RepairBudgets(runtime_patches=4, environment_patches=4, held_case_rounds=0)
+        ),
     )
-    desc = submit.input_schema["properties"]["runtime"]["properties"]["interface"][
-        "properties"
-    ]["failure_rule"]["description"]
-    assert "2xx" in desc
-    assert "4xx/5xx" in desc
+    if len(set(entrypoints)) == len(entrypoints):
+        asyncio.run(run)
+        assert attempts == attempts_expected + 1
+    else:
+        with pytest.raises(RuntimeValidationError):
+            asyncio.run(run)
+        assert attempts == attempts_expected
+
+
+def test_a_failed_scan_is_reported_and_the_build_goes_to_repair(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from fi.alk.harness import chat_ingress_scan
+
+    def _scan(*_args, **_kwargs):
+        raise OSError("private/path/in/the/source.py")
+
+    monkeypatch.setattr(
+        chat_ingress_scan, "has_alternative_ingress_for_unfillable_callable", _scan
+    )
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "pipeline_wrapper.py").write_text(VARIANT_C_SOURCE, encoding="utf-8")
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "contract.json").write_text(
+        _callable_contract("pipeline_wrapper:PipelineWrapper").model_dump_json(),
+        encoding="utf-8",
+    )
+    attempts = 0
+    repairs = 0
+
+    async def _validate(*_args):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise _unfillable_error()
+        return 1
+
+    async def _repair(*_args):
+        nonlocal repairs
+        repairs += 1
+        return _patch_contract(
+            authoring,
+            mutate=lambda rt: rt.config_files.__setitem__(
+                ".env", RuntimeConfigFile(values={"ATTEMPT": str(repairs)})
+            ),
+        )
+
+    asyncio.run(
+        validate_and_repair(
+            _local_job(source),
+            source,
+            authoring,
+            validate=_validate,
+            repair=_repair,
+            controller=RepairController(
+                RepairBudgets(
+                    runtime_patches=4, environment_patches=4, held_case_rounds=0
+                )
+            ),
+        )
+    )
+
+    assert (attempts, repairs) == (2, 1)
+    printed = capsys.readouterr().out
+    assert "could not check the source for another chat entry (OSError)" in printed
+    assert "private/path" not in printed

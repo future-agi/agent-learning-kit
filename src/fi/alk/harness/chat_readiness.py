@@ -29,6 +29,7 @@ from .diagnostics import (
     DiagnosticLocation,
     HarnessDiagnostic,
     RepairOwner,
+    UnfillableCallable,
 )
 from .egress_failure import (
     EGRESS_BLOCKED,
@@ -392,6 +393,40 @@ def _failure_code(trace):
     return "chat_ingress_failed"
 
 
+def _repair_evidence_refs(interface, trace) -> tuple[str, ...]:
+    """What the transport or the kit's own callback adapter reported about a failed request."""
+    refs = []
+    if trace.get("failure_rule_status_path_error") is True:
+        refs.append(FAILURE_RULE_STATUS_PATH_EVIDENCE_REF)
+    if (unfillable := _unfillable_callable(interface, trace)) is not None:
+        refs.append(unfillable.evidence_ref())
+    return tuple(refs)
+
+
+def _unfillable_callable(interface, trace) -> UnfillableCallable | None:
+    if (
+        interface is None
+        or interface.kind != "callable"
+        or trace.get("failure_stage") != "http"
+        or trace.get("status_code") != 500
+    ):
+        return None
+    try:
+        body = json.loads(trace.get("response_excerpt") or "")
+    except ValueError:
+        return None
+    report = body.get("unfillable_callable") if isinstance(body, dict) else None
+    if not isinstance(report, dict):
+        return None
+    name, missing = report.get("callable"), report.get("missing")
+    if not isinstance(missing, list) or not all(
+        isinstance(item, str) and item.isidentifier() for item in (name, *missing)
+    ):
+        return None
+    owner = (interface.entrypoint or "").removesuffix(f".{name}")
+    return UnfillableCallable(owner, name, tuple(missing))
+
+
 # A worker's call the world's door refused for that worker's own limits came through its channel to the door.
 _WORKER_LIMIT_REFUSALS = frozenset({"not_permitted", "deadline_passed"})
 
@@ -583,12 +618,8 @@ async def probe_chat_ingress(
                 )
                 receipt["blocked_egress_note_hosts"] = list(detection.note_hosts)
             evidence_refs = (
-                (FAILURE_RULE_STATUS_PATH_EVIDENCE_REF,)
-                if (
-                    code == "chat_ingress_failed"
-                    and not trace.get("success")
-                    and trace.get("failure_rule_status_path_error") is True
-                )
+                _repair_evidence_refs(interface, trace)
+                if code == "chat_ingress_failed" and not trace.get("success")
                 else ()
             )
             diagnostic = HarnessDiagnostic.create(
@@ -1074,6 +1105,10 @@ async def probe_chat_workflow(
             receipt["tool_call_count"] = len(graded_calls(exc.partial.calls))
             receipt["turns"] = exc.partial.turns
         failure_code = _failure_code(artifacts.trace)
+        contract = getattr(runner, "_contract", None) if artifacts.trace else None
+        interface = (
+            contract.runtime.interface if contract and contract.runtime else None
+        )
         raise failure(
             failure_code,
             str(exc),
@@ -1085,11 +1120,8 @@ async def probe_chat_workflow(
             ),
             noted_blocked_hosts=getattr(exc, "blocked_egress_notes", ()),
             evidence_refs=(
-                (FAILURE_RULE_STATUS_PATH_EVIDENCE_REF,)
-                if (
-                    failure_code == "chat_ingress_failed"
-                    and artifacts.trace.get("failure_rule_status_path_error") is True
-                )
+                _repair_evidence_refs(interface, artifacts.trace)
+                if failure_code == "chat_ingress_failed"
                 else ()
             ),
         ) from exc

@@ -10,10 +10,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Iterable
+from urllib.parse import parse_qs, urlencode
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -22,6 +24,7 @@ from .outbound import redact_outbound_text
 
 HARNESS_DIAGNOSTIC_SCHEMA_VERSION = "futureagi.harness-diagnostic.v1"
 FAILURE_RULE_STATUS_PATH_EVIDENCE_REF = "contract://runtime.interface.failure_rule.status_path"
+_UNFILLABLE_CALLABLE_REF_PREFIX = "unfillable-callable:"
 
 # Closed patterns indicating local provider selection / missing local credentials (not an upstream outage).
 PROVIDER_UNCONFIGURED = re.compile(
@@ -66,6 +69,42 @@ class DiagnosticLocation(BaseModel):
         ):
             raise ValueError("diagnostic_source_path_must_be_relative")
         return self
+
+
+@dataclass(frozen=True)
+class UnfillableCallable:
+    """A callable the callback adapter reported it cannot call, and the entrypoint that owns it."""
+
+    entrypoint: str
+    name: str
+    missing: tuple[str, ...] = ()
+
+    def __str__(self) -> str:
+        needs = f" needs {', '.join(self.missing)}" if self.missing else ""
+        return f"{self.name} of {self.entrypoint or 'the callable'}{needs}"
+
+    def evidence_ref(self) -> str:
+        return _UNFILLABLE_CALLABLE_REF_PREFIX + urlencode(
+            {
+                "entrypoint": self.entrypoint,
+                "callable": self.name,
+                "missing": self.missing,
+            },
+            doseq=True,
+        )
+
+    @classmethod
+    def from_evidence_ref(cls, reference: str) -> "UnfillableCallable | None":
+        if not reference.startswith(_UNFILLABLE_CALLABLE_REF_PREFIX):
+            return None
+        fields = parse_qs(reference.removeprefix(_UNFILLABLE_CALLABLE_REF_PREFIX))
+        if "callable" not in fields:
+            return None
+        return cls(
+            entrypoint=fields.get("entrypoint", [""])[0],
+            name=fields["callable"][0],
+            missing=tuple(fields.get("missing", ())),
+        )
 
 
 class DiagnosticPolicy(BaseModel):
@@ -513,3 +552,16 @@ class HarnessDiagnostic(BaseModel):
         if self.fingerprint != expected:
             raise ValueError("harness_diagnostic_fingerprint_mismatch")
         return self
+
+
+def unfillable_callables(
+    diagnostics: Iterable[HarnessDiagnostic],
+) -> set[UnfillableCallable]:
+    """The unfillable callables the chat probe recorded on these diagnostics."""
+    return {
+        found
+        for item in diagnostics
+        if item.component == "chat_ingress"
+        for reference in item.evidence_refs
+        if (found := UnfillableCallable.from_evidence_ref(reference)) is not None
+    }
