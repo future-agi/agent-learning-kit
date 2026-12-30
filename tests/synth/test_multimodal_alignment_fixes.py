@@ -892,6 +892,112 @@ def test_wave3_p1_n6_overlay_aware_ui_mcq_templates(
         assert critique_vqa(res.ground_truth, prompt=res.prompt) == []
 
 
+def test_w3_p1_2_and_p2_8_ui_mcq_strips_custom_questions_non_dd_distractors_and_occluded_check(
+    live_chromium: str,
+) -> None:
+    """W3-P1-2 + W3-P2-8: Strip conflicting custom '?' sentences, use non-dropdown distractors, skip occluded controls."""
+    import random
+    from types import SimpleNamespace
+
+    from fi.alk.synth.multimodal.ui import _build_overlay_ui_mcq_candidates
+
+    # 1. Dropdown with conflicting custom question: '?' sentence stripped AND distractors are non-dropdown labels!
+    res_dd = materialize_visual(
+        {
+            "domain": "ui",
+            "skin": "issue_tracker",
+            "task_type": "mcq",
+            "viewport": "desktop",
+            "overlays": ["dropdown"],
+            "prompt": "Focus on the open menu. Which option appears in the open dropdown?",
+        },
+        seed=42,
+        split="train",
+    )
+    assert res_dd.quality["passed"] is True
+    assert "Which option appears in the open dropdown?" not in res_dd.prompt
+    assert "Focus on the open menu." in res_dd.prompt
+    dd_task = res_dd.ground_truth["tasks"][0]
+    dd_opts = dd_task["metadata"]["options"]
+    dd_correct = str(dd_opts[str(dd_task["expected"])])
+    menu_labels = {
+        str(el["label"]).strip().casefold()
+        for el in res_dd.ground_truth.get("grounding_targets", ())
+        if el.get("role") == "menu_item"
+    }
+    dd_distractors = [v for k, v in dd_opts.items() if k != str(dd_task["expected"])]
+    assert dd_correct.casefold() in menu_labels
+    assert all(d.casefold() not in menu_labels for d in dd_distractors), (
+        f"Expected non-dropdown distractors, got {dd_opts} (menu_labels={menu_labels})"
+    )
+
+    # 2. Modal with inverted custom question -> stripped completely!
+    res_modal = materialize_visual(
+        {
+            "domain": "ui",
+            "skin": "issue_tracker",
+            "task_type": "mcq",
+            "viewport": "desktop",
+            "overlays": ["modal"],
+            "prompt": "Which control is currently blocked by the modal?",
+        },
+        seed=42,
+        split="train",
+    )
+    assert res_modal.quality["passed"] is True
+    assert "blocked by the modal" not in res_modal.prompt
+    assert res_modal.prompt.count("?") == 1
+
+    # 3. Disabled lookalike with inverted custom question -> stripped completely!
+    res_dis = materialize_visual(
+        {
+            "domain": "ui",
+            "skin": "issue_tracker",
+            "task_type": "mcq",
+            "viewport": "desktop",
+            "overlays": [],
+            "disabled_lookalike": True,
+            "prompt": "Which enabled button is clickable?",
+        },
+        seed=42,
+        split="train",
+    )
+    assert res_dis.quality["passed"] is True
+    assert "Which enabled button is clickable?" not in res_dis.prompt
+    assert res_dis.prompt.count("?") == 1
+
+    # 4. W3-P2-8: _build_overlay_ui_mcq_candidates ignores occluded readback elements.
+    screen = SimpleNamespace(
+        overlays=("modal", "dropdown"),
+        disabled_lookalike=True,
+        actions=(
+            SimpleNamespace(key="btn_disabled_lookalike", label="Covered Disabled", disabled=True, aria_disabled=False),
+            SimpleNamespace(key="btn_save", label="Save", disabled=False, aria_disabled=False),
+            SimpleNamespace(key="btn_export", label="Export", disabled=False, aria_disabled=False),
+            SimpleNamespace(key="btn_delete", label="Delete", disabled=False, aria_disabled=False),
+        ),
+    )
+    fake_readback = {
+        "elements": [
+            {"key": "modal_confirm", "role": "dialog_button", "innerText": "Confirm Action", "visible": True, "occluded": False, "rect": {"y": 400}},
+            {"key": "modal_cancel", "role": "dialog_button", "innerText": "Cancel", "visible": True, "occluded": False, "rect": {"y": 400}},
+            {"key": "dropdown_opt_0", "role": "menu_item", "innerText": "Hidden Menu Item", "visible": True, "occluded": True, "rect": {"y": 450}},
+            {"key": "btn_disabled_lookalike", "role": "button", "innerText": "Covered Disabled", "visible": True, "occluded": True, "disabled": True, "rect": {"y": 460}},
+        ]
+    }
+    cands = _build_overlay_ui_mcq_candidates(
+        screen,
+        readback=fake_readback,
+        btn_labels=["Save", "Export", "Delete", "Assign"],
+        is_test=False,
+        rng=random.Random(42),
+    )
+    assert "modal_primary_action_mcq" in cands
+    assert "dropdown_active_option_mcq" not in cands
+    assert "disabled_vs_enabled_control_mcq" not in cands
+
+
+
 
 
 

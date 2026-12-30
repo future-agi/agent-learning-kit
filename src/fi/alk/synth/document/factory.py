@@ -1807,6 +1807,8 @@ def materialize_document(
     raw_brief: str | None = None
     if isinstance(spec, DocumentMaterializationSpec):
         parsed = spec
+        if parsed.brief is not None and str(parsed.brief).strip():
+            raw_brief = str(parsed.brief).strip()
     else:
         spec_dict = dict(spec)
         raw_extra = spec_dict.pop("extra", None)
@@ -1820,9 +1822,10 @@ def materialize_document(
             or extra_map.get("lab_panels")
         )
         raw_panel_types = spec_dict.pop("panel_types", None) or extra_map.get("panel_types")
-        brief_cand = spec_dict.pop("brief", None) or extra_map.get("brief")
+        brief_cand = spec_dict.get("brief") or extra_map.get("brief")
         if brief_cand is not None and str(brief_cand).strip():
             raw_brief = str(brief_cand).strip()
+            spec_dict["brief"] = raw_brief
         parsed = DocumentMaterializationSpec.model_validate(spec_dict)
     eff_split = str(split or "train").strip().lower() or "train"
     if eff_split in ("val", "dev"):
@@ -2394,17 +2397,30 @@ def materialize_document(
                         return True
                 return False
 
-            # P1-N1: Only mark a field occluded when its occlusion fraction is >= 0.50 (truly
-            # unreadable). Restore any barely-touched (<0.50) field's readable printed value so
-            # partially touched fields are NEVER forced to null.
+            # P1-N1 / W3-P0-1: Never restore pre-degradation printed values for fields already
+            # marked unreadable by destructive erasure (full-height slices, partial_occlusion,
+            # black_redaction, torn_corner) or photo-frame clipping, and default missing
+            # occlusion fractions to 1.0 (never 0.0).
             pre_degrade_fields_pkt: dict[str, str] = {}
             pre_degrade_types_pkt: dict[str, str] = {}
-            for pg_r in rendered_pages:
+            hard_unreadable_pkt: set[str] = set()
+            for pg_r, pg_d in zip(rendered_pages, degraded_pages, strict=True):
                 pg_rf, pg_rt = extract_fields_from_gt(pg_r.gt_elements)
                 for k_r, v_r in pg_rf.items():
                     pre_degrade_fields_pkt.setdefault(k_r, v_r)
                 for k_t, v_t in pg_rt.items():
                     pre_degrade_types_pkt.setdefault(k_t, v_t)
+                for u_idx in pg_d.unreadable_rect_indices:
+                    if 0 <= u_idx < len(pg_r.gt_elements):
+                        hard_unreadable_pkt.add(pg_r.gt_elements[u_idx].key)
+            for drec in merged_damage_records:
+                if (
+                    drec.get("expect_occluded") is True
+                    and str(drec.get("op") or "").strip().lower()
+                    in ("partial_occlusion", "black_redaction", "torn_corner", "canvas_clip")
+                    and drec.get("target_field")
+                ):
+                    hard_unreadable_pkt.add(str(drec["target_field"]))
 
             merged_occluded_fields: list[str] = []
             for k in raw_occluded_keys:
@@ -2412,8 +2428,8 @@ def materialize_document(
                     continue
                 if k not in explicit_pkt_occluded and _is_packet_derivable(k):
                     continue
-                occ_frac_k = float(merged_occlusion_fractions.get(k, 0.0))
-                if occ_frac_k >= MIN_OCCLUDED_FIELD_FRACTION:
+                occ_frac_k = float(merged_occlusion_fractions.get(k, 1.0))
+                if k in hard_unreadable_pkt or occ_frac_k >= MIN_OCCLUDED_FIELD_FRACTION:
                     merged_occluded_fields.append(k)
                 elif k in pre_degrade_fields_pkt:
                     fields_gt[k] = pre_degrade_fields_pkt[k]
@@ -2634,13 +2650,27 @@ def materialize_document(
                 degraded.surviving_elements
             )
             pre_degrade_fields_s, pre_degrade_types_s = extract_fields_from_gt(rendered.gt_elements)
-            # Destructive-occlusion GT contract (INV-3 / P1-N1): only fields with occlusion >= 0.50
-            # are marked occluded (None). Partially touched (<0.50) fields remain readable in GT.
+            hard_unreadable_s: set[str] = {
+                rendered.gt_elements[u_idx].key
+                for u_idx in degraded.unreadable_rect_indices
+                if 0 <= u_idx < len(rendered.gt_elements)
+            }
+            for drec in degraded.damage_records:
+                if (
+                    drec.get("expect_occluded") is True
+                    and str(drec.get("op") or "").strip().lower()
+                    in ("partial_occlusion", "black_redaction", "torn_corner", "canvas_clip")
+                    and drec.get("target_field")
+                ):
+                    hard_unreadable_s.add(str(drec["target_field"]))
+            # Destructive-occlusion GT contract (INV-3 / P1-N1 / W3-P0-1): never restore printed
+            # text for fields already marked unreadable by destructive erasure or photo clipping,
+            # and default missing occlusion fractions to 1.0 (never 0.0).
             fields_gt = dict(surviving_fields)
             eff_occluded_fields = []
             for occ_key in degraded.occluded_fields:
-                occ_frac_k = float(degraded.occlusion_fractions.get(occ_key, 0.0))
-                if occ_frac_k >= MIN_OCCLUDED_FIELD_FRACTION:
+                occ_frac_k = float(degraded.occlusion_fractions.get(occ_key, 1.0))
+                if occ_key in hard_unreadable_s or occ_frac_k >= MIN_OCCLUDED_FIELD_FRACTION:
                     eff_occluded_fields.append(occ_key)
                     fields_gt[occ_key] = None
                     if occ_key not in field_types:

@@ -1853,5 +1853,94 @@ def test_w3_p1_n5_s3_rendered_flag_cell_overwritten_and_capture_profiles_and_p2_
             assert res_occ.ground_truth["fields"][ok] is None
 
 
+def test_w3_p0_1_and_p1_3_unreadable_occlusion_never_restored_and_typed_spec_brief() -> None:
+    """W3-P0-1 + W3-P1-3: Never restore unreadable/clipped fields to printed GT; typed DocumentMaterializationSpec accepts brief."""
+    import io
+
+    from PIL import Image
+    from pydantic import ValidationError
+
+    from fi.alk.synth.materialize import DocumentMaterializationSpec, materialize_scenario
+
+    # 1. W3-P0-1 Mode (b): photo-frame clipping records occlusion_fractions BEFORE unreadable continue.
+    img = Image.new("RGB", (800, 1000), (255, 255, 255))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    off_doc = render.RenderedDocument(
+        png_bytes=buf.getvalue(),
+        image_width=800,
+        image_height=1000,
+        viewport={"width": 800, "height": 1000},
+        gt_elements=(
+            render.DomGtElement(
+                key="clipped_field",
+                role="field",
+                field_type="string",
+                bbox=(-60.0, 50.0, 10.0, 80.0),
+                inner_text="SECRET",
+                text_content="SECRET",
+                visible=True,
+                overflow=False,
+                font_family="sans",
+            ),
+            render.DomGtElement(
+                key="visible_field",
+                role="field",
+                field_type="string",
+                bbox=(200.0, 200.0, 400.0, 240.0),
+                inner_text="OK",
+                text_content="OK",
+                visible=True,
+                overflow=False,
+                font_family="sans",
+            ),
+        ),
+        template_family="invoice",
+        template_variant="v",
+        font_paths=(),
+    )
+    deg_ph = degrade.degrade_document(off_doc, profile="phone_desk_photo", seed=1)
+    assert "clipped_field" in deg_ph.occluded_fields
+    assert "clipped_field" in deg_ph.occlusion_fractions
+    assert deg_ph.occlusion_fractions["clipped_field"] > 0.15
+    assert 0 in deg_ph.unreadable_rect_indices
+
+    # 2. W3-P1-3: DocumentMaterializationSpec accepts `brief` while preserving extra="forbid".
+    spec_ok = DocumentMaterializationSpec.model_validate(
+        {"family": "lab_report", "brief": "desk photo of liver function test"}
+    )
+    assert spec_ok.brief == "desk photo of liver function test"
+    with pytest.raises(ValidationError):
+        DocumentMaterializationSpec.model_validate({"family": "lab_report", "unknown_extra_key": 1})
+
+    with render.ChromiumPagePool() as pool:
+        # 3. W3-P0-1 Mode (a): partial_occlusion(fraction=0.35) MUST keep grand_total occluded & None!
+        res_po = factory.materialize_document(
+            {
+                "family": "invoice",
+                "perturb_profile": "clean",
+                "mutations": [{"op": "partial_occlusion", "target_field": "grand_total", "fraction": 0.35}],
+            },
+            seed=42,
+            split="train",
+            renderer=pool,
+        )
+        assert "grand_total" in res_po.ground_truth["occluded_fields"]
+        assert res_po.ground_truth["fields"]["grand_total"] is None
+        assert res_po.verifier_id == "document_fields_with_damage.v1"
+
+        # 4. W3-P1-3 end-to-end through materialize_scenario -> typed DocumentMaterializationSpec -> factory!
+        res_brief = materialize_scenario(
+            {"type": "document", "spec": {"family": "lab_report", "brief": "desk photo of liver function test"}},
+            seed=1,
+            split="train",
+            renderer=pool,
+        )
+        assert res_brief.quality["passed"] is True, res_brief.quality
+        assert res_brief.metadata["perturb_profile"] == "phone_desk_photo"
+        assert "analyte_sgpt" in res_brief.ground_truth["fields"]
+
+
+
 
 

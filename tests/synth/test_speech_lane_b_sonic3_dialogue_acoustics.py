@@ -1566,7 +1566,8 @@ def test_wave3_p2_6_and_p2_8_dialogue_variety_long_turns_and_agent_rir(
     assert 28.0 <= res_long.metadata["duration_s"] <= 45.0
     assert res_long.metadata["dialogue_flow"] == "corporate_tax_challan"
 
-    res_bumped = materialize_speech(
+    # W3-P2-4: Explicit n_turns=4 is honored even when brief mentions 35-45s!
+    res_explicit_4 = materialize_speech(
         {
             "domain": "hinglish_support",
             "mode": "dialogue",
@@ -1579,9 +1580,9 @@ def test_wave3_p2_6_and_p2_8_dialogue_variety_long_turns_and_agent_rir(
         tts_backend=backend,
         cache_dir=tmp_path / "cache",
     )
-    assert res_bumped.quality["passed"] is True, f"bumped dialogue failed critic: {res_bumped.quality}"
-    assert res_bumped.metadata["num_turns"] >= 6
-    assert res_bumped.metadata["dialogue_flow"] == "neft_beneficiary_transfer"
+    assert res_explicit_4.quality["passed"] is True, f"explicit 4-turn dialogue failed critic: {res_explicit_4.quality}"
+    assert res_explicit_4.metadata["num_turns"] == 4
+    assert res_explicit_4.metadata["dialogue_flow"] == "neft_beneficiary_transfer"
 
     # 4. Subtle room RIR applied on the agent leg across all realistic telephony presets without hurting critic
     for idx, preset in enumerate(("office_hum", "street_traffic", "car_cabin", "cafe_babble", "voip_jitter")):
@@ -1603,6 +1604,68 @@ def test_wave3_p2_6_and_p2_8_dialogue_variety_long_turns_and_agent_rir(
         agent_tel = res_rir.metadata["channel_telemetry"]["agent"]
         assert agent_tel["rir_preset"] == "call_center_hall"
         assert 0.0 < float(agent_tel["rir_wet_mix"]) < 1.0
+
+
+def test_w3_p1_3_and_p2_speech_brief_spec_scope_flow_and_explicit_turns(tmp_path: Path) -> None:
+    """W3-P1-3 + W3-P2-1 + W3-P2-3 + W3-P2-4: UtteranceMaterializationSpec brief, scope edge cases, GST flow precedence, explicit n_turns."""
+    from pydantic import ValidationError
+
+    from fi.alk.synth.materialize import UtteranceMaterializationSpec, materialize_scenario
+    from fi.alk.synth.speech.dialogue import _select_dialogue_flow
+    from fi.alk.synth.speech.factory import _ensure_target_speaker_scope, _resolve_dialogue_n_turns
+
+    # 1. W3-P1-3: UtteranceMaterializationSpec accepts `brief` while preserving extra="forbid".
+    spec = UtteranceMaterializationSpec.model_validate(
+        {"domain": "banking_ivr", "brief": "30-45s GST invoice reconciliation call"}
+    )
+    assert spec.brief == "30-45s GST invoice reconciliation call"
+    with pytest.raises(ValidationError):
+        UtteranceMaterializationSpec.model_validate({"domain": "banking_ivr", "unknown_extra_key": 1})
+
+    backend = _FakeCartesiaStub(cache_dir=tmp_path / "cache")
+    res_mat = materialize_scenario(
+        {
+            "type": "dialogue",
+            "spec": {
+                "domain": "banking_ivr",
+                "language": "hinglish",
+                "brief": "30-45s GST invoice reconciliation call",
+                "tts_backend": "cartesia",
+            },
+        },
+        seed=1501,
+        split="train",
+        tts_backend=backend,
+        cache_dir=tmp_path / "cache",
+    )
+    assert res_mat.quality["passed"] is True, res_mat.quality
+    assert res_mat.metadata["dialogue_flow"] == "gst_filing_correction"
+    assert res_mat.metadata["num_turns"] == 8
+
+    # 2. W3-P2-1: Speaker-scope catches "caller's turns and the agent's replies" & respects target_speaker="agent".
+    p_both = _ensure_target_speaker_scope(
+        "Transcribe only the caller's turns and the agent's replies.", "caller"
+    )
+    assert "IMPORTANT: Transcribe ONLY the caller's spoken turns verbatim" in p_both
+    p_agent_self = _ensure_target_speaker_scope(
+        "Transcribe the agent's turns ignoring the agent.", "agent"
+    )
+    assert "IMPORTANT: Transcribe ONLY the agent's spoken turns verbatim" in p_agent_self
+    p_agent_clean = _ensure_target_speaker_scope(
+        "Transcribe the agent's turns ignoring the caller.", "agent"
+    )
+    assert p_agent_clean == "Transcribe the agent's turns ignoring the caller."
+
+    # 3. W3-P2-3: GST matches before generic compliance / tax payment.
+    assert _select_dialogue_flow("GST compliance correction", domain="banking_ivr", seed=1) == "gst_filing_correction"
+    assert _select_dialogue_flow("GST tax payment correction", domain="banking_ivr", seed=1) == "gst_filing_correction"
+    assert _select_dialogue_flow("Corporate tax challan PMT-06", domain="banking_ivr", seed=1) == "corporate_tax_challan"
+    assert _select_dialogue_flow("KYC compliance re-verification", domain="banking_ivr", seed=1) == "kyc_account_reverification"
+
+    # 4. W3-P2-4: Explicit n_turns honored; non-integer string n_turns handled without ValueError.
+    assert _resolve_dialogue_n_turns({"n_turns": 4, "brief": "30-45s banking call"}, domain="banking_ivr", seed=1) == 4
+    assert _resolve_dialogue_n_turns({"n_turns": "not_an_int", "brief": "30-45s banking call"}, domain="banking_ivr", seed=1) == 8
+
 
 
 

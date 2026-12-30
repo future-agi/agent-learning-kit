@@ -410,8 +410,8 @@ _CONFLICTING_ALL_SPEAKERS_RE = re.compile(
     r"|all\s+speakers"
     r"|full\s+(?:conversation|dialogue|dialog|call\s+transcript)"
     r"|entire\s+(?:conversation|dialogue|dialog)"
-    r"|caller\s+and\s+(?:the\s+)?agent"
-    r"|agent\s+and\s+(?:the\s+)?caller"
+    r"|caller(?:'s)?\s+(?:(?:spoken\s+)?(?:turns?|speech|lines?|utterances?|replies|responses)\s+)?and\s+(?:the\s+)?agent(?:'s)?"
+    r"|agent(?:'s)?\s+(?:(?:spoken\s+)?(?:turns?|speech|lines?|utterances?|replies|responses)\s+)?and\s+(?:the\s+)?caller(?:'s)?"
     r")\b",
     re.IGNORECASE,
 )
@@ -445,11 +445,13 @@ def _resolve_dialogue_n_turns(
         )
     )
     raw_n = data.get("n_turns")
-    if raw_n is not None:
-        n_val = int(raw_n)
-        if asks_long_call and n_val < 6:
-            return 8 if re.search(r"\b(?:3[5-9]|4[0-5])\s*s", cue_text) else 6
-        return max(4, min(10, n_val))
+    if raw_n is not None and not isinstance(raw_n, bool):
+        try:
+            n_val = int(raw_n)
+        except (TypeError, ValueError):
+            n_val = None
+        if n_val is not None:
+            return max(2, min(10, n_val))
     if asks_long_call:
         return 8
     if domain.lower().startswith("hinglish"):
@@ -482,6 +484,10 @@ def _ensure_target_speaker_scope(
         return base
 
     spk = re.escape(speaker_label)
+    if speaker_label.lower() == "agent":
+        other_spk_pat = r"caller|customer|user|client|other\s+speaker|other\s+speakers"
+    else:
+        other_spk_pat = r"agent|other\s+speaker|other\s+speakers|interviewer|operator|representative"
     has_conflicting_scope = _CONFLICTING_ALL_SPEAKERS_RE.search(base) is not None
     has_strict_target_only = (
         re.search(
@@ -497,8 +503,8 @@ def _ensure_target_speaker_scope(
         )
         is not None
         or re.search(
-            r"\b(?:exclude|excluding|ignore|ignoring|omit|omitting|do\s+not\s+transcribe)\s+"
-            r"(?:the\s+)?(?:agent|other\s+speaker|other\s+speakers|interviewer|operator|representative)\b",
+            rf"\b(?:exclude|excluding|ignore|ignoring|omit|omitting|do\s+not\s+transcribe)\s+"
+            rf"(?:the\s+)?(?:{other_spk_pat})\b",
             base,
             re.IGNORECASE,
         )
@@ -1329,6 +1335,7 @@ def _spec_to_mapping(spec: Mapping[str, Any] | Any) -> dict[str, Any]:
         "slot_overrides",
         "field_schema",
         "prompt",
+        "brief",
         "target_sample_rate",
         "max_retries",
         "turns",

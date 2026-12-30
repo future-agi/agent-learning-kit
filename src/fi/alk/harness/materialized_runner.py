@@ -54,6 +54,7 @@ from .call_runner import (
 )
 from .chat_call_runner import _duration_ms, _record_text_usage
 from .corpora.verdict import (
+    VERIFIER_REGISTRY,
     PredictionRecord,
     asr_verifier,
     document_fields_verifier,
@@ -176,7 +177,7 @@ def _parse_tool_arguments(raw_args: Any) -> tuple[dict[str, Any] | None, str | N
     if isinstance(raw_args, str):
         try:
             parsed = json.loads(raw_args)
-        except ValueError:
+        except (ValueError, RecursionError):
             return None, "arguments must be valid JSON"
         if not isinstance(parsed, dict):
             return None, "arguments must be a JSON object"
@@ -540,6 +541,8 @@ def stage_scenario_media(
 
 _MAX_STITCHED_WIDTH = 1600
 _MAX_STITCHED_HEIGHT = 7200
+_MAX_STITCH_PAGES = 6
+_MAX_STITCH_OUTPUT_BYTES = 12 * 1024 * 1024  # 12 MiB cap (safely under 16 MiB)
 _STITCH_SEPARATOR_PX = 4
 _STITCH_BANNER_PX = 36
 
@@ -566,41 +569,43 @@ def stitch_multipage_images(
     *,
     max_width: int = _MAX_STITCHED_WIDTH,
     max_height: int = _MAX_STITCHED_HEIGHT,
+    max_pages: int = _MAX_STITCH_PAGES,
+    max_bytes: int = _MAX_STITCH_OUTPUT_BYTES,
 ) -> bytes | None:
-    """Vertically stitch N page images into one clean composite PNG with page banners.
+    """Vertically stitch N page images into one clean composite image with page banners.
 
     Draws a crisp 4px dark separator bar and a ``--- Page k of N ---`` banner between
-    pages, capped cleanly in width/height so Vision LLMs read every page clearly without
-    exceeding memory or token limits. Returns ``None`` if fewer than 2 pages are given
-    or any page cannot be decoded as a raster image.
+    pages, bounded by ``max_pages`` (default 6 so long documents are never squashed into
+    illegible strips), ``max_width``/``max_height``, and ``max_bytes`` (with progressive
+    downscale + JPEG fallback if PNG exceeds the byte cap). Returns ``None`` if fewer than
+    2 pages or more than ``max_pages`` are given, or if any page cannot be decoded as a
+    raster image.
     """
-    if len(pages) < 2:
+    if len(pages) < 2 or len(pages) > max(2, int(max_pages)):
         return None
     from PIL import Image, ImageDraw  # noqa: PLC0415
 
-    decoded: list[Any] = []
+    # P2-6: Stream-decode and downscale each page immediately to cap peak memory.
+    normalized: list[Any] = []
+    cap_w = max(1, int(max_width))
     try:
         for raw_bytes, _mime in pages:
             if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
                 return None
             with Image.open(io.BytesIO(raw_bytes)) as img:
-                decoded.append(img.convert("RGB"))
+                rgb = img.convert("RGB")
+            if rgb.width > cap_w:
+                ratio = cap_w / float(rgb.width)
+                new_h = max(1, int(round(rgb.height * ratio)))
+                rgb = rgb.resize((cap_w, new_h), Image.Resampling.LANCZOS)
+            normalized.append(rgb)
     except Exception:  # noqa: BLE001
         return None
 
-    if len(decoded) < 2:
+    if len(normalized) < 2:
         return None
 
-    target_w = max(1, min(max(im.width for im in decoded), int(max_width)))
-    normalized: list[Any] = []
-    for im in decoded:
-        if im.width > target_w:
-            ratio = target_w / float(im.width)
-            new_h = max(1, int(round(im.height * ratio)))
-            normalized.append(im.resize((target_w, new_h), Image.Resampling.LANCZOS))
-        else:
-            normalized.append(im)
-
+    target_w = max(1, max(im.width for im in normalized))
     num_pages = len(normalized)
     overhead_h = (
         num_pages * _STITCH_BANNER_PX
@@ -659,7 +664,26 @@ def stitch_multipage_images(
 
     out = io.BytesIO()
     canvas.save(out, format="PNG", optimize=True)
-    return out.getvalue()
+    result = out.getvalue()
+    if max_bytes > 0 and len(result) > max_bytes:
+        # P1-5: Progressive downscale + JPEG fallback to enforce strict byte budget.
+        cur = canvas
+        for factor in (0.8, 0.75):
+            nw = max(1, int(round(cur.width * factor)))
+            nh = max(1, int(round(cur.height * factor)))
+            cur = cur.resize((nw, nh), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            cur.save(buf, format="PNG", optimize=True)
+            result = buf.getvalue()
+            if len(result) <= max_bytes:
+                return result
+        for quality in (88, 78, 68):
+            jbuf = io.BytesIO()
+            cur.save(jbuf, format="JPEG", quality=quality, optimize=True)
+            result = jbuf.getvalue()
+            if len(result) <= max_bytes:
+                return result
+    return result
 
 
 def _bundle_declares_multipage_images(
@@ -783,6 +807,9 @@ def prepare_scenario_media_input(
             else None
         )
         if stitched_png:
+            stitched_is_jpeg = stitched_png[:2] == b"\xff\xd8"
+            stitched_mime = "image/jpeg" if stitched_is_jpeg else "image/png"
+            stitched_fname = "stitched_pages.jpg" if stitched_is_jpeg else "stitched_pages.png"
             inputs_root = Path(work_directory) / "inputs"
             scenario_dir = inputs_root / source_key
             with _stage_lock_for(Path(work_directory), source_key):
@@ -793,7 +820,7 @@ def prepare_scenario_media_input(
                         pass
                 scenario_dir.mkdir(parents=True, exist_ok=True)
                 stitched_path, stitched_sha = _stage_bytes_into_inputs(
-                    stitched_png, scenario_dir, dest_name="stitched_pages.png"
+                    stitched_png, scenario_dir, dest_name=stitched_fname
                 )
                 all_staged_paths = [stitched_path]
                 for item in staged_media:
@@ -815,7 +842,7 @@ def prepare_scenario_media_input(
                 {"type": "text", "text": prompt},
                 {
                     "type": "image_url",
-                    "image_url": {"url": f"data:image/png;base64,{stitched_b64}"},
+                    "image_url": {"url": f"data:{stitched_mime};base64,{stitched_b64}"},
                 },
             ]
             transcript_text = (
@@ -824,7 +851,7 @@ def prepare_scenario_media_input(
             )
             stitched_entry = {
                 "path": str(stitched_path),
-                "mime": "image/png",
+                "mime": stitched_mime,
                 "sha256": stitched_sha,
                 "bytes": len(stitched_png),
                 "stitched": True,
@@ -1347,10 +1374,10 @@ _OVERALL_DESCRIPTIVE_PREFIXES: tuple[str, ...] = (
     "accuracy_",
 )
 
-# P1-9: Single source of truth for deterministic verifier IDs & prefixes that MUST NEVER be
-# graded by a reference-free LLM judge (prevents contradictions such as an LLM judge named
-# `bbox_grounding.v1` or `field:analyte_wbc` passing while the deterministic verifier fails).
-DETERMINISTIC_VERIFIER_IDS: frozenset[str] = frozenset(
+# P1-9 + P2-4: Single source of truth for deterministic verifier IDs & prefixes that MUST
+# NEVER be graded by a reference-free LLM judge. Derived dynamically from `VERIFIER_REGISTRY`
+# union runner-native procedural IDs so new verifiers never drift out of sync.
+_RUNNER_NATIVE_VERIFIER_IDS: frozenset[str] = frozenset(
     {
         "bbox_grounding.v1",
         "document_fields.v1",
@@ -1374,6 +1401,9 @@ DETERMINISTIC_VERIFIER_IDS: frozenset[str] = frozenset(
         "portsim_berth.v1",
         "airops_recovery.v1",
     }
+)
+DETERMINISTIC_VERIFIER_IDS: frozenset[str] = _RUNNER_NATIVE_VERIFIER_IDS | frozenset(
+    str(k).strip().lower() for k in VERIFIER_REGISTRY if str(k).strip()
 )
 _DETERMINISTIC_VERIFIER_SLUGS: frozenset[str] = frozenset(
     {vid.replace(".", "_") for vid in DETERMINISTIC_VERIFIER_IDS}
@@ -1490,16 +1520,36 @@ def build_materialized_verdict_parts(
             declared_names.add(goal.name)
             matched_check = _match_check_for_goal(goal.name, grade.checks)
             if matched_check is not None:
-                matched_check_names.add(matched_check.name)
-                assembled.append(
-                    SubGoalResult(
-                        name=goal.name,
-                        held=matched_check.held,
-                        reason=matched_check.reason,
-                        judged=False,
-                        evidence=evidence,
+                if matched_check.gating:
+                    matched_check_names.add(matched_check.name)
+                    assembled.append(
+                        SubGoalResult(
+                            name=goal.name,
+                            held=matched_check.held,
+                            reason=matched_check.reason,
+                            judged=False,
+                            evidence=evidence,
+                        )
                     )
-                )
+                else:
+                    # P1-3: Non-gating advisory check (e.g. `diagnostic:asr_error_rate.v1`
+                    # when no `max_wer` was configured) resolves the declared sub-goal cleanly
+                    # without overturning a passing primary receipt, while still emitting the
+                    # diagnostic checkpoint in `evaluations` for inspection.
+                    adv_reason = (
+                        matched_check.reason
+                        if matched_check.held
+                        else f"{matched_check.reason} [non-gating advisory]"
+                    )
+                    assembled.append(
+                        SubGoalResult(
+                            name=goal.name,
+                            held=True,
+                            reason=adv_reason,
+                            judged=False,
+                            evidence=evidence,
+                        )
+                    )
             else:
                 unmatched_kind = classify_unmatched_corpus_sub_goal(
                     goal.name, grade.verifier_id, default_name
@@ -3847,6 +3897,16 @@ def _match_check_for_goal(
     for chk in checks:
         if chk.name.strip().lower() == raw:
             return chk
+    # P1-3: Allow declared bare check names (e.g. `asr_error_rate.v1`) to resolve cleanly
+    # against diagnostic-prefixed companion checks (`diagnostic:asr_error_rate.v1`), and vice versa.
+    raw_no_diag = raw[len("diagnostic:") :].strip() if raw.startswith("diagnostic:") else raw
+    for chk in checks:
+        cname = chk.name.strip().lower()
+        cname_no_diag = (
+            cname[len("diagnostic:") :].strip() if cname.startswith("diagnostic:") else cname
+        )
+        if cname_no_diag == raw_no_diag:
+            return chk
     if raw.startswith("entity:"):
         target_key = raw[len("entity:") :].strip()
         if target_key:
@@ -4527,6 +4587,21 @@ def _extract_choice_finish_info(response: Any) -> tuple[str | None, dict[str, An
     return cleaned_reason, meta
 
 
+_AGENT_EMPTY_FINISH_REASONS: frozenset[str] = frozenset(
+    {"content_filter", "safety", "length", "max_tokens", "recitation"}
+)
+
+
+def _is_agent_empty_outcome(
+    finish_reason: str | None, safety_meta: Mapping[str, Any]
+) -> bool:
+    """Return True when an empty/refused reply is an agent outcome rather than transient infra."""
+    if safety_meta.get("refusal"):
+        return True
+    cleaned = str(finish_reason or "").strip().lower()
+    return cleaned in _AGENT_EMPTY_FINISH_REASONS
+
+
 async def _chat_completion_with_empty_retry(
     client: Any,
     *,
@@ -4535,7 +4610,11 @@ async def _chat_completion_with_empty_retry(
     tools: list[dict[str, Any]] | None = None,
     scenario_key: str = "",
 ) -> tuple[Any, str, list[Any], str | None, dict[str, Any], int]:
-    """Call ``chat.completions.create`` and retry once if content is empty with no tool calls (P1-N3)."""
+    """Call ``chat.completions.create`` and retry once on transient empty provider output (P1-N3 / P1-4).
+
+    Refusals (``message.refusal``), ``content_filter``/``safety``, and ``length``/``max_tokens``
+    truncations are returned directly as agent outcomes rather than retried as infrastructure.
+    """
     create_kwargs: dict[str, Any] = {"model": model, "messages": messages}
     if tools:
         create_kwargs["tools"] = tools
@@ -4549,6 +4628,10 @@ async def _chat_completion_with_empty_retry(
     finish_reason, safety_meta = _extract_choice_finish_info(response)
 
     if not answer_text.strip() and not tool_calls:
+        if _is_agent_empty_outcome(finish_reason, safety_meta):
+            # P1-4: Agent refusal / content_filter / max_tokens is an agent outcome, not infra.
+            fallback_text = str(safety_meta.get("refusal") or "")
+            return response, fallback_text, tool_calls, finish_reason, safety_meta, total_tokens
         logger.warning(
             "materialized scenario %s received empty provider response (finish_reason=%r); retrying once",
             scenario_key,
@@ -4566,6 +4649,16 @@ async def _chat_completion_with_empty_retry(
         )
         retry_finish_reason, retry_safety = _extract_choice_finish_info(retry_response)
         if not retry_text.strip() and not retry_tool_calls:
+            if _is_agent_empty_outcome(retry_finish_reason, retry_safety):
+                fallback_text = str(retry_safety.get("refusal") or "")
+                return (
+                    retry_response,
+                    fallback_text,
+                    retry_tool_calls,
+                    retry_finish_reason,
+                    retry_safety,
+                    total_tokens,
+                )
             combined_safety = {**safety_meta, **retry_safety}
             raise _EmptyProviderResponseError(
                 f"empty_provider_response: provider returned empty content after 1 retry "
@@ -4661,32 +4754,163 @@ def _load_bundle_openai_tools(bundle_dir: Path) -> list[dict[str, Any]]:
     return openai_tools
 
 
-def _open_hybrid_world_for_scenario(bundle_dir: Path, source_key: str) -> Any | None:
-    """Restore an isolated in-memory world snapshot and run ``setup.py`` for hybrid media+tools runs."""
-    root = Path(bundle_dir)
-    manifest_path = root / "manifest.json"
-    if not manifest_path.is_file():
+class _HybridWorldSetupError(RuntimeError):
+    """Raised when a hybrid scenario's world snapshot or ``setup.py`` fails to initialize (P1-1)."""
+
+    def __init__(self, message: str, *, code: str = "world_unavailable") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class _ReadOnlyHybridWorld:
+    """Read-only adapter around ``GeneratedWorld`` exposing ``state(table=None)`` (P0-2).
+
+    Matches the ``ReadOnlyWorld`` check-handle contract used by ``HostedScheduler`` and
+    ``_evaluate_hybrid_gt_predicates``, while rejecting all mutating operations with
+    :class:`WorldReadOnly`.
+    """
+
+    def __init__(self, world: Any) -> None:
+        self._world = world
+
+    def state(self, table: str | None = None) -> dict[str, Any]:
+        full = self._world.state()
+        if not isinstance(full, Mapping):
+            return {}
+        if table is None:
+            return {
+                str(k): (list(v) if isinstance(v, list) else v)
+                for k, v in full.items()
+            }
+        rows = full.get(table)
+        if rows is None:
+            return {table: []}
+        return {table: list(rows) if isinstance(rows, list) else rows}
+
+    def query(self, sql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
+        from .world.errors import WorldReadOnly  # noqa: PLC0415
+
+        cleaned = str(sql or "").strip()
+        if not re.match(r"^(?:select|with|pragma\s+table_info)\b", cleaned, re.IGNORECASE):
+            raise WorldReadOnly(f"mutating SQL reached read-only hybrid world: {cleaned[:80]!r}")
+        conn = getattr(getattr(self._world, "store", None), "connection", None)
+        if conn is None:
+            raise WorldReadOnly("read-only hybrid world has no SQL connection")
+        cur = conn.execute(cleaned, tuple(params))
+        cols = [d[0] for d in (cur.description or ())]
+        return [dict(zip(cols, row, strict=False)) for row in cur.fetchall()]
+
+    def events(
+        self, actor_id: str | None = None, outcome: str | None = None
+    ) -> list[dict[str, Any]]:
+        fn = getattr(self._world, "events", None)
+        if callable(fn):
+            return list(fn(actor_id, outcome))
+        return []
+
+    @property
+    def calls(self) -> tuple[Any, ...]:
+        raw = getattr(self._world, "calls", None)
+        return tuple(raw) if isinstance(raw, Sequence) else ()
+
+    def put(self, collection: str, record: Mapping[str, Any], *, key: str = "") -> Any:
+        from .world.errors import WorldReadOnly  # noqa: PLC0415
+
+        raise WorldReadOnly(f"put({collection!r}, ...) reached a read-only handle")
+
+    def change(
+        self, collection: str, key: str, changes: Mapping[str, Any], *, by: str = ""
+    ) -> int:
+        from .world.errors import WorldReadOnly  # noqa: PLC0415
+
+        raise WorldReadOnly(f"change({collection!r}, {key!r}, ...) reached a read-only handle")
+
+    def drop(self, collection: str, key: str = "", *, by: str = "") -> int:
+        from .world.errors import WorldReadOnly  # noqa: PLC0415
+
+        raise WorldReadOnly(f"drop({collection!r}, {key!r}) reached a read-only handle")
+
+    def call(self, name: str, arguments: Mapping[str, Any] | None = None) -> Call:
+        from .world.errors import WorldReadOnly  # noqa: PLC0415
+
+        raise WorldReadOnly(f"call({name!r}, ...) reached a read-only handle")
+
+    def write_file(self, workspace: str, path: str, content: str) -> None:
+        from .world.errors import WorldReadOnly  # noqa: PLC0415
+
+        raise WorldReadOnly("write_file reached a read-only handle")
+
+
+def _as_read_only_hybrid_world(world: Any) -> Any:
+    if world is None:
         return None
-    has_world_backing = (
-        (root / "database.sqlite").is_file()
+    if hasattr(world, "read_only") and callable(world.read_only):
+        return world.read_only()
+    return _ReadOnlyHybridWorld(world)
+
+
+def _bundle_has_world_backing(bundle_dir: Path) -> bool:
+    root = Path(bundle_dir)
+    if not (root / "manifest.json").is_file():
+        return False
+    return (
+        (root / "world.sqlite").is_file()
+        or (root / "database.sqlite").is_file()
         or (root / "handlers").is_dir()
         or (root / "state.json").is_file()
         or (root / "environment.json").is_file()
     )
-    if not has_world_backing:
-        return None
+
+
+def _scenario_requires_hybrid_world(
+    bundle_dir: Path,
+    source_key: str,
+    scenario_doc: Mapping[str, Any],
+    scenario: Any,
+    hybrid_openai_tools: Sequence[Mapping[str, Any]],
+) -> bool:
+    """Return True when this scenario requires hybrid world tools & checks (P2-2)."""
+    if not hybrid_openai_tools:
+        return False
+    if scenario_doc.get("hybrid") is False:
+        return False
+    if isinstance(scenario_doc.get("tools"), list) and len(scenario_doc["tools"]) == 0:
+        return False
+    if _bundle_has_world_backing(bundle_dir):
+        return True
+    setup_path = Path(bundle_dir) / "scenarios" / source_key / "setup.py"
+    if setup_path.is_file():
+        return True
+    for goal in getattr(scenario, "sub_goals", None) or ():
+        gname = str(getattr(goal, "name", "") or "").strip().lower()
+        if gname.startswith(("state:", "calls:")):
+            return True
+        if str(getattr(goal, "verifier", "") or "").strip().lower() == "code":
+            return True
+        if callable(getattr(goal, "check", None)) and not getattr(goal, "judged", ""):
+            return True
+    return False
+
+
+def _open_hybrid_world_for_scenario(bundle_dir: Path, source_key: str) -> Any:
+    """Restore an isolated world snapshot and run ``setup.py``; fail closed on errors (P1-1 / P2-3)."""
+    root = Path(bundle_dir)
+    if not _bundle_has_world_backing(root):
+        raise _HybridWorldSetupError(
+            f"{source_key}: hybrid scenario requires world snapshot backing in {root.name}",
+            code="world_unavailable",
+        )
     try:
         from .world.snapshot import restore as restore_world  # noqa: PLC0415
 
-        world = restore_world(root, isolate_source=False)
+        # P2-3: Respect active source-isolation policy (isolate_source=None delegates to
+        # `source_isolation_active()` so PER_USER runs isolate handlers in HandlerSession).
+        world = restore_world(root, isolate_source=None)
     except Exception as exc:  # noqa: BLE001
-        logger.debug(
-            "hybrid world restore skipped for %s (%s: %s)",
-            source_key,
-            type(exc).__name__,
-            exc,
-        )
-        return None
+        raise _HybridWorldSetupError(
+            f"{source_key}: hybrid world restore failed ({type(exc).__name__}: {exc})",
+            code="world_unavailable",
+        ) from exc
 
     setup_path = root / "scenarios" / source_key / "setup.py"
     if setup_path.is_file() and not setup_path.is_symlink():
@@ -4695,23 +4919,23 @@ def _open_hybrid_world_for_scenario(bundle_dir: Path, source_key: str) -> Any | 
 
             setup_code = setup_path.read_text(encoding="utf-8")
             if setup_code.strip():
-                run_scenario_code(
+                outcome = run_scenario_code(
                     setup_code, f"{source_key}/setup.py", "setup", world
                 )
+                if not getattr(outcome, "ok", True) or getattr(outcome, "broken", False):
+                    detail = str(getattr(outcome, "said", "") or "setup() failed").strip()
+                    raise RuntimeError(detail)
         except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "hybrid world setup.py failed for %s: %s: %s",
-                source_key,
-                type(exc).__name__,
-                exc,
-            )
             close_fn = getattr(world, "close", None)
             if callable(close_fn):
                 try:
                     close_fn()
                 except Exception:  # noqa: BLE001
                     pass
-            return None
+            raise _HybridWorldSetupError(
+                f"{source_key}: hybrid world setup.py failed ({type(exc).__name__}: {exc})",
+                code="setup_crashed",
+            ) from exc
     return world
 
 
@@ -4826,15 +5050,34 @@ async def _run_hybrid_media_with_tools(
                             )
                         )
                     elif world is not None:
-                        res_obj = await asyncio.to_thread(world.call, tool_name, **args)
-                        calls.append(
-                            Call(
-                                name=tool_name,
-                                arguments=args,
-                                result=res_obj,
-                                ok=True,
+                        # P0-1: GeneratedWorld.call(name, arguments=None) -> Call takes a dict
+                        # (NEVER **args) and returns a Call dataclass directly; preserve its real
+                        # ok/refused/error/result without double-wrapping.
+                        call_obj = await asyncio.to_thread(world.call, tool_name, args)
+                        if isinstance(call_obj, Call):
+                            calls.append(call_obj)
+                            if call_obj.ok and not call_obj.refused:
+                                res_obj = call_obj.result
+                            else:
+                                err_payload: dict[str, Any] = {
+                                    "ok": False,
+                                    "error": call_obj.error or "tool call failed",
+                                }
+                                if call_obj.refused:
+                                    err_payload["refused"] = True
+                                if call_obj.result is not None:
+                                    err_payload["result"] = call_obj.result
+                                res_obj = err_payload
+                        else:
+                            res_obj = call_obj
+                            calls.append(
+                                Call(
+                                    name=tool_name,
+                                    arguments=args,
+                                    result=res_obj,
+                                    ok=True,
+                                )
                             )
-                        )
                     else:
                         res_obj = {"ok": False, "error": f"tool {tool_name!r} unavailable"}
                         calls.append(
@@ -5043,311 +5286,343 @@ class MaterializedSuiteRunner:
         hybrid_openai_tools: list[dict[str, Any]] = []
         hybrid_world: Any | None = None
         if verifier_id not in ("wordle_exact.v1", "portsim_berth.v1", "airops_recovery.v1"):
-            hybrid_openai_tools = _load_bundle_openai_tools(self._bundle_dir)
-            if hybrid_openai_tools and self._tool_executor is None:
-                hybrid_world = await asyncio.to_thread(
-                    _open_hybrid_world_for_scenario,
+            candidate_tools = _load_bundle_openai_tools(self._bundle_dir)
+            if candidate_tools and (
+                self._tool_executor is not None
+                or _scenario_requires_hybrid_world(
                     self._bundle_dir,
                     source_key,
+                    scenario_doc,
+                    scenario,
+                    candidate_tools,
                 )
-
-        async def _execute_agent() -> tuple[
-            str, Transcript, list[Call], dict[str, Any] | None, int
-        ]:
-            if verifier_id == "wordle_exact.v1":
-                assert gt_for_oracle is not None
-                return await _run_wordle_interactive(
-                    client=client,
-                    model=self._spec.model,
-                    instructions=self._spec.instructions,
-                    prompt=prompt,
-                    ground_truth=gt_for_oracle,
-                )
-            if verifier_id in ("portsim_berth.v1", "airops_recovery.v1"):
-                assert gt_for_oracle is not None
-                sim_domain = (
-                    "airops" if verifier_id == "airops_recovery.v1" else "portsim"
-                )
-                return await _run_discrete_event_interactive(
-                    client=client,
-                    model=self._spec.model,
-                    instructions=self._spec.instructions,
-                    prompt=prompt,
-                    sim_domain=sim_domain,
-                    ground_truth=gt_for_oracle,
-                )
-            if hybrid_openai_tools and (
-                self._tool_executor is not None or hybrid_world is not None
             ):
-                return await _run_hybrid_media_with_tools(
-                    client=client,
-                    model=self._spec.model,
-                    instructions=self._spec.instructions,
-                    user_content=user_content,
-                    transcript_user_text=transcript_user_text,
-                    openai_tools=hybrid_openai_tools,
-                    world=hybrid_world,
-                    tool_executor=self._tool_executor,
-                    scenario_key=scenario.scenario_key,
-                )
-            user_at = time.time()
-            try:
-                (
-                    _response,
-                    answer_text,
-                    _tool_calls,
-                    _finish_reason,
-                    _safety_meta,
-                    tokens,
-                ) = await _chat_completion_with_empty_retry(
-                    client,
-                    model=self._spec.model,
-                    messages=[
-                        {"role": "system", "content": self._spec.instructions},
-                        {"role": "user", "content": user_content},
-                    ],
-                    scenario_key=scenario.scenario_key,
-                )
-            except _EmptyProviderResponseError as exc:
-                exc.transcript = Transcript(
-                    exchanges=[
-                        Exchange(speaker="customer", text=transcript_user_text, at=user_at),
-                        Exchange(speaker="agent", text="", at=time.time()),
-                    ],
-                    ended="empty_provider_response",
-                )
-                raise
-            agent_at = time.time()
-            tr = Transcript(
-                exchanges=[
-                    Exchange(speaker="customer", text=transcript_user_text, at=user_at),
-                    Exchange(speaker="agent", text=answer_text, at=agent_at),
-                ],
-                ended="finished",
-            )
-            return answer_text, tr, [], None, tokens
+                hybrid_openai_tools = candidate_tools
+                if self._tool_executor is None:
+                    # P1-1: Fail closed with an ENVIRONMENT errored receipt if world restore
+                    # or setup.py fails, rather than silently dropping tools & world checks.
+                    try:
+                        hybrid_world = await asyncio.to_thread(
+                            _open_hybrid_world_for_scenario,
+                            self._bundle_dir,
+                            source_key,
+                        )
+                    except _HybridWorldSetupError as exc:
+                        await _close_client(client)
+                        return self._errored_receipt(
+                            scenario,
+                            attempt=attempt,
+                            domain=FailureDomain.ENVIRONMENT.value,
+                            code=exc.code,
+                            message=str(exc),
+                        )
 
         try:
-            (
-                final_answer,
-                transcript,
-                calls,
-                procedural_state,
-                agent_tokens,
-            ) = await asyncio.wait_for(
-                _execute_agent(),
-                timeout=self._scenario_timeout_s,
-            )
-        except Exception as exc:  # noqa: BLE001
-            failure_exc = exc
-            if isinstance(exc, _EmptyProviderResponseError):
-                agent_tokens = exc.tokens
-                transcript = exc.transcript
-                calls = list(exc.calls)
-        finally:
-            try:
-                await _close_client(client)
-            finally:
-                await _record_text_usage(
-                    self._context.usage_reporter,
-                    scenario_key=scenario.scenario_key,
-                    started=started,
-                    funding=funding,
-                    transcript=transcript,
-                    failure=failure_exc,
-                    agent_tokens=agent_tokens,
-                )
-
-        ended = datetime.now(timezone.utc)
-        if failure_exc is not None:
-            if hybrid_world is not None and callable(getattr(hybrid_world, "close", None)):
+            async def _execute_agent() -> tuple[
+                str, Transcript, list[Call], dict[str, Any] | None, int
+            ]:
+                if verifier_id == "wordle_exact.v1":
+                    assert gt_for_oracle is not None
+                    return await _run_wordle_interactive(
+                        client=client,
+                        model=self._spec.model,
+                        instructions=self._spec.instructions,
+                        prompt=prompt,
+                        ground_truth=gt_for_oracle,
+                    )
+                if verifier_id in ("portsim_berth.v1", "airops_recovery.v1"):
+                    assert gt_for_oracle is not None
+                    sim_domain = (
+                        "airops" if verifier_id == "airops_recovery.v1" else "portsim"
+                    )
+                    return await _run_discrete_event_interactive(
+                        client=client,
+                        model=self._spec.model,
+                        instructions=self._spec.instructions,
+                        prompt=prompt,
+                        sim_domain=sim_domain,
+                        ground_truth=gt_for_oracle,
+                    )
+                if hybrid_openai_tools and (
+                    self._tool_executor is not None or hybrid_world is not None
+                ):
+                    return await _run_hybrid_media_with_tools(
+                        client=client,
+                        model=self._spec.model,
+                        instructions=self._spec.instructions,
+                        user_content=user_content,
+                        transcript_user_text=transcript_user_text,
+                        openai_tools=hybrid_openai_tools,
+                        world=hybrid_world,
+                        tool_executor=self._tool_executor,
+                        scenario_key=scenario.scenario_key,
+                    )
+                user_at = time.time()
                 try:
-                    hybrid_world.close()
-                except Exception:  # noqa: BLE001
-                    pass
-            if isinstance(failure_exc, _EmptyProviderResponseError):
-                err_transcript_id: str | None = None
-                if transcript is not None:
-                    try:
-                        err_transcript_id = await self._adapter.upload_artifact(
-                            transcript.artifact(),
-                            kind=ArtifactKind.TRANSCRIPT,
-                            scenario_key=scenario.scenario_key,
-                        )
-                    except Exception:  # noqa: BLE001
-                        err_transcript_id = None
-                err_call_summary = CallSummary(
-                    started_at=format_rfc3339_millis(started),
-                    ended_at=format_rfc3339_millis(ended),
-                    duration_ms=_duration_ms(started, ended),
-                    turns=len(transcript.exchanges) if transcript else 0,
-                    transcript_artifact=err_transcript_id,
-                    stop_reason="empty_provider_response",
+                    (
+                        _response,
+                        answer_text,
+                        _tool_calls,
+                        _finish_reason,
+                        _safety_meta,
+                        tokens,
+                    ) = await _chat_completion_with_empty_retry(
+                        client,
+                        model=self._spec.model,
+                        messages=[
+                            {"role": "system", "content": self._spec.instructions},
+                            {"role": "user", "content": user_content},
+                        ],
+                        scenario_key=scenario.scenario_key,
+                    )
+                except _EmptyProviderResponseError as exc:
+                    exc.transcript = Transcript(
+                        exchanges=[
+                            Exchange(speaker="customer", text=transcript_user_text, at=user_at),
+                            Exchange(speaker="agent", text="", at=time.time()),
+                        ],
+                        ended="empty_provider_response",
+                    )
+                    raise
+                agent_at = time.time()
+                tr = Transcript(
+                    exchanges=[
+                        Exchange(speaker="customer", text=transcript_user_text, at=user_at),
+                        Exchange(speaker="agent", text=answer_text, at=agent_at),
+                    ],
+                    ended="finished",
                 )
-                err_details: dict[str, Any] = {
-                    "finish_reason": failure_exc.finish_reason,
-                    "retry_finish_reason": failure_exc.retry_finish_reason,
-                    **failure_exc.safety_metadata,
-                }
+                return answer_text, tr, [], None, tokens
+
+            try:
+                (
+                    final_answer,
+                    transcript,
+                    calls,
+                    procedural_state,
+                    agent_tokens,
+                ) = await asyncio.wait_for(
+                    _execute_agent(),
+                    timeout=self._scenario_timeout_s,
+                )
+            except Exception as exc:  # noqa: BLE001
+                failure_exc = exc
+                if isinstance(exc, _EmptyProviderResponseError):
+                    agent_tokens = exc.tokens
+                    transcript = exc.transcript
+                    calls = list(exc.calls)
+            finally:
+                try:
+                    await _close_client(client)
+                finally:
+                    await _record_text_usage(
+                        self._context.usage_reporter,
+                        scenario_key=scenario.scenario_key,
+                        started=started,
+                        funding=funding,
+                        transcript=transcript,
+                        failure=failure_exc,
+                        agent_tokens=agent_tokens,
+                    )
+
+            ended = datetime.now(timezone.utc)
+            if failure_exc is not None:
+                if isinstance(failure_exc, _EmptyProviderResponseError):
+                    err_transcript_id: str | None = None
+                    if transcript is not None:
+                        try:
+                            err_transcript_id = await self._adapter.upload_artifact(
+                                transcript.artifact(),
+                                kind=ArtifactKind.TRANSCRIPT,
+                                scenario_key=scenario.scenario_key,
+                            )
+                        except Exception:  # noqa: BLE001
+                            err_transcript_id = None
+                    err_call_summary = CallSummary(
+                        started_at=format_rfc3339_millis(started),
+                        ended_at=format_rfc3339_millis(ended),
+                        duration_ms=_duration_ms(started, ended),
+                        turns=len(transcript.exchanges) if transcript else 0,
+                        transcript_artifact=err_transcript_id,
+                        stop_reason="empty_provider_response",
+                    )
+                    err_details: dict[str, Any] = {
+                        "finish_reason": failure_exc.finish_reason,
+                        "retry_finish_reason": failure_exc.retry_finish_reason,
+                        **failure_exc.safety_metadata,
+                    }
+                    return self._errored_receipt(
+                        scenario,
+                        attempt=attempt,
+                        domain=FailureDomain.INFRASTRUCTURE.value,
+                        code="empty_provider_response",
+                        message=str(failure_exc),
+                        call_summary=err_call_summary,
+                        details=err_details,
+                    )
+                retryable = _is_retryable_llm_error(failure_exc)
+                code = getattr(failure_exc, "code", None) or (
+                    "call_failed" if retryable else "target_agent_failed"
+                )
+                domain = (
+                    FailureDomain.INFRASTRUCTURE.value
+                    if retryable
+                    else FailureDomain.AGENT.value
+                )
                 return self._errored_receipt(
                     scenario,
                     attempt=attempt,
-                    domain=FailureDomain.INFRASTRUCTURE.value,
-                    code="empty_provider_response",
-                    message=str(failure_exc),
-                    call_summary=err_call_summary,
-                    details=err_details,
+                    domain=domain,
+                    code=str(code),
+                    message=f"hosted_agent_failed: {type(failure_exc).__name__}: {failure_exc}",
+                    started=started,
+                    ended=ended,
+                    turns=len(transcript.exchanges) if transcript else 0,
                 )
-            retryable = _is_retryable_llm_error(failure_exc)
-            code = getattr(failure_exc, "code", None) or (
-                "call_failed" if retryable else "target_agent_failed"
-            )
-            domain = (
-                FailureDomain.INFRASTRUCTURE.value
-                if retryable
-                else FailureDomain.AGENT.value
-            )
-            return self._errored_receipt(
-                scenario,
-                attempt=attempt,
-                domain=domain,
-                code=str(code),
-                message=f"hosted_agent_failed: {type(failure_exc).__name__}: {failure_exc}",
-                started=started,
-                ended=ended,
-                turns=len(transcript.exchanges) if transcript else 0,
+
+            assert transcript is not None
+            transcript_id: str | None = None
+            try:
+                transcript_id = await self._adapter.upload_artifact(
+                    transcript.artifact(),
+                    kind=ArtifactKind.TRANSCRIPT,
+                    scenario_key=scenario.scenario_key,
+                )
+                await _upload_tool_trace(
+                    self._adapter,
+                    calls,
+                    scenario_key=scenario.scenario_key,
+                    binding=None,
+                    **({"call_execution_id": call_execution_id} if call_execution_id else {}),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "materialized scenario %s artifact upload failed: %s",
+                    scenario.scenario_key,
+                    exc,
+                )
+
+            call_summary = CallSummary(
+                started_at=format_rfc3339_millis(started),
+                ended_at=format_rfc3339_millis(ended),
+                duration_ms=_duration_ms(started, ended),
+                turns=len(transcript.exchanges),
+                transcript_artifact=transcript_id,
             )
 
-        assert transcript is not None
-        transcript_id: str | None = None
-        try:
-            transcript_id = await self._adapter.upload_artifact(
-                transcript.artifact(),
-                kind=ArtifactKind.TRANSCRIPT,
-                scenario_key=scenario.scenario_key,
-            )
-            await _upload_tool_trace(
-                self._adapter,
-                calls,
-                scenario_key=scenario.scenario_key,
-                binding=None,
-                **({"call_execution_id": call_execution_id} if call_execution_id else {}),
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "materialized scenario %s artifact upload failed: %s",
-                scenario.scenario_key,
-                exc,
-            )
+            # Trusted controller-only deterministic grading AFTER agent execution finishes (INV-2).
+            try:
+                ground_truth = await asyncio.to_thread(
+                    _load_private_ground_truth, self._bundle_dir, source_key
+                )
+                grade = await asyncio.to_thread(
+                    grade_materialized_response,
+                    scenario_doc,
+                    ground_truth,
+                    answer=final_answer,
+                    procedural_state=procedural_state,
+                )
+            except Exception as exc:  # noqa: BLE001
+                label = verifier_id or "materialized_verifier"
+                logger.warning(
+                    "materialized scenario %s (%s) verifier raised %s",
+                    source_key,
+                    label,
+                    type(exc).__name__,
+                )
+                return self._errored_receipt(
+                    scenario,
+                    attempt=attempt,
+                    domain=FailureDomain.ENVIRONMENT.value,
+                    code="verifier_failed",
+                    message=f"{label}: verifier_exception ({type(exc).__name__})",
+                    call_summary=call_summary,
+                )
 
-        call_summary = CallSummary(
-            started_at=format_rfc3339_millis(started),
-            ended_at=format_rfc3339_millis(ended),
-            duration_ms=_duration_ms(started, ended),
-            turns=len(transcript.exchanges),
-            transcript_artifact=transcript_id,
-        )
+            if not grade.graded:
+                return self._errored_receipt(
+                    scenario,
+                    attempt=attempt,
+                    domain=FailureDomain.ENVIRONMENT.value,
+                    code=grade.failure_code or "verifier_failed",
+                    message=grade.failure_detail or grade.reason,
+                    call_summary=call_summary,
+                )
 
-        # Trusted controller-only deterministic grading AFTER agent execution finishes (INV-2).
-        try:
-            ground_truth = await asyncio.to_thread(
-                _load_private_ground_truth, self._bundle_dir, source_key
-            )
-            grade = await asyncio.to_thread(
-                grade_materialized_response,
-                scenario_doc,
-                ground_truth,
-                answer=final_answer,
-                procedural_state=procedural_state,
-            )
-        except Exception as exc:  # noqa: BLE001
-            label = verifier_id or "materialized_verifier"
-            logger.warning(
-                "materialized scenario %s (%s) verifier raised %s",
-                source_key,
-                label,
-                type(exc).__name__,
-            )
-            return self._errored_receipt(
-                scenario,
-                attempt=attempt,
-                domain=FailureDomain.ENVIRONMENT.value,
-                code="verifier_failed",
-                message=f"{label}: verifier_exception ({type(exc).__name__})",
-                call_summary=call_summary,
-            )
+            # P1-B / P1-5: Filter out non-corpus world-only goals (hybrid code checks / LLM /
+            # state: / calls:) identically to HostedScheduler (`_CompiledSubGoal` carries
+            # `check` & `judged` rather than `verifier`), then route through `decide_terminal`.
+            raw_declared = list(getattr(scenario, "sub_goals", None) or ())
 
-        if not grade.graded:
-            return self._errored_receipt(
-                scenario,
-                attempt=attempt,
-                domain=FailureDomain.ENVIRONMENT.value,
-                code=grade.failure_code or "verifier_failed",
-                message=grade.failure_detail or grade.reason,
-                call_summary=call_summary,
-            )
-
-        # P1-B / P1-5: Filter out non-corpus world-only goals (hybrid code checks / LLM /
-        # state: / calls:) identically to HostedScheduler (`_CompiledSubGoal` carries
-        # `check` & `judged` rather than `verifier`), then route through `decide_terminal`.
-        raw_declared = list(getattr(scenario, "sub_goals", None) or ())
-
-        def _is_corpus_verifier_goal(goal: Any) -> bool:
-            gname = str(getattr(goal, "name", "") or "").strip().lower()
-            if gname.startswith(("state:", "calls:")):
-                return False
-            # P1-9: Deterministic verifier IDs and `field:`/`entity:`/`task:` goals MUST always
-            # be graded deterministically, even if tagged `llm` or given a `judged` description.
-            if is_deterministic_verifier_goal_name(gname):
+            def _is_corpus_verifier_goal(goal: Any) -> bool:
+                gname = str(getattr(goal, "name", "") or "").strip().lower()
+                if gname.startswith(("state:", "calls:")):
+                    return False
+                # P1-9: Deterministic verifier IDs and `field:`/`entity:`/`task:` goals MUST always
+                # be graded deterministically, even if tagged `llm` or given a `judged` description.
+                if is_deterministic_verifier_goal_name(gname):
+                    return True
+                g_ver = str(getattr(goal, "verifier", "") or "").strip().lower()
+                if g_ver in ("code", "llm"):
+                    return False
+                g_judged = str(getattr(goal, "judged", "") or "").strip()
+                if g_judged.startswith("Verifier ("):
+                    return True
+                if g_judged:
+                    return False
+                if callable(getattr(goal, "check", None)):
+                    return False
                 return True
-            g_ver = str(getattr(goal, "verifier", "") or "").strip().lower()
-            if g_ver in ("code", "llm"):
-                return False
-            g_judged = str(getattr(goal, "judged", "") or "").strip()
-            if g_judged.startswith("Verifier ("):
-                return True
-            if g_judged:
-                return False
-            if callable(getattr(goal, "check", None)):
-                return False
-            return True
 
-        declared_goals = [g for g in raw_declared if _is_corpus_verifier_goal(g)]
-        sub_goals, evaluations = build_materialized_verdict_parts(
-            grade,
-            declared_goals=declared_goals,
-            has_calls=bool(calls),
-        )
-        # P0-B: If a hybrid world ran alongside media extraction, evaluate its declarative
-        # `expected_state`/`expected_calls` predicates and any deterministic world code checks
-        # against the live world so hybrid world sub-goals are measured rather than silently dropped.
-        try:
+            declared_goals = [g for g in raw_declared if _is_corpus_verifier_goal(g)]
+            sub_goals, evaluations = build_materialized_verdict_parts(
+                grade,
+                declared_goals=declared_goals,
+                has_calls=bool(calls),
+            )
+            # P0-2 + P1-1 + P1-2: Evaluate hybrid world code checks and declarative
+            # `expected_state`/`expected_calls` predicates against a real read-only adapter
+            # with HostedScheduler parity (timeouts, exception -> check_broken, verdict.broken
+            # -> check_broken, missing private check -> check_broken, `_allows_read_only_guard`).
             if hybrid_world is not None or (hybrid_openai_tools and self._tool_executor is not None):
                 from .hosted_scheduler import (  # noqa: PLC0415
+                    CHECK_TIMEOUT_SECONDS,
+                    _allows_read_only_guard,
                     _classify_check,
                     _evaluate_hybrid_gt_predicates,
                     _has_committed_read_only_activity,
                     _has_hybrid_world_activity,
                     _load_tool_mutation_map,
+                    _private_check_catalogue_names,
                     resolve_private_check,
                 )
 
-                check_handle = (
-                    hybrid_world.read_only()
-                    if hybrid_world is not None and hasattr(hybrid_world, "read_only")
-                    else hybrid_world
-                )
+                check_handle = _as_read_only_hybrid_world(hybrid_world)
                 merged_sub_goals = list(sub_goals)
                 existing_sg_names = {g.name for g in merged_sub_goals}
                 if hybrid_world is not None:
                     tool_mut_map = _load_tool_mutation_map(self._bundle_dir)
+                    required_private_checks = _private_check_catalogue_names(self._bundle_dir)
                     declared_corpus_ids = {id(g) for g in declared_goals}
                     for goal in raw_declared:
                         if id(goal) in declared_corpus_ids or goal.name in existing_sg_names:
                             continue
-                        resolved_priv = resolve_private_check(
-                            self._bundle_dir, source_key, goal.name
-                        )
+                        gname_low = str(getattr(goal, "name", "") or "").strip().lower()
+                        if gname_low.startswith(("state:", "calls:")):
+                            continue
+                        try:
+                            resolved_priv = resolve_private_check(
+                                self._bundle_dir, source_key, goal.name
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            return self._errored_receipt(
+                                scenario,
+                                attempt=attempt,
+                                domain=FailureDomain.ENVIRONMENT.value,
+                                code="check_broken",
+                                message=f"{source_key}: private check {goal.name!r} failed to load ({type(exc).__name__}: {exc})",
+                                call_summary=call_summary,
+                            )
                         check_fn = resolved_priv
                         if (
                             check_fn is None
@@ -5356,8 +5631,47 @@ class MaterializedSuiteRunner:
                         ):
                             check_fn = goal.check
                         if check_fn is None:
+                            is_required_code = (
+                                goal.name in required_private_checks
+                                or str(getattr(goal, "verifier", "") or "").strip().lower() == "code"
+                                or bool(getattr(goal, "private_check", False))
+                            )
+                            if is_required_code:
+                                return self._errored_receipt(
+                                    scenario,
+                                    attempt=attempt,
+                                    domain=FailureDomain.ENVIRONMENT.value,
+                                    code="check_broken",
+                                    message=(
+                                        f"{source_key}: deterministic private/code check "
+                                        f"{goal.name!r} is missing"
+                                    ),
+                                    call_summary=call_summary,
+                                )
                             continue
-                        raw_val = await asyncio.to_thread(check_fn, check_handle, calls)
+                        try:
+                            raw_val = await asyncio.wait_for(
+                                asyncio.to_thread(check_fn, check_handle, calls),
+                                timeout=CHECK_TIMEOUT_SECONDS,
+                            )
+                        except asyncio.TimeoutError:
+                            return self._errored_receipt(
+                                scenario,
+                                attempt=attempt,
+                                domain=FailureDomain.ENVIRONMENT.value,
+                                code="check_timeout",
+                                message=f"{goal.name}: check() timed out after {CHECK_TIMEOUT_SECONDS}s",
+                                call_summary=call_summary,
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            return self._errored_receipt(
+                                scenario,
+                                attempt=attempt,
+                                domain=FailureDomain.ENVIRONMENT.value,
+                                code="check_broken",
+                                message=f"{goal.name}: check() raised {type(exc).__name__}: {exc}",
+                                call_summary=call_summary,
+                            )
                         has_mut_act = _has_hybrid_world_activity(
                             calls,
                             None,
@@ -5371,11 +5685,20 @@ class MaterializedSuiteRunner:
                             raw_val,
                             require_explicit_or_evidence=True,
                             has_activity=has_mut_act,
-                            allow_silent_noop=(
-                                bool(getattr(goal, "allows_zero_activity", False))
-                                and has_ro_act
+                            allow_silent_noop=_allows_read_only_guard(
+                                goal,
+                                has_read_only_activity=has_ro_act,
                             ),
                         )
+                        if verdict.broken:
+                            return self._errored_receipt(
+                                scenario,
+                                attempt=attempt,
+                                domain=FailureDomain.ENVIRONMENT.value,
+                                code="check_broken",
+                                message=f"{goal.name}: check() returned invalid value {raw_val!r}",
+                                call_summary=call_summary,
+                            )
                         merged_sub_goals.append(
                             SubGoalResult(
                                 name=goal.name,
@@ -5399,13 +5722,14 @@ class MaterializedSuiteRunner:
                         merged_sub_goals.append(hg)
                         existing_sg_names.add(hg.name)
                 sub_goals = tuple(merged_sub_goals)
+            decision = decide_terminal(sub_goals)
         finally:
+            # P2-1: Always close hybrid_world on every exit path (including early returns & CancelledError).
             if hybrid_world is not None and callable(getattr(hybrid_world, "close", None)):
                 try:
                     hybrid_world.close()
                 except Exception:  # noqa: BLE001
                     pass
-        decision = decide_terminal(sub_goals)
 
         played_media_artifact_id: str | None = None
         try:

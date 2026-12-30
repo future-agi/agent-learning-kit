@@ -1345,3 +1345,82 @@ def test_p0_a_multipage_json_invoke_pdf_and_explicit_multifile_modes(
     assert isinstance(kwargs_multi["files"], list)
     assert len(kwargs_multi["files"]) == 2
 
+
+def test_p1_5_http_json_accepts_multiple_files_default_field_and_stitch_bounds(
+    tmp_path: Path,
+) -> None:
+    """P1-5: http_json + accepts_multiple_files=True delivers all pages even for field_name='media'; stitch caps pages & bytes."""
+    import base64
+
+    from fi.alk.harness.materialized_runner import stitch_multipage_images
+
+    p1 = tmp_path / "page_1.png"
+    p2 = tmp_path / "page_2.png"
+    p3 = tmp_path / "page_3.png"
+    p1.write_bytes(_make_colored_png((200, 10, 10), (120, 80)))
+    p2.write_bytes(_make_colored_png((10, 200, 10), (120, 80)))
+    p3.write_bytes(_make_colored_png((10, 10, 200), (120, 80)))
+
+    runner = ContainerAgentCallRunner(
+        "http://127.0.0.1:8080",
+        contract={
+            "protocol": "http_json",
+            "path": "/extract",
+            "accepts_multiple_files": True,
+        },
+    )
+    resolved_cls = runner._build_request.__globals__["_ResolvedMedia"]
+    _, _, _, req_kwargs = runner._build_request(
+        scenario_key="doc3",
+        thread_id="t1",
+        prompt="Extract",
+        user_content="Extract",
+        media_entries=[],
+        primary_media=resolved_cls("page_1.png", p1.read_bytes(), "image/png"),
+        all_media=[
+            resolved_cls("page_1.png", p1.read_bytes(), "image/png"),
+            resolved_cls("page_2.png", p2.read_bytes(), "image/png"),
+            resolved_cls("page_3.png", p3.read_bytes(), "image/png"),
+        ],
+        pdf_media=None,
+        accepts_pdf=False,
+    )
+    body = req_kwargs["json"]
+    # Default field_name is "media"; MUST contain ALL 3 base64 pages as a list (never drop pages 2..3!)
+    assert isinstance(body["media"], list)
+    assert len(body["media"]) == 3
+    assert [base64.b64decode(item) for item in body["media"]] == [
+        p1.read_bytes(),
+        p2.read_bytes(),
+        p3.read_bytes(),
+    ]
+    assert body["page_count"] == 3
+    assert len(body["media_pages"]) == 3
+
+    # Stitch page-count cap (> 6 pages returns None instead of squashing into unreadable strip)
+    seven_pages = [(p1.read_bytes(), "image/png") for _ in range(7)]
+    assert stitch_multipage_images(seven_pages) is None
+
+    # Stitch byte-cap compresses cleanly under max_bytes (downscale + JPEG fallback)
+    noisy_pages = []
+    import io
+    import random
+
+    from PIL import Image
+
+    rng = random.Random(7)
+    for _ in range(2):
+        im = Image.new("RGB", (400, 300))
+        im.putdata(
+            [(rng.randrange(256), rng.randrange(256), rng.randrange(256)) for _ in range(400 * 300)]
+        )
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        noisy_pages.append((buf.getvalue(), "image/png"))
+    bounded = stitch_multipage_images(noisy_pages, max_bytes=45_000)
+    assert bounded is not None
+    assert len(bounded) <= 45_000
+    with Image.open(io.BytesIO(bounded)) as check_im:
+        assert check_im.width > 0 and check_im.height > 0
+
+

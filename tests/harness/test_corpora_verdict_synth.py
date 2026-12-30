@@ -1179,4 +1179,95 @@ def test_w3_p1_n1_damage_verifier_fails_on_hallucinated_non_derivable_occluded_f
     assert dec_pass.score == pytest.approx(1.0)
 
 
+def test_w3_p1_1_damage_verifier_derives_tax_balance_and_clinical_lab_fields() -> None:
+    """W3-P1-1: Honest arithmetic derivation of occluded tax, GST split, bank balance, and lab deltas PASSES."""
+    from fi.alk.harness.corpora.verdict import document_fields_with_damage_verifier
+
+    # 1. Invoice tax_amount = grand_total - subtotal (non-RCM) -> PASS!
+    inv_ref = {
+        "subtotal": "100000.00",
+        "tax_amount": None,
+        "grand_total": "118000.00",
+        "cgst_total": None,
+        "sgst_total": "9000.00",
+        "igst_total": "0.00",
+    }
+    inv_pred = {
+        "subtotal": "100000.00",
+        "tax_amount": "18000.00",
+        "grand_total": "118000.00",
+        "cgst_total": "9000.00",
+        "sgst_total": "9000.00",
+        "igst_total": "0.00",
+    }
+    dec_inv = document_fields_with_damage_verifier(
+        _fields_record(
+            json.dumps(inv_pred),
+            inv_ref,
+            metadata={
+                "occluded_fields": ["tax_amount", "cgst_total"],
+                "occlusion_fractions": {"tax_amount": 0.90, "cgst_total": 0.85},
+                "pass_threshold": 0.90,
+            },
+        )
+    )
+    assert dec_inv.status is Status.PASSED
+    assert set(dec_inv.provenance["details"]["derived_occluded_fields"]) == {"tax_amount", "cgst_total"}
+    assert dec_inv.provenance["details"]["hallucinated_occluded_fields"] == []
+
+    # 2. RCM invoice: tax_amount MUST NOT be falsely derived as grand_total - subtotal == 0!
+    rcm_ref = {
+        "reverse_charge": "Yes",
+        "subtotal": "100000.00",
+        "tax_amount": None,
+        "grand_total": "100000.00",
+    }
+    dec_rcm = document_fields_with_damage_verifier(
+        _fields_record(
+            json.dumps({"reverse_charge": "Yes", "subtotal": "100000.00", "tax_amount": "0.00", "grand_total": "100000.00"}),
+            rcm_ref,
+            metadata={"occluded_fields": ["tax_amount"], "pass_threshold": 0.75},
+        )
+    )
+    assert dec_rcm.status is Status.FAILED
+    assert dec_rcm.provenance["details"]["hallucinated_occluded_fields"] == ["tax_amount"]
+
+    # 3. Bank statement closing_balance = opening_balance + total_credits - total_debits -> PASS!
+    bank_ref = {
+        "opening_balance": "50000.00",
+        "total_credits": "25000.00",
+        "total_debits": "12500.00",
+        "closing_balance": None,
+    }
+    dec_bank = document_fields_with_damage_verifier(
+        _fields_record(
+            json.dumps({**bank_ref, "closing_balance": "62500.00"}),
+            bank_ref,
+            metadata={"occluded_fields": ["closing_balance"], "pass_threshold": 0.90},
+        )
+    )
+    assert dec_bank.status is Status.PASSED
+    assert dec_bank.provenance["details"]["derived_occluded_fields"] == ["closing_balance"]
+
+    # 4. Clinical lab deltas: analyte_ibil = TBIL - DBIL and analyte_glob = TPROT - ALB -> PASS!
+    lab_ref = {
+        "analyte_tbil": "1.20",
+        "analyte_dbil": "0.30",
+        "analyte_ibil": None,
+        "analyte_tprot": "7.40",
+        "analyte_alb": "4.20",
+        "analyte_glob": None,
+    }
+    dec_lab = document_fields_with_damage_verifier(
+        _fields_record(
+            json.dumps({**lab_ref, "analyte_ibil": "0.90", "analyte_glob": "3.20"}),
+            lab_ref,
+            metadata={"occluded_fields": ["analyte_ibil", "analyte_glob"], "pass_threshold": 0.90},
+        )
+    )
+    assert dec_lab.status is Status.PASSED
+    assert set(dec_lab.provenance["details"]["derived_occluded_fields"]) == {"analyte_ibil", "analyte_glob"}
+
+
+
 

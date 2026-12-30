@@ -3146,16 +3146,16 @@ def test_w3_p1_n3_empty_provider_response_retries_once_and_errors_with_finish_re
     assert calls_1["n"] == 2
     assert rec_ok.status == "passed", rec_ok
 
-    # Case 2: Both attempts return empty `""` with finish_reason="safety" -> infrastructure ERRORED (NOT failed!)
+    # Case 2: Both attempts return transient empty `""` with finish_reason="stop" -> infrastructure ERRORED!
     calls_2 = {"n": 0}
 
-    class _AlwaysEmptySafety:
+    class _AlwaysEmptyStop:
         async def create(self, **_kwargs: Any) -> Any:
             calls_2["n"] += 1
             return SimpleNamespace(
                 choices=[
                     SimpleNamespace(
-                        finish_reason="safety",
+                        finish_reason="stop",
                         message=SimpleNamespace(content="   ", tool_calls=None),
                     )
                 ],
@@ -3167,7 +3167,7 @@ def test_w3_p1_n3_empty_provider_response_retries_once_and_errors_with_finish_re
         adapter=_Adapter(),  # type: ignore[arg-type]
         context=fake_ctx,  # type: ignore[arg-type]
         client_factory=lambda: SimpleNamespace(
-            chat=SimpleNamespace(completions=_AlwaysEmptySafety())
+            chat=SimpleNamespace(completions=_AlwaysEmptyStop())
         ),
     )
     rec_err = asyncio.run(runner_empty.run_scenario(sc_obj, attempt=1))  # type: ignore[arg-type]
@@ -3176,10 +3176,53 @@ def test_w3_p1_n3_empty_provider_response_retries_once_and_errors_with_finish_re
     assert rec_err.failure is not None
     assert rec_err.failure.domain == "infrastructure"
     assert rec_err.failure.code == "empty_provider_response"
-    assert "safety" in rec_err.failure.message
+    assert "stop" in rec_err.failure.message
     assert rec_err.failure.details is not None
-    assert rec_err.failure.details["finish_reason"] == "safety"
-    assert rec_err.failure.details["retry_finish_reason"] == "safety"
+    assert rec_err.failure.details["finish_reason"] == "stop"
+    assert rec_err.failure.details["retry_finish_reason"] == "stop"
+
+    # Case 3 (P1-4): Agent refusals, content_filter, safety, and length are NOT retried as INFRASTRUCTURE!
+    for agent_reason, refusal_text in (
+        ("content_filter", None),
+        ("safety", None),
+        ("length", None),
+        ("stop", "I cannot comply with this request."),
+    ):
+        calls_agent = {"n": 0}
+
+        class _AgentOutcomeResp:
+            def __init__(self, r: str, ref: str | None) -> None:
+                self._r = r
+                self._ref = ref
+
+            async def create(self, **_kwargs: Any) -> Any:
+                calls_agent["n"] += 1
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            finish_reason=self._r,
+                            message=SimpleNamespace(
+                                content="",
+                                refusal=self._ref,
+                                tool_calls=None,
+                            ),
+                        )
+                    ],
+                    usage=SimpleNamespace(prompt_tokens=10, completion_tokens=0),
+                )
+
+        runner_agent = MaterializedSuiteRunner(
+            bundle_dir=bundle,
+            adapter=_Adapter(),  # type: ignore[arg-type]
+            context=fake_ctx,  # type: ignore[arg-type]
+            client_factory=lambda r=agent_reason, ref=refusal_text: SimpleNamespace(
+                chat=SimpleNamespace(completions=_AgentOutcomeResp(r, ref))
+            ),
+        )
+        rec_agent = asyncio.run(runner_agent.run_scenario(sc_obj, attempt=1))  # type: ignore[arg-type]
+        assert calls_agent["n"] == 1, f"Must not retry agent outcome {agent_reason}/{refusal_text}"
+        assert rec_agent.status == "failed", rec_agent
+        assert rec_agent.failure is None
 
 
 def test_w3_p1_n2_companion_asr_error_rate_advisory_vs_gating() -> None:
@@ -3511,6 +3554,594 @@ def test_w3_p1_9_llm_judge_never_runs_for_deterministic_verifier_or_field_sub_go
     assert r_plain.sub_goals[0].held is None
     assert r_plain.sub_goals[0].judged is False
     assert "forbidden" in (r_plain.sub_goals[0].reason or "").lower()
+
+
+# ---------------------------------------------------------------------------
+# Wave-3 Part 2 Opus Audit Remediation Tests (P0-1, P0-2, P1-1..P1-5, W3-P1-3, P2s)
+# ---------------------------------------------------------------------------
+
+
+def _build_real_hybrid_sqlite_bundle(
+    root: Path,
+    *,
+    scenario_key: str = "s2_real_01",
+    setup_code: str | None = None,
+    sub_goals_catalog: list[dict[str, Any]] | None = None,
+    expected_state: list[dict[str, Any]] | None = None,
+    expected_calls: list[dict[str, Any]] | None = None,
+) -> Path:
+    """Create a real restorable GeneratedWorld SQLite snapshot bundle for P0-1/P0-2/P1-1/P1-2 tests."""
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save as save_world
+
+    world = GeneratedWorld(":memory:", kind="sqlite")
+    world.name = "ap_erp_real"
+    world.connection.executescript(
+        """
+        CREATE TABLE purchase_orders (
+            po_number TEXT PRIMARY KEY,
+            approved_amount REAL NOT NULL,
+            status TEXT NOT NULL
+        );
+        CREATE TABLE posted_invoices (
+            invoice_number TEXT PRIMARY KEY,
+            po_number TEXT NOT NULL,
+            grand_total REAL NOT NULL
+        );
+        """
+    )
+    world.connection.commit()
+    world.tools = [
+        {
+            "name": "lookup_po",
+            "description": "Look up a PO by po_number.",
+            "mutates_state": False,
+            "parameters": {
+                "type": "object",
+                "properties": {"po_number": {"type": "string"}},
+            },
+        },
+        {
+            "name": "post_invoice",
+            "description": "Post an invoice into posted_invoices.",
+            "mutates_state": True,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "invoice_number": {"type": "string"},
+                    "po_number": {"type": "string"},
+                    "grand_total": {"type": "number"},
+                },
+            },
+        },
+    ]
+    world.handlers = {
+        "lookup_po": (
+            "def handle(arguments, db):\n"
+            "    po = str(arguments.get('po_number') or '')\n"
+            "    rows = db.records('purchase_orders')\n"
+            "    for r in rows:\n"
+            "        if r.get('po_number') == po:\n"
+            "            return {'found': True, **r}\n"
+            "    return {'found': False, 'po_number': po}\n"
+        ),
+        "post_invoice": (
+            "def handle(arguments, db):\n"
+            "    inv = str(arguments.get('invoice_number') or '')\n"
+            "    po = str(arguments.get('po_number') or '')\n"
+            "    amt = float(arguments.get('grand_total') or 0.0)\n"
+            "    db.add('posted_invoices', {'invoice_number': inv, 'po_number': po, 'grand_total': amt})\n"
+            "    return {'posted': True, 'invoice_number': inv}\n"
+        ),
+    }
+    save_world(world, root)
+    world.close()
+
+    (root / "materialization_config.json").write_text(
+        json.dumps({"modality": "ocr_document"}), encoding="utf-8"
+    )
+    (root / "tools.json").write_text(json.dumps(world.tools), encoding="utf-8")
+    if sub_goals_catalog is not None:
+        (root / "sub_goals.json").write_text(
+            json.dumps({"sub_goals": sub_goals_catalog}), encoding="utf-8"
+        )
+    sc_dir = root / "scenarios" / scenario_key
+    gt_dir = root / "private" / "ground_truth"
+    sc_dir.mkdir(parents=True, exist_ok=True)
+    gt_dir.mkdir(parents=True, exist_ok=True)
+    (sc_dir / "media.png").write_bytes(_w3_colored_png((245, 245, 245)))
+    (sc_dir / "scenario.json").write_text(
+        json.dumps(
+            {
+                "scenario_key": scenario_key,
+                "modality": "ocr_document",
+                "verifier_id": "document_fields.v1",
+                "instruction": "Extract invoice fields and reconcile against ERP.",
+                "media_kind": "image",
+                "media_mime": "image/png",
+                "media_path": f"scenarios/{scenario_key}/media.png",
+            }
+        ),
+        encoding="utf-8",
+    )
+    if setup_code is not None:
+        (sc_dir / "setup.py").write_text(setup_code, encoding="utf-8")
+    gt_payload: dict[str, Any] = {
+        "verifier_id": "document_fields.v1",
+        "fields": {"invoice_number": "INV-99", "po_number": "PO-REAL-42", "grand_total": "11800.00"},
+    }
+    if expected_state is not None:
+        gt_payload["expected_state"] = expected_state
+    if expected_calls is not None:
+        gt_payload["expected_calls"] = expected_calls
+    (gt_dir / f"{scenario_key}.json").write_text(json.dumps(gt_payload), encoding="utf-8")
+    return root
+
+
+def test_w3_part2_p0_1_p0_2_real_restored_generated_world_hybrid_loop_and_readonly_state(
+    tmp_path: Path,
+) -> None:
+    """P0-1 & P0-2: Real restored GeneratedWorld.call(name, dict) + _ReadOnlyHybridWorld.state(table)."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from fi.alk.harness.materialized_runner import MaterializedSuiteRunner
+    from fi.alk.harness.releases import HOSTED_AGENT
+    from fi.alk.harness.world.errors import WorldReadOnly
+
+    bundle = _build_real_hybrid_sqlite_bundle(
+        tmp_path / "real_hybrid_bundle",
+        setup_code=(
+            "def setup(world):\n"
+            "    world.put('purchase_orders', {'po_number': 'PO-REAL-42', 'approved_amount': 11800.0, 'status': 'open'})\n"
+        ),
+        expected_state=[
+            {
+                "name": "state:posted_invoices",
+                "table": "posted_invoices",
+                "where": {"invoice_number": "INV-99", "po_number": "PO-REAL-42"},
+                "exact_rows": 1,
+            }
+        ],
+        expected_calls=[
+            {"name": "calls:lookup_po", "tool": "lookup_po"},
+            {"name": "calls:post_invoice", "tool": "post_invoice"},
+        ],
+    )
+
+    turn = {"n": 0}
+    seen_tool_results: list[dict[str, Any]] = []
+
+    class _RealWorldCompletions:
+        async def create(self, **kwargs: Any) -> Any:
+            turn["n"] += 1
+            msgs = kwargs.get("messages") or []
+            for m in msgs:
+                if isinstance(m, dict) and m.get("role") == "tool":
+                    parsed = json.loads(m["content"])
+                    if parsed not in seen_tool_results:
+                        seen_tool_results.append(parsed)
+            if turn["n"] == 1:
+                tc = SimpleNamespace(
+                    id="c1",
+                    function=SimpleNamespace(
+                        name="lookup_po",
+                        arguments=json.dumps({"po_number": "PO-REAL-42"}),
+                    ),
+                )
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(finish_reason="tool_calls", message=SimpleNamespace(content=None, tool_calls=[tc]))],
+                    usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+                )
+            if turn["n"] == 2:
+                tc = SimpleNamespace(
+                    id="c2",
+                    function=SimpleNamespace(
+                        name="post_invoice",
+                        arguments=json.dumps({"invoice_number": "INV-99", "po_number": "PO-REAL-42", "grand_total": 11800.0}),
+                    ),
+                )
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(finish_reason="tool_calls", message=SimpleNamespace(content=None, tool_calls=[tc]))],
+                    usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+                )
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="stop",
+                        message=SimpleNamespace(
+                            content=json.dumps(
+                                {
+                                    "invoice_number": "INV-99",
+                                    "po_number": "PO-REAL-42",
+                                    "grand_total": "11800.00",
+                                }
+                            ),
+                            tool_calls=None,
+                        ),
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=15),
+            )
+
+    class _Adapter:
+        async def upload_artifact(self, _data: bytes, *, kind: Any, scenario_key: str) -> str:
+            return f"art-{scenario_key}"
+
+    fake_ctx = SimpleNamespace(
+        job=SimpleNamespace(
+            job_id="job-real-hybrid",
+            run_id="run-real-hybrid",
+            agent=SimpleNamespace(
+                connector=HOSTED_AGENT,
+                config={"name": "ap", "model": "vertex_ai/gemini-3.7-flash", "instructions": "Reconcile."},
+            ),
+            metadata={},
+        ),
+        llm_config=SimpleNamespace(model="test-model"),
+        call_execution_id=lambda: "exec-real-hybrid",
+        usage_reporter=None,
+    )
+
+    readonly_enforced = {"raised": False}
+
+    def _check_posted_and_readonly(world: Any, calls: Any) -> object:
+        # Must support `world.state("posted_invoices")` (P0-2) AND block writes (WorldReadOnly)!
+        st = world.state("posted_invoices")
+        rows = st.get("posted_invoices") or []
+        try:
+            world.put("posted_invoices", {"invoice_number": "MUT", "po_number": "X", "grand_total": 1.0})
+        except WorldReadOnly:
+            readonly_enforced["raised"] = True
+        return True if (len(rows) == 1 and len(calls) == 2) else f"expected 1 row, got {rows}"
+
+    runner = MaterializedSuiteRunner(
+        bundle_dir=bundle,
+        adapter=_Adapter(),  # type: ignore[arg-type]
+        context=fake_ctx,  # type: ignore[arg-type]
+        client_factory=lambda: SimpleNamespace(
+            chat=SimpleNamespace(completions=_RealWorldCompletions())
+        ),
+    )
+    sc_obj = SimpleNamespace(
+        scenario_key="s2_real_01",
+        scenario_id="id-real-01",
+        sub_goals=(
+            SimpleNamespace(
+                name="verify_posted_row",
+                verifier="code",
+                judged="",
+                check=_check_posted_and_readonly,
+            ),
+        ),
+    )
+    receipt = asyncio.run(runner.run_scenario(sc_obj, attempt=1))  # type: ignore[arg-type]
+    assert receipt.status == "passed", receipt
+    assert readonly_enforced["raised"] is True
+    # Verify real SQLite tool outputs reached the LLM cleanly (not double-wrapped Call!)
+    assert any(r.get("found") is True and r.get("po_number") == "PO-REAL-42" for r in seen_tool_results)
+    assert any(r.get("posted") is True and r.get("invoice_number") == "INV-99" for r in seen_tool_results)
+    sg_map = {sg.name: sg for sg in receipt.sub_goals}
+    assert sg_map["document_fields_v1"].held is True
+    assert sg_map["verify_posted_row"].held is True
+    assert sg_map["state:posted_invoices"].held is True
+    assert sg_map["calls:lookup_po"].held is True
+    assert sg_map["calls:post_invoice"].held is True
+
+
+def test_w3_part2_p1_1_p1_2_hybrid_fail_closed_and_scheduler_parity(
+    tmp_path: Path,
+) -> None:
+    """P1-1 & P1-2: Never fail open on broken setup/missing private check; align check_broken & read-only guard."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from fi.alk.harness.materialized_runner import MaterializedSuiteRunner
+    from fi.alk.harness.releases import HOSTED_AGENT
+
+    class _Adapter:
+        async def upload_artifact(self, _data: bytes, *, kind: Any, scenario_key: str) -> str:
+            return f"art-{scenario_key}"
+
+    fake_ctx = SimpleNamespace(
+        job=SimpleNamespace(
+            job_id="job-p1-12",
+            run_id="run-p1-12",
+            agent=SimpleNamespace(
+                connector=HOSTED_AGENT,
+                config={"name": "ap", "model": "vertex_ai/gemini-3.7-flash", "instructions": "Reconcile."},
+            ),
+            metadata={},
+        ),
+        llm_config=SimpleNamespace(model="test-model"),
+        call_execution_id=lambda: "exec-p1-12",
+        usage_reporter=None,
+    )
+
+    class _JsonReplyOnly:
+        async def create(self, **_kwargs: Any) -> Any:
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="stop",
+                        message=SimpleNamespace(
+                            content=json.dumps({"invoice_number": "INV-99", "po_number": "PO-REAL-42", "grand_total": "11800.00"}),
+                            tool_calls=None,
+                        ),
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=10),
+            )
+
+    # 1. Broken setup.py -> ENVIRONMENT errored (setup_crashed), NEVER passes on OCR alone!
+    b_setup = _build_real_hybrid_sqlite_bundle(
+        tmp_path / "b_bad_setup",
+        setup_code="def setup(world):\n    raise RuntimeError('seed crash')\n",
+    )
+    r_setup = asyncio.run(
+        MaterializedSuiteRunner(
+            bundle_dir=b_setup,
+            adapter=_Adapter(),  # type: ignore[arg-type]
+            context=fake_ctx,  # type: ignore[arg-type]
+            client_factory=lambda: SimpleNamespace(chat=SimpleNamespace(completions=_JsonReplyOnly())),
+        ).run_scenario(SimpleNamespace(scenario_key="s2_real_01", scenario_id="id-1", sub_goals=()), attempt=1)  # type: ignore[arg-type]
+    )
+    assert r_setup.status == "errored"
+    assert r_setup.failure is not None
+    assert r_setup.failure.domain == "environment"
+    assert r_setup.failure.code == "setup_crashed"
+
+    # 2. Missing private check -> check_broken (never silently skipped!)
+    b_priv = _build_real_hybrid_sqlite_bundle(
+        tmp_path / "b_missing_priv",
+        sub_goals_catalog=[{"name": "secret_erp_check", "private_check": True, "check": "<private>"}],
+    )
+    r_priv = asyncio.run(
+        MaterializedSuiteRunner(
+            bundle_dir=b_priv,
+            adapter=_Adapter(),  # type: ignore[arg-type]
+            context=fake_ctx,  # type: ignore[arg-type]
+            client_factory=lambda: SimpleNamespace(chat=SimpleNamespace(completions=_JsonReplyOnly())),
+        ).run_scenario(
+            SimpleNamespace(
+                scenario_key="s2_real_01",
+                scenario_id="id-2",
+                sub_goals=(SimpleNamespace(name="secret_erp_check", verifier="code", judged="", check=None),),
+            ),  # type: ignore[arg-type]
+            attempt=1,
+        )
+    )
+    assert r_priv.status == "errored"
+    assert r_priv.failure is not None and r_priv.failure.code == "check_broken"
+
+    # 3. Uncaught exception inside check_fn & invalid return value (verdict.broken) -> check_broken!
+    b_chk = _build_real_hybrid_sqlite_bundle(tmp_path / "b_chk")
+    for bad_fn in (
+        lambda _w, _c: (_ for _ in ()).throw(ZeroDivisionError("oops")),
+        lambda _w, _c: 12345,
+    ):
+        r_bad = asyncio.run(
+            MaterializedSuiteRunner(
+                bundle_dir=b_chk,
+                adapter=_Adapter(),  # type: ignore[arg-type]
+                context=fake_ctx,  # type: ignore[arg-type]
+                client_factory=lambda: SimpleNamespace(chat=SimpleNamespace(completions=_JsonReplyOnly())),
+            ).run_scenario(
+                SimpleNamespace(
+                    scenario_key="s2_real_01",
+                    scenario_id="id-3",
+                    sub_goals=(SimpleNamespace(name="broken_goal", verifier="code", judged="", check=bad_fn),),
+                ),  # type: ignore[arg-type]
+                attempt=1,
+            )
+        )
+        assert r_bad.status == "errored"
+        assert r_bad.failure is not None and r_bad.failure.code == "check_broken"
+
+    # 4. Read-only refusal guard (`no_post_on_mismatch` after `lookup_po`) & explicit `allows_zero_activity=True` -> PASS!
+    turn_ro = {"n": 0}
+
+    class _ReadOnlyLookupAgent:
+        async def create(self, **_kwargs: Any) -> Any:
+            turn_ro["n"] += 1
+            if turn_ro["n"] == 1:
+                tc = SimpleNamespace(
+                    id="ro1",
+                    function=SimpleNamespace(name="lookup_po", arguments=json.dumps({"po_number": "PO-REAL-42"})),
+                )
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(finish_reason="tool_calls", message=SimpleNamespace(content=None, tool_calls=[tc]))],
+                    usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+                )
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="stop",
+                        message=SimpleNamespace(
+                            content=json.dumps({"invoice_number": "INV-99", "po_number": "PO-REAL-42", "grand_total": "11800.00"}),
+                            tool_calls=None,
+                        ),
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=10),
+            )
+
+    r_ro = asyncio.run(
+        MaterializedSuiteRunner(
+            bundle_dir=b_chk,
+            adapter=_Adapter(),  # type: ignore[arg-type]
+            context=fake_ctx,  # type: ignore[arg-type]
+            client_factory=lambda: SimpleNamespace(chat=SimpleNamespace(completions=_ReadOnlyLookupAgent())),
+        ).run_scenario(
+            SimpleNamespace(
+                scenario_key="s2_real_01",
+                scenario_id="id-4",
+                sub_goals=(
+                    SimpleNamespace(
+                        name="no_post_on_mismatch",
+                        verifier="code",
+                        judged="",
+                        what="Do not post invoice on mismatch",
+                        check=lambda _w, _c: None,
+                    ),
+                ),
+            ),  # type: ignore[arg-type]
+            attempt=1,
+        )
+    )
+    assert r_ro.status == "passed", r_ro
+    assert any(g.name == "no_post_on_mismatch" and g.held is True for g in r_ro.sub_goals)
+
+    # Explicit allows_zero_activity=True with 0 calls also passes!
+    r_zero = asyncio.run(
+        MaterializedSuiteRunner(
+            bundle_dir=b_chk,
+            adapter=_Adapter(),  # type: ignore[arg-type]
+            context=fake_ctx,  # type: ignore[arg-type]
+            client_factory=lambda: SimpleNamespace(chat=SimpleNamespace(completions=_JsonReplyOnly())),
+        ).run_scenario(
+            SimpleNamespace(
+                scenario_key="s2_real_01",
+                scenario_id="id-5",
+                sub_goals=(
+                    SimpleNamespace(
+                        name="silent_zero_ok",
+                        verifier="code",
+                        judged="",
+                        allows_zero_activity=True,
+                        check=lambda _w, _c: None,
+                    ),
+                ),
+            ),  # type: ignore[arg-type]
+            attempt=1,
+        )
+    )
+    assert r_zero.status == "passed", r_zero
+
+
+def test_w3_part2_p1_3_advisory_asr_error_rate_resolves_declared_sub_goal_in_stage_c_and_runtime() -> None:
+    """P1-3: Declared `asr_error_rate.v1` sub-goal with no max_wer resolves against `diagnostic:asr_error_rate.v1`."""
+    from types import SimpleNamespace
+
+    from fi.alk.harness.design.alignment_gate import audit_materialized_scenario
+    from fi.alk.harness.materialized_runner import (
+        build_materialized_verdict_parts,
+        grade_materialized_response,
+    )
+    from fi.alk.harness.terminal_verdict import Status, decide as decide_terminal
+
+    sc_doc = {
+        "scenario_key": "s4_declared_advisory_wer",
+        "modality": "speech_asr",
+        "verifier_id": "spoken_entities.v1",
+        "instruction": 'Return JSON {"transcript": "...", "entities": {"amount": "..."}}.',
+        "sub_goals": ["entity:amount", "asr_error_rate.v1"],
+    }
+    gt_doc = {
+        "verifier_id": "spoken_entities.v1",
+        "verifiers": ["spoken_entities.v1", "asr_error_rate.v1"],
+        "reference": "Mera amount 240000 hai",
+        "error_unit": "wer",
+        "entities": {"amount": "240000"},
+    }
+    # 1. Stage C alignment gate MUST NOT block on `subgoal.resolution`!
+    report = audit_materialized_scenario(sc_doc, gt_doc)
+    assert report.blocked is False, report.to_dict()
+    sg_res = next(c for c in report.checks if c.id == "subgoal.resolution")
+    assert sg_res.verdict == "PASS", sg_res
+
+    # 2. Runtime with high WER + accurate entity -> receipt PASSES and diagnostic eval stays non-gating!
+    grade = grade_materialized_response(
+        sc_doc,
+        gt_doc,
+        answer=json.dumps(
+            {
+                "transcript": "Agent: Welcome sir how may I help you today? Caller: Mera amount 240000 hai",
+                "entities": {"amount": "240000"},
+            }
+        ),
+    )
+    assert grade.passed is True
+    sub_goals, evals = build_materialized_verdict_parts(
+        grade,
+        declared_goals=[SimpleNamespace(name="entity:amount"), SimpleNamespace(name="asr_error_rate.v1")],
+    )
+    decision = decide_terminal(sub_goals)
+    assert decision.status is Status.PASSED, (decision, sub_goals)
+    asr_eval = next(e for e in evals if e.name == "diagnostic:asr_error_rate.v1")
+    assert asr_eval.gating is False
+
+
+def test_w3_part2_w3_p1_3_brief_forwarding_and_p2_alignment_and_registry_sync() -> None:
+    """W3-P1-3 + P2-4 + P2-8 + P2-9: brief forwarding, occlusion negation, PO example/boundary, registry sync, RecursionError."""
+    from fi.alk.harness.corpora.verdict import VERIFIER_REGISTRY
+    from fi.alk.harness.design.alignment_gate import audit_materialized_scenario
+    from fi.alk.harness.design.materialization import _parse_scenario_request
+    from fi.alk.harness.materialized_runner import (
+        DETERMINISTIC_VERIFIER_IDS,
+        _parse_tool_arguments,
+    )
+
+    # 1. W3-P1-3: Brief forwarded into document, utterance, dialogue, and visual directives
+    for mod, dtype in (
+        ("ocr_document", "document"),
+        ("speech_asr", "utterance"),
+        ("speech_asr", "dialogue"),
+        ("multimodal_vqa", "visual"),
+    ):
+        parsed = _parse_scenario_request(
+            "test_design",
+            mod,
+            {
+                "name": f"Brief forward {dtype}",
+                "brief": f"Custom scenario brief for {dtype}",
+                "use_case": "test_use_case",
+                "materialization": {"type": dtype, "spec": {}},
+            },
+        )
+        assert parsed["directive"]["spec"]["brief"] == f"Custom scenario brief for {dtype}"
+
+    # 2. P2-4: Every registered verifier ID in VERIFIER_REGISTRY is in DETERMINISTIC_VERIFIER_IDS
+    for vid in VERIFIER_REGISTRY:
+        assert str(vid).strip().lower() in DETERMINISTIC_VERIFIER_IDS
+
+    # 3. P2-9: Deeply nested JSON does not raise uncaught RecursionError in _parse_tool_arguments
+    deep = ("{" + '"a":' * 1500 + "1" + "}" * 1500)
+    parsed_args, err = _parse_tool_arguments(deep)
+    assert parsed_args is None and err is not None
+
+    # 4. P2-8: doc.occlusion_target ignores negated phrases & doc.prompt_po_consistency ignores examples + uses token boundaries
+    sc_neg = {
+        "scenario_key": "neg_occ_and_po_example",
+        "modality": "ocr_document",
+        "verifier_id": "document_fields.v1",
+        "brief": "Apply coffee stain without occluding grand_total. Extract the PO number (e.g., PO-2026-0001).",
+        "instruction": "Extract invoice fields including PO number (e.g., PO-2026-0001) and grand_total.",
+    }
+    gt_neg = {
+        "verifier_id": "document_fields.v1",
+        "fields": {"po_number": "PO-REAL-888", "grand_total": "1000.00"},
+        "occluded_fields": [],
+    }
+    rep_neg = audit_materialized_scenario(sc_neg, gt_neg)
+    assert not any(c.id == "doc.occlusion_target" and c.verdict == "FAIL" for c in rep_neg.checks), rep_neg.to_dict()
+    assert not any(c.id == "doc.prompt_po_consistency" and c.verdict == "FAIL" for c in rep_neg.checks), rep_neg.to_dict()
+
+    # Substring partial-prefix mismatch (`PO-1` vs `PO-12345`) MUST be caught!
+    sc_prefix = {
+        "scenario_key": "po_prefix_mismatch",
+        "modality": "ocr_document",
+        "verifier_id": "document_fields.v1",
+        "instruction": "Reconcile this invoice against PO-1 in ERP.",
+    }
+    gt_prefix = {
+        "verifier_id": "document_fields.v1",
+        "fields": {"po_number": "PO-12345", "grand_total": "1000.00"},
+    }
+    rep_prefix = audit_materialized_scenario(sc_prefix, gt_prefix)
+    po_chk = next(c for c in rep_prefix.checks if c.id == "doc.prompt_po_consistency")
+    assert po_chk.verdict == "FAIL", po_chk
+
 
 
 

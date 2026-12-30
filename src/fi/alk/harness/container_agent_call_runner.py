@@ -12,6 +12,7 @@ Architecture (two-sandbox isolation / INV-2 by construction):
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -437,7 +438,7 @@ class _ResolvedMedia:
 
 
 def _stitch_resolved_media(pages: Sequence[_ResolvedMedia]) -> _ResolvedMedia | None:
-    """Vertically stitch multi-page raster images into one composite PNG for single-file agents."""
+    """Vertically stitch multi-page raster images into one composite image for single-file agents."""
     if len(pages) <= 1:
         return None
     if not all(m.mime_type.lower().startswith("image/") for m in pages):
@@ -447,10 +448,11 @@ def _stitch_resolved_media(pages: Sequence[_ResolvedMedia]) -> _ResolvedMedia | 
     )
     if not stitched_bytes:
         return None
+    is_jpeg = stitched_bytes[:2] == b"\xff\xd8"
     return _ResolvedMedia(
-        filename="stitched_document.png",
+        filename="stitched_document.jpg" if is_jpeg else "stitched_document.png",
         data=stitched_bytes,
-        mime_type="image/png",
+        mime_type="image/jpeg" if is_jpeg else "image/png",
     )
 
 
@@ -1273,13 +1275,21 @@ class ContainerAgentCallRunner:
                     body[field_name] = encoded_stitched
                 body["mime_type"] = stitched_media.mime_type
                 body["stitched_pages"] = True
-            elif (
-                len(resolved_pages) > 1
-                and supports_multipage
-                and field_name.strip().lower() in _MULTIPAGE_FIELD_NAMES
-            ):
+            elif len(resolved_pages) > 1 and supports_multipage:
+                # P1-5: Honor `accepts_multiple_files=True` even when `field_name` is the
+                # default `"media"` (never fall through to `primary_media` and drop pages 2..N!).
+                as_data_uri = field_name.strip().lower() in (
+                    "image_url",
+                    "images",
+                    "pages",
+                    "media_pages",
+                )
                 body[field_name] = [
-                    f"data:{m.mime_type};base64,{base64.b64encode(m.data).decode('ascii')}"
+                    (
+                        f"data:{m.mime_type};base64,{base64.b64encode(m.data).decode('ascii')}"
+                        if as_data_uri
+                        else base64.b64encode(m.data).decode("ascii")
+                    )
                     for m in resolved_pages
                 ]
                 body["mime_type"] = resolved_pages[0].mime_type
@@ -1336,7 +1346,8 @@ class ContainerAgentCallRunner:
             pdf_media,
             accepts_pdf,
         ) = _normalize_media_input(scenario, runtime, media_input, self._context)
-        method, url, headers, request_kwargs = self._build_request(
+        method, url, headers, request_kwargs = await asyncio.to_thread(
+            self._build_request,
             scenario_key=scenario_key,
             thread_id=thread_id,
             prompt=prompt,

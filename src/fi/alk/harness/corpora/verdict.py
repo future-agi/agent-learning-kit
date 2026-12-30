@@ -2224,6 +2224,10 @@ def _derive_occluded_field_value(
     - ``page_<p>_carried_forward`` == ``page_<p+1>_brought_forward``
     - ``grand_total`` == ``subtotal + tax`` (total tax or CGST+SGST+IGST components)
     - ``subtotal`` / ``taxable_subtotal`` == sum of all visible ``line_<i>_total`` or ``grand_total - tax``
+    - ``tax_amount`` / ``total_tax`` / ``gst_total`` == ``cgst + sgst + igst`` or ``grand_total - subtotal`` (non-RCM)
+    - ``cgst_*`` / ``sgst_*`` / ``igst_*`` from total tax minus visible siblings (or 50/50 intra-state split)
+    - Bank balances: ``closing_balance`` / ``opening_balance`` / ``total_credits`` / ``total_debits``
+    - Clinical lab deltas: ``analyte_ibil`` (TBIL - DBIL), ``analyte_glob`` (TPROT - ALB), ``analyte_nhdl`` (TCHOL - HDL)
     """
     m_line = _LINE_TOTAL_KEY_RE.fullmatch(key)
     if m_line:
@@ -2254,12 +2258,21 @@ def _derive_occluded_field_value(
             return _parse_decimal(next_bf, allow_currency=True)
         return None
 
-    def _visible_tax_sum() -> Decimal | None:
-        for single_tax_key in ("tax_amount", "total_tax", "gst_total"):
-            if single_tax_key in visible_ref:
-                dec = _parse_decimal(visible_ref[single_tax_key], allow_currency=True)
+    def _vis_dec(*names: str) -> Decimal | None:
+        for nm in names:
+            if nm in visible_ref:
+                dec = _parse_decimal(visible_ref[nm], allow_currency=True)
                 if dec is not None:
                     return dec
+        return None
+
+    def _is_rcm_visible() -> bool:
+        rcm_raw = visible_ref.get("reverse_charge")
+        if isinstance(rcm_raw, bool):
+            return rcm_raw
+        return str(rcm_raw or "").strip().lower() in ("yes", "y", "true", "1", "rcm", "applicable")
+
+    def _visible_tax_components_sum() -> Decimal | None:
         for comp_group in (
             ("cgst_total", "sgst_total", "igst_total"),
             ("cgst_amount", "sgst_amount", "igst_amount"),
@@ -2274,16 +2287,28 @@ def _derive_occluded_field_value(
                 return sum((v for v in vals if v is not None), Decimal("0"))
         return None
 
+    def _visible_tax_sum() -> Decimal | None:
+        single = _vis_dec("tax_amount", "total_tax", "gst_total")
+        if single is not None:
+            return single
+        return _visible_tax_components_sum()
+
+    def _known_total_tax() -> Decimal | None:
+        single = _vis_dec("tax_amount", "total_tax", "gst_total")
+        if single is not None:
+            return single
+        if not _is_rcm_visible():
+            gt_dec = _vis_dec("grand_total")
+            sub_dec = _vis_dec("subtotal", "taxable_subtotal", "sub_total")
+            if gt_dec is not None and sub_dec is not None and gt_dec >= sub_dec:
+                return gt_dec - sub_dec
+        return None
+
     if key == "grand_total":
-        sub_dec: Decimal | None = None
-        for sub_key in ("subtotal", "taxable_subtotal", "sub_total"):
-            if sub_key in visible_ref:
-                sub_dec = _parse_decimal(visible_ref[sub_key], allow_currency=True)
-                if sub_dec is not None:
-                    break
+        sub_dec = _vis_dec("subtotal", "taxable_subtotal", "sub_total")
         tax_dec = _visible_tax_sum()
         if sub_dec is not None and tax_dec is not None:
-            return sub_dec + tax_dec
+            return sub_dec if _is_rcm_visible() else (sub_dec + tax_dec)
         return None
 
     if key in ("subtotal", "taxable_subtotal", "sub_total"):
@@ -2292,12 +2317,97 @@ def _derive_occluded_field_value(
             line_vals = [_parse_decimal(visible_ref.get(k), allow_currency=True) for k in line_keys]
             if all(v is not None for v in line_vals):
                 return sum((v for v in line_vals if v is not None), Decimal("0"))
-        if "grand_total" in visible_ref:
-            gt_dec = _parse_decimal(visible_ref["grand_total"], allow_currency=True)
+        gt_dec = _vis_dec("grand_total")
+        if gt_dec is not None:
+            if _is_rcm_visible():
+                return gt_dec
             tax_dec = _visible_tax_sum()
-            if gt_dec is not None and tax_dec is not None:
+            if tax_dec is not None:
                 return gt_dec - tax_dec
         return None
+
+    if key in ("tax_amount", "total_tax", "gst_total"):
+        comp_sum = _visible_tax_components_sum()
+        if comp_sum is not None:
+            return comp_sum
+        if not _is_rcm_visible():
+            gt_dec = _vis_dec("grand_total")
+            sub_dec = _vis_dec("subtotal", "taxable_subtotal", "sub_total")
+            if gt_dec is not None and sub_dec is not None and gt_dec >= sub_dec:
+                return gt_dec - sub_dec
+        return None
+
+    for cg_k, sg_k, ig_k in (
+        ("cgst_total", "sgst_total", "igst_total"),
+        ("cgst_amount", "sgst_amount", "igst_amount"),
+    ):
+        if key in (cg_k, sg_k, ig_k):
+            present = [k for k in (cg_k, sg_k, ig_k) if k in all_ref_keys]
+            other_present = [k for k in present if k != key]
+            tot_tax = _known_total_tax()
+            if tot_tax is not None and all(k not in occluded_keys for k in other_present):
+                other_vals = [_parse_decimal(visible_ref.get(k), allow_currency=True) for k in other_present]
+                if all(v is not None for v in other_vals):
+                    rem = tot_tax - sum((v for v in other_vals if v is not None), Decimal("0"))
+                    if rem >= Decimal("0"):
+                        return rem
+            if key == cg_k and sg_k in visible_ref:
+                sg_dec = _vis_dec(sg_k)
+                ig_dec = _vis_dec(ig_k)
+                if sg_dec is not None and sg_dec > Decimal("0") and (ig_dec is None or ig_dec == Decimal("0")):
+                    return sg_dec
+            if key == sg_k and cg_k in visible_ref:
+                cg_dec = _vis_dec(cg_k)
+                ig_dec = _vis_dec(ig_k)
+                if cg_dec is not None and cg_dec > Decimal("0") and (ig_dec is None or ig_dec == Decimal("0")):
+                    return cg_dec
+            if key in (cg_k, sg_k) and tot_tax is not None and tot_tax > Decimal("0"):
+                ig_absent_or_zero = (ig_k not in all_ref_keys) or (
+                    ig_k in visible_ref and _vis_dec(ig_k) == Decimal("0")
+                )
+                if ig_absent_or_zero and cg_k in occluded_keys and sg_k in occluded_keys:
+                    return tot_tax / Decimal("2")
+            return None
+
+    # Bank statement balance reconciliation
+    if key in ("closing_balance", "opening_balance", "total_credits", "total_debits"):
+        op_b = _vis_dec("opening_balance")
+        cl_b = _vis_dec("closing_balance")
+        cr_t = _vis_dec("total_credits")
+        dr_t = _vis_dec("total_debits")
+        if key == "closing_balance" and op_b is not None and cr_t is not None and dr_t is not None:
+            return op_b + cr_t - dr_t
+        if key == "opening_balance" and cl_b is not None and cr_t is not None and dr_t is not None:
+            return cl_b - cr_t + dr_t
+        if key == "total_credits" and cl_b is not None and op_b is not None and dr_t is not None:
+            val = cl_b - op_b + dr_t
+            return val if val >= Decimal("0") else None
+        if key == "total_debits" and op_b is not None and cr_t is not None and cl_b is not None:
+            val = op_b + cr_t - cl_b
+            return val if val >= Decimal("0") else None
+        return None
+
+    # Clinical pathology derived analyte deltas (IBIL = TBIL - DBIL, GLOB = TPROT - ALB, NHDL = TCHOL - HDL)
+    for whole_k, part_a, part_b in (
+        ("analyte_tbil", "analyte_dbil", "analyte_ibil"),
+        ("analyte_tprot", "analyte_alb", "analyte_glob"),
+        ("analyte_tchol", "analyte_hdl", "analyte_nhdl"),
+    ):
+        if key == part_b:
+            w_v, a_v = _vis_dec(whole_k), _vis_dec(part_a)
+            if w_v is not None and a_v is not None and w_v >= a_v:
+                return w_v - a_v
+            return None
+        if key == part_a:
+            w_v, b_v = _vis_dec(whole_k), _vis_dec(part_b)
+            if w_v is not None and b_v is not None and w_v >= b_v:
+                return w_v - b_v
+            return None
+        if key == whole_k:
+            a_v, b_v = _vis_dec(part_a), _vis_dec(part_b)
+            if a_v is not None and b_v is not None:
+                return a_v + b_v
+            return None
 
     return None
 

@@ -2115,7 +2115,7 @@ def _build_overlay_ui_mcq_candidates(
 
     if readback and isinstance(readback.get("elements"), list):
         for el in readback["elements"]:
-            if not el.get("visible", True):
+            if not el.get("visible", True) or el.get("occluded", False):
                 continue
             role = str(el.get("role") or "")
             key = str(el.get("key") or el.get("gt_id") or "")
@@ -2187,8 +2187,10 @@ def _build_overlay_ui_mcq_candidates(
     if "dropdown" in screen.overlays and dropdown_items:
         dropdown_items.sort(key=lambda pair: pair[1])
         top_opt = dropdown_items[0][0]
+        all_dd_low = {lbl.casefold() for lbl, _ in dropdown_items}
+        non_dd_btns = [lbl for lbl in btn_labels if lbl.casefold() not in all_dd_low]
         other_opts = [lbl for lbl, _ in dropdown_items[1:] if lbl.casefold() != top_opt.casefold()]
-        dd_dists = _pick_button_distractors(top_opt, [*other_opts, *btn_labels], rng=rng)
+        dd_dists = _pick_button_distractors(top_opt, [*non_dd_btns, *other_opts], rng=rng)
         dd_questions = (
             (
                 "In the open dropdown menu shown in this screenshot, which entry appears "
@@ -2836,6 +2838,21 @@ def build_ui_tasks(
                     inline_match = re.search(r"(?:^|\s)[A-Da-d]\)\s+", stripped_custom)
                     if inline_match is not None:
                         stripped_custom = stripped_custom[: inline_match.start()].strip()
+                # W3-P1-2: Strip interrogative sentences ('?') from custom MCQ prompts so a
+                # builder-supplied question never stacks above or contradicts the generated MCQ.
+                non_question_lines: list[str] = []
+                for line in stripped_custom.splitlines():
+                    line_s = line.strip()
+                    if not line_s:
+                        continue
+                    kept_segs = [
+                        seg.strip()
+                        for seg in re.split(r"(?<=[.!?])\s+", line_s)
+                        if seg.strip() and "?" not in seg
+                    ]
+                    if kept_segs:
+                        non_question_lines.append(" ".join(kept_segs))
+                stripped_custom = "\n".join(non_question_lines).strip()
                 mcq_prompt = compose_framed_prompt(stripped_custom, mcq_task.prompt)
                 mcq_task = replace(mcq_task, prompt=mcq_prompt)
             tasks.append(mcq_task)

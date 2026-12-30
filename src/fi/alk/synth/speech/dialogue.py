@@ -332,20 +332,25 @@ def _select_dialogue_flow(brief: str | None, *, domain: str, seed: int) -> str:
     """Choose a realistic banking/GST flow from brief/domain cues or seeded rotation."""
     cue = f"{brief or ''} {domain or ''}".strip().lower()
     if cue:
-        if re.search(r"\b(challan|pmt[\s_-]*06|advance\s+tax|corporate\s+tax|tax\s+payment)\b", cue):
+        if re.search(r"\b(challan|pmt[\s_-]*06|advance\s+tax|corporate\s+tax)\b", cue):
             return "corporate_tax_challan"
-        if re.search(r"\b(kyc|re[\s_-]*verif|compliance|limit\s+enhance|account\s+upgrade|onboarding)\b", cue):
-            return "kyc_account_reverification"
         if re.search(r"\b(loan|disburs|drawdown|tranche|credit\s+line|working\s+capital)\b", cue):
             return "loan_disbursal_drawdown"
         if re.search(r"\b(remittance|escrow|treasury\s+transfer|outward|inward|forex)\b", cue):
             return "inward_outward_remittance"
         if re.search(r"\b(neft|beneficiary)\b", cue):
             return "neft_beneficiary_transfer"
-        if re.search(r"\b(gst\s+filing|gstr|gst\s+return|gst\s+credit|tax\s+filing|gst\s+correction)\b", cue):
-            return "gst_filing_correction"
         if re.search(r"\b(rtgs|supplier|vendor\s+payout)\b", cue):
             return "rtgs_vendor_payout"
+        if re.search(
+            r"\b(gst\s+filing|gstr|gst\s+return|gst\s+credit|gst\s+compliance|gst\s+tax\s+payment|gst\s+correction|gst\s+invoice|tax\s+filing|gst)\b",
+            cue,
+        ):
+            return "gst_filing_correction"
+        if re.search(r"\b(tax\s+payment)\b", cue):
+            return "corporate_tax_challan"
+        if re.search(r"\b(kyc|re[\s_-]*verif|compliance|limit\s+enhance|account\s+upgrade|onboarding)\b", cue):
+            return "kyc_account_reverification"
     flow_rng = random.Random(int(seed) ^ 0xF10B4A)
     return flow_rng.choice(DIALOGUE_FLOW_IDS)
 

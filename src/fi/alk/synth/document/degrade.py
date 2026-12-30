@@ -143,6 +143,7 @@ def degrade_document(
     unreadable = set(result.unreadable_rect_indices)
     page_quad: tuple[tuple[float, float], ...] | None = None
     is_photo_flag = False
+    photo_visible_fractions: list[float] | None = None
 
     # Step B: If a v2 photographic physics profile was requested, run the 6-stage photo pipeline
     # and forward-map every box, damage record, annotation, and overwrite written_bbox through
@@ -163,6 +164,7 @@ def degrade_document(
         cur_boxes_clamped = photo_res.boxes
         unclamped_boxes = photo_res.unclamped_boxes
         unreadable.update(photo_res.clipped_indices)
+        photo_visible_fractions = list(photo_res.visible_fractions)
         is_photo_flag = photo_res.is_photo
         if photo_res.page_quad is not None:
             page_quad = tuple((round(float(p[0]), 2), round(float(p[1]), 2)) for p in photo_res.page_quad)
@@ -225,6 +227,12 @@ def degrade_document(
     for idx, el in enumerate(rendered.gt_elements):
         if idx in result.occlusion_fractions:
             occlusion_fractions[el.key] = float(result.occlusion_fractions[idx])
+        if photo_visible_fractions is not None and idx < len(photo_visible_fractions):
+            photo_clipped_frac = round(max(0.0, 1.0 - float(photo_visible_fractions[idx])), 4)
+            if photo_clipped_frac > 0.0:
+                occlusion_fractions[el.key] = round(
+                    max(occlusion_fractions.get(el.key, 0.0), photo_clipped_frac), 4
+                )
         if idx in unreadable:
             dropped.append(el.key)
             if el.role == "field":

@@ -105,6 +105,7 @@ class DocumentMaterializationSpec(BaseModel):
     height: int = Field(default=1120, ge=64, le=4096)
     task_family: Literal["fields", "page_ocr", "layout", "latex"] | None = None
     prompt: str | None = None
+    brief: str | None = None
     font_paths: list[str] = Field(default_factory=list)
     katex_dir: str | None = None
     deadline_seconds: float = 60.0
@@ -250,6 +251,7 @@ class UtteranceMaterializationSpec(BaseModel):
     slot_overrides: dict[str, Any] = Field(default_factory=dict)
     field_schema: dict[str, Any] = Field(default_factory=dict)
     prompt: str | None = None
+    brief: str | None = None
     target_sample_rate: int | None = None
     max_retries: int = Field(default=3, ge=0, le=10)
 

@@ -283,6 +283,14 @@ _OVERWRITE_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
     "amount": ("grand_total", "subtotal", "amount", "line_total"),
 }
 _PROMPT_PO_ID_RE = re.compile(r"\bPO[-/][A-Z0-9]+(?:[-/][A-Z0-9]+)*\b", re.IGNORECASE)
+_OCCLUSION_NEGATION_RE = re.compile(
+    r"\b(?:without|not|never|avoid(?:ing|s|ed)?|no|unoccluded|do\s+not|don't|does\s+not|doesn't)\s+$",
+    re.IGNORECASE,
+)
+_PO_EXAMPLE_PREFIX_RE = re.compile(
+    r"(?:\b(?:e\.g\.|eg\.|for\s+example|such\s+as|example|sample|format|like)\s*[:(,\"]*\s*|\(\s*(?:e\.g\.|eg\.)\s*,?\s*)$",
+    re.IGNORECASE,
+)
 _OCCLUSION_TARGET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\b(?:occlud(?:ing|es|ed)|obscur(?:ing|es|ed)|redact(?:ing|ed|s)|tearing\s+off)\s+"
@@ -1338,6 +1346,11 @@ def _audit_document_stage_b(
     for _src, blob in _as_text_blobs(scenario_doc):
         for pat in _OCCLUSION_TARGET_PATTERNS:
             for m_occ in pat.finditer(blob):
+                # P2-8: Ignore negated occlusion phrasing (e.g. "without occluding grand_total",
+                # "must not occlude grand_total") so non-occlusion instructions never false-block.
+                prefix_window = blob[max(0, m_occ.start() - 32) : m_occ.start()]
+                if _OCCLUSION_NEGATION_RE.search(prefix_window):
+                    continue
                 phrase = re.sub(r"[\s-]+", "_", m_occ.group(1).strip().lower()).strip("_")
                 words = phrase.split("_")
                 resolved_canon: str | None = None
@@ -1382,6 +1395,10 @@ def _audit_document_stage_b(
             tok = m_po.group(0).strip()
             if not re.search(r"\d", tok):
                 continue
+            # P2-8: Ignore illustrative format examples (e.g. "(e.g., PO-2026-0001)", "such as PO-...")
+            prefix_window = ptxt[max(0, m_po.start() - 32) : m_po.start()]
+            if _PO_EXAMPLE_PREFIX_RE.search(prefix_window):
+                continue
             tok_up = tok.upper()
             if tok_up not in seen_cited_pos:
                 seen_cited_pos.add(tok_up)
@@ -1411,7 +1428,14 @@ def _audit_document_stage_b(
                         pass
                     break
         haystack_upper = "\n".join(haystack_parts).upper()
-        missing_po_ids = [po for po in cited_po_ids if po.upper() not in haystack_upper]
+        missing_po_ids = [
+            po
+            for po in cited_po_ids
+            if not re.search(
+                rf"(?<![A-Z0-9/-]){re.escape(po.upper())}(?![A-Z0-9/-])",
+                haystack_upper,
+            )
+        ]
         checks.append(
             AlignmentCheck(
                 id="doc.prompt_po_consistency",

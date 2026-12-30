@@ -1404,6 +1404,9 @@ CLOCK_READ_TIMEOUT_SECONDS = 10.0
 CLOCK_READ_ABANDONED = "the world's clock read overran its budget; its thread was left running on this world"
 
 _CODE_DOMAIN: dict[str, FailureDomain] = FAILURE_CODE_DOMAIN
+_LOCAL_CODE_DOMAIN: dict[str, FailureDomain] = {
+    "empty_provider_response": FailureDomain.INFRASTRUCTURE,
+}
 _NOT_RUN_AGAIN = frozenset(
     {
         "text_rehearsal_no_reply",
@@ -1412,6 +1415,7 @@ _NOT_RUN_AGAIN = frozenset(
         "vapi_target_id_unavailable",
         "target_billing_refused",
         "target_auth_failed",
+        "empty_provider_response",
     }
 )
 _ABORT_RUN_FAILURE_CODES = frozenset({"target_billing_refused"})
@@ -1433,7 +1437,9 @@ _DEFAULT_UNKNOWN_DOMAIN = FailureDomain.INFRASTRUCTURE
 
 
 def _domain_for(code: str) -> FailureDomain:
-    return _CODE_DOMAIN.get(code, _DEFAULT_UNKNOWN_DOMAIN)
+    if code in _CODE_DOMAIN:
+        return _CODE_DOMAIN[code]
+    return _LOCAL_CODE_DOMAIN.get(code, _DEFAULT_UNKNOWN_DOMAIN)
 
 
 def _call_aborted_code(exc: "CallAborted") -> str:
@@ -5072,13 +5078,34 @@ class HostedScheduler:
                     if work_dir_for_media is None:
                         work_dir_for_media = self._bundle_dir.parent
                     try:
-                        # P0-A: Source-upload (`auto` connector) single-image agents drop earlier
-                        # pages when sent N separate `image_url` parts. Stitch multi-page documents
-                        # vertically unless the runner is ContainerAgentCallRunner (which applies
-                        # its own protocol-aware PDF/multipart/stitch delivery) or the bundle
-                        # contract explicitly declares multi-page image support.
+                        # P0-A + P1-5: Source-upload (`auto` connector) single-image agents drop
+                        # earlier pages when sent N separate `image_url` parts. Stitch multi-page
+                        # documents vertically ONLY when the runner is not ContainerAgentCallRunner
+                        # (which applies its own protocol-aware PDF/multipart/stitch delivery) AND
+                        # neither the runner/runtime nor the bundle contract declares multi-page
+                        # image support.
+                        rt_meta_raw = getattr(runtime, "metadata", None)
+                        rt_mi_cfg = (
+                            rt_meta_raw.get("media_input_config")
+                            if isinstance(rt_meta_raw, Mapping)
+                            and isinstance(rt_meta_raw.get("media_input_config"), Mapping)
+                            else {}
+                        )
+                        runner_supports_mp = bool(
+                            getattr(self._call_runner, "supports_multipage", False)
+                            or any(
+                                rt_mi_cfg.get(flag) is True
+                                for flag in (
+                                    "accepts_multiple_images",
+                                    "accepts_multiple_files",
+                                    "multi_page",
+                                    "multipage",
+                                )
+                            )
+                        )
                         stitch_single = (
                             type(self._call_runner).__name__ != "ContainerAgentCallRunner"
+                            and not runner_supports_mp
                         )
                         media_input = await asyncio.to_thread(
                             prepare_scenario_media_input,
