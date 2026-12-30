@@ -202,7 +202,7 @@ def plan_hayhooks_call(
     Non-chat methods always return ``"message"``.
     """
     name = _hayhooks_method_name(method, method_name)
-    is_chat = name in HAYHOOKS_RUN_METHODS and "chat_completion" in name
+    is_chat = name in HAYHOOKS_CHAT_METHODS
     try:
         sig = inspect.signature(method)
     except (TypeError, ValueError):
