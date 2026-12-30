@@ -165,7 +165,7 @@ jobs:
       - name: Run the Node mark hook tests, failing if they skip
         shell: bash
         run: |
-          python -m pytest -q -rs tests/harness/test_simulation_mark_node.py tests/harness/test_tool_trace_node.py | tee pytest.out
+          python -m pytest -q -rs tests/harness/test_simulation_mark_node.py tests/harness/test_tool_trace_node.py tests/harness/test_node_tool_trace.py | tee pytest.out
           ! grep -q "skipped" pytest.out
 
   python-3-12-3:
@@ -624,6 +624,7 @@ jobs:
               tests/test_retell_evidence.py \
               tests/test_retell_webcall_bridge.py \
               tests/harness/test_process_runtime.py \
+              tests/harness/test_spawn_isolation_infra.py \
               tests/harness/test_compile_postgres.py \
               tests/harness/test_compile_sqlite.py \
               tests/harness/test_compile_self_referencing_fk.py \
@@ -673,6 +674,7 @@ jobs:
               tests/harness/test_claude_workers.py \
               tests/test_harness.py \
               tests/harness/test_runtime_repair.py \
+              tests/harness/test_repair_failfast_and_failure_rule.py \
               tests/harness/test_runtime_builder_regressions.py \
               tests/harness/test_runtime_selection_admission.py \
               tests/harness/test_dockerfile_spec_parsing.py \
@@ -691,6 +693,7 @@ jobs:
               tests/harness/test_contract_tools_subfolder.py \
               tests/harness/test_native_workspace.py \
               tests/harness/test_node_single_package_compile.py \
+              tests/harness/test_node_langgraph_callable.py \
               tests/harness/test_secret_paths.py \
               tests/harness/test_secret_cleaning_files.py \
               tests/harness/test_contract_tool_seams.py \
@@ -704,6 +707,7 @@ jobs:
               tests/harness/test_model_route.py \
               tests/harness/test_certify_only.py \
               tests/harness/test_bundle_author_v2.py \
+              tests/harness/test_bun_lockfile_preflight.py \
               tests/harness/test_in_process_door.py \
               tests/harness/test_world_door_script_launcher.py \
               tests/harness/test_framework_tool_spans.py \
@@ -809,6 +813,7 @@ jobs:
               tests/harness/test_failure_reasons.py \
               tests/harness/test_failure_reasons_contract.py \
               tests/harness/test_build_overrides.py \
+              tests/harness/test_python_version_unsupported.py \
               tests/harness/test_hosted_authoring_exit76.py \
               tests/harness/test_input_requests.py \
               tests/harness/test_repair_controller_ask.py \

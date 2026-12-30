@@ -19,6 +19,7 @@ def test_mark_hook_not_injected_when_off(tmp_path, monkeypatch):
     assert not (world / "sitecustomize.py").exists()
     assert not (world / "simulation_mark_bootstrap.py").exists()
     assert not (world / "simulation_mark_node.cjs").exists()
+    assert not (world / "node_hook_programs.cjs").exists()
     assert "NODE_OPTIONS" not in captured["env"]
 
 
@@ -31,6 +32,7 @@ def test_mark_hook_injected_in_auto_with_endpoint(tmp_path, monkeypatch):
     assert (world / "sitecustomize.py").exists()
     assert (world / "simulation_mark_bootstrap.py").exists()
     assert (world / "simulation_mark_node.cjs").exists()
+    assert (world / "node_hook_programs.cjs").exists()
 
 
 def test_mark_hook_injected_without_fi_keys_as_hosted_sandboxes_run(tmp_path, monkeypatch):

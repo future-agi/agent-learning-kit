@@ -1979,35 +1979,67 @@ def _action_log_rows(
     return logged_rows(dict(zip(columns, row, strict=True)) for row in cursor.fetchall())
 
 
+def _mcp_jsonrpc_id_equivalent(response_id: Any, request_id: Any) -> bool:
+    """Whether a JSON-RPC response id matches `request_id` across string/int coercion (never bool)."""
+    if isinstance(response_id, bool) or isinstance(request_id, bool):
+        return False
+    if isinstance(response_id, int) and isinstance(request_id, str):
+        return str(response_id) == request_id
+    if isinstance(response_id, str) and isinstance(request_id, int):
+        return response_id == str(request_id)
+    return False
+
+
 def _extract_mcp_jsonrpc_response(raw_result: Any, request_id: Any = None) -> dict[str, Any] | None:
     """The JSON-RPC 2.0 response in a proxied MCP answer: a JSON body, or the events of an SSE (`text/event-stream`)
-    one, where the response to `request_id` is taken before any other; None when it holds none. An SSE line ends only
-    at CR or LF: `splitlines` also breaks on characters a JSON string may hold as they are (U+2028, U+0085)."""
-    if isinstance(raw_result, dict):
-        return (
-            raw_result
-            if raw_result.get("jsonrpc") == "2.0" and ("result" in raw_result or "error" in raw_result)
-            else None
-        )
-    if not isinstance(raw_result, str):
-        return None
-    events: list[list[str]] = [[]]
-    for line in re.split(r"\r\n|\n|\r", raw_result):
-        if not line:
-            events.append([])
-        elif line.startswith("data:"):
-            events[-1].append(line[5:].removeprefix(" "))
+    one, matching `request_id` when known; None when it holds none. An SSE line ends only at CR or LF: `splitlines`
+    also breaks on characters a JSON string may hold as they are (U+2028, U+0085)."""
     responses: list[dict[str, Any]] = []
-    for payload in (raw_result, *("\n".join(lines) for lines in events if lines)):
-        try:
-            parsed = json.loads(payload)
-        except (ValueError, RecursionError):
-            continue
-        if isinstance(parsed, dict) and parsed.get("jsonrpc") == "2.0" and ("result" in parsed or "error" in parsed):
-            responses.append(parsed)
-    own = [one for one in responses if request_id is not None and one.get("id") == request_id]
-    answered = own or responses
-    return answered[-1] if answered else None
+    if isinstance(raw_result, dict):
+        if raw_result.get("jsonrpc") == "2.0" and ("result" in raw_result or "error" in raw_result):
+            responses.append(raw_result)
+    elif isinstance(raw_result, str):
+        events: list[list[str]] = [[]]
+        for line in re.split(r"\r\n|\n|\r", raw_result):
+            if not line:
+                events.append([])
+            elif line.startswith("data:"):
+                events[-1].append(line[5:].removeprefix(" "))
+        for payload in (raw_result, *("\n".join(lines) for lines in events if lines)):
+            try:
+                parsed = json.loads(payload)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(parsed, dict) and parsed.get("jsonrpc") == "2.0" and ("result" in parsed or "error" in parsed):
+                responses.append(parsed)
+    else:
+        return None
+    if request_id is None:
+        return responses[-1] if responses else None
+    exact = [
+        one
+        for one in responses
+        if "id" in one and type(one["id"]) is type(request_id) and one["id"] == request_id
+    ]
+    if exact:
+        return exact[-1]
+    coerced = [
+        one
+        for one in responses
+        if "id" in one and _mcp_jsonrpc_id_equivalent(one["id"], request_id)
+    ]
+    if coerced:
+        return coerced[-1]
+    unidentified = [
+        one
+        for one in responses
+        if one.get("id") is None
+        or ("error" in one and one.get("id") == "server-error")
+    ]
+    if unidentified:
+        return unidentified[-1]
+    errors = [one for one in responses if "error" in one]
+    return errors[-1] if errors else None
 
 
 def _unwrap_mcp_tool_call(

@@ -560,7 +560,10 @@ class PromptSource(BaseModel):
 
 
 class DeclaredWorker(BaseModel):
-    """An agent the app hands work to, as its source declares it.
+    """An agent or orchestration node the app delegates or routes work through, as its source declares it.
+
+    A node that only routes work between other nodes, with no model, prompt, or tools, is still a worker:
+    record it with empty ``tools`` and ``instructions``, and with ``transitions`` naming its downstream nodes.
 
     Declared is not observed: a run shows whether the worker actually took part, from the spans the app exports.
     ``name`` is the name the app gives the agent, because that is the name its spans carry.
@@ -583,7 +586,7 @@ class DeclaredWorker(BaseModel):
     prompt_from: list[PromptSource] = Field(default_factory=list)
     # Optional parent worker id (empty or "main" for a direct child of the coordinator).
     parent: str = ""
-    # Optional downstream worker ids this worker delegates or transfers control to.
+    # Optional downstream worker/node ids this worker delegates, routes, or transfers control to.
     transitions: list[str] = Field(default_factory=list)
 
     @model_serializer(mode="wrap")
@@ -635,6 +638,35 @@ class ModelSource(BaseModel):
         return data
 
 
+_VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+class StoreConfiguration(BaseModel):
+    """Where the agent's code takes its connection from, exactly. The platform reads this shape."""
+
+    source: Literal["environment", "file", "provider_field", "system_prompt"]
+    # The exact variable name for `environment`, the path for `file`.
+    ref: str = Field(min_length=1)
+    section: str | None = None
+
+
+def configured_variable(data_store: Any) -> str:
+    """The environment variable a data store's structured `configuration` names, "" when it names none."""
+    configuration = (
+        data_store.get("configuration")
+        if isinstance(data_store, collections.abc.Mapping)
+        else getattr(data_store, "configuration", None)
+    )
+    if isinstance(configuration, StoreConfiguration):
+        configuration = configuration.model_dump()
+    if not isinstance(configuration, collections.abc.Mapping):
+        return ""
+    ref = configuration.get("ref")
+    if configuration.get("source") != "environment" or not isinstance(ref, str):
+        return ""
+    return ref if _VARIABLE_NAME.fullmatch(ref) else ""
+
+
 class DataStore(BaseModel):
     """What the agent's tools read and write, and how to be there instead of it.
 
@@ -659,6 +691,8 @@ class DataStore(BaseModel):
     # connection string. Set it at launch and nothing else matters.
     configured_by: str = ""
     config_key: str = ""
+    # The same seam named exactly, for code to read: `configured_by` stays the prose for people.
+    configuration: StoreConfiguration | None = None
 
     # What the agent expects to find, whether it reads these from config or has them written into
     # its source. A hardcoded host is not an obstacle: a network alias makes that name resolve to
@@ -690,6 +724,14 @@ class DataStore(BaseModel):
     loader_module: str = ""
     # When the loader runs: "start" (once, as the agent starts) or "each_call"; empty when unknown.
     loads: str = ""
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_configuration(self, handler: Any) -> dict[str, Any]:
+        # A store read with no configuration writes the same bytes as before the field existed.
+        data = handler(self)
+        if data.get("configuration") is None:
+            data.pop("configuration", None)
+        return data
 
     def has_seam(self) -> bool:
         """Whether there is any way to point this agent at our store.
@@ -863,8 +905,13 @@ class LocalHttpAuth(BaseModel):
     server_environment: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
     template_variable: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 
+    @property
+    def kept_names(self) -> frozenset[str]:
+        """The two names this credential owns, which nothing else may set."""
+        return frozenset({self.server_environment, self.template_variable})
+
     def reject_collisions(self, names) -> None:
-        if {self.server_environment, self.template_variable} & set(names):
+        if self.kept_names & set(names):
             raise ValueError("runtime_local_auth_name_collision")
 
 
@@ -925,8 +972,8 @@ class RuntimeInterface(BaseModel):
         default="",
         description="Generated chat supports http, callable, command, or mcp. Use callable "
         "for a source-exported agent_callback or an explicit module:callable entrypoint "
-        "(e.g. pkg.mod:func or pkg.mod:Class.method), or for a langgraph.json that declares "
-        "exactly one graph with runtime.command left empty. Use command for a noninteractive "
+        "(e.g. pkg.mod:func, pkg.mod:Class, or pkg.mod:Class.method), or for a langgraph.json that declares "
+        "exactly one graph with runtime.command left empty. Use command only for a noninteractive "
         "entrypoint consuming JSON stdin, plain text stdin, an argv prompt "
         "({{new_message_content}}), a file path argument ({{input_file}}), or "
         "ALK_USER_MESSAGE/ALK_MESSAGES_JSON and returning the chat response on stdout. "
@@ -948,8 +995,10 @@ class RuntimeInterface(BaseModel):
     )
     entrypoint: str = Field(
         default="",
-        description="For callable only: optional 'module:function' or 'pkg.mod:Class.method' "
-        "Python import target. Omit to auto-discover a module-level agent_callback.",
+        description="For callable only: optional 'module:function', 'pkg.mod:Class' (preferred "
+        "for Hayhooks BasePipelineWrapper subclasses so multi-turn run_chat_completion* is "
+        "selected when fillable), or 'pkg.mod:Class.method' Python import target. Omit to "
+        "auto-discover a module-level agent_callback.",
     )
     mcp_tool: str = Field(
         default="",
@@ -1308,8 +1357,8 @@ class RuntimeInterface(BaseModel):
                 or not re.fullmatch(ident_chain, attr_part)
             ):
                 raise ValueError(
-                    "runtime_callable_entrypoint_invalid: expected module:callable "
-                    "or pkg.mod:Class.method"
+                    "runtime_callable_entrypoint_invalid: expected module:callable, "
+                    "pkg.mod:Class, or pkg.mod:Class.method"
                 )
             self.entrypoint = f"{module_part}:{attr_part}"
         if self.mcp_tool or self.mcp_arg_name:
@@ -1543,7 +1592,8 @@ class Runtime(BaseModel):
         "manager version). Node installs without lifecycle scripts, runs on the image's Node 22 "
         "whatever version the source asks for, and supports node (including node --import tsx), "
         "a package.json script via npm/pnpm/yarn, or a local package binary (including npx tsx "
-        "and pnpm exec tsx).",
+        "and pnpm exec tsx). Use the TypeScript runner the project installs: npx ts-node when "
+        "ts-node is the one it declares.",
     )
     version: str = Field(
         default="",
@@ -1869,7 +1919,7 @@ def generated_chat_interface_problem(runtime: Runtime | None) -> str | None:
         f"{code}: inspect the source and declare runtime.interface.kind. Generated chat "
         "supports http with fi.alk, openai_chat, or json_template, and callable, command, "
         "or mcp with fi.alk. Callable supports a source-exported agent_callback or an explicit "
-        "module:function / pkg.mod:Class.method entrypoint, or a langgraph.json declaring exactly "
+        "module:function / pkg.mod:Class / pkg.mod:Class.method entrypoint, or a langgraph.json declaring exactly "
         "one graph with runtime.command left empty. Declare command only for a proven "
         "noninteractive entrypoint consuming JSON/text stdin, an argv prompt "
         "({{new_message_content}} with command_input.mode='argv'), a file path argument "
@@ -2634,6 +2684,7 @@ KEPT_AS_WRITTEN = (
     "ModelSource",
     "Reached",
     "DataStore",
+    "StoreConfiguration",
     "Runtime",
     "HttpObservation",
     "ObservationParameter",
@@ -2940,6 +2991,8 @@ def holds_no_business_state(contract: AgentContract) -> bool:
         else {}
     )
     kind = str(store.pop("kind", "")).strip().lower()
+    # Naming the seam exactly adds no state: the answer is the same with or without it.
+    store.pop("configuration", None)
     non_relational = kind in NON_RELATIONAL_STORES
     if kind and not non_relational:
         return False

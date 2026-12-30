@@ -1,13 +1,17 @@
 """The agent's prompt, read from the lines that hold it as the text it is.
 
 A prompt written in Python is copied from its lines as the code that holds it: its quotes, the
-name it is given to, the brackets around it. When the lines hold one string made only of plain
-literals — or an f-string whose ``{NAME}`` placeholders all resolve to single-bound, unshadowed,
-non-credential module constants or environment defaults — the prompt is that string's text instead.
-Nothing is run: the text is read from the parsed file. Anything whose text is only known when the
-agent runs (a shadowed, dynamically rebound, or unknown name, a call, a format spec) stays as
-written, and so does a text holding a control character other than a line break or a tab, or one
-that shows as nothing: the escape as written is safer to store and show than the character.
+name it is given to, the brackets around it. In the default strict mode of ``plain_strings()``,
+when the lines hold one string made only of plain literals or an f-string whose ``{NAME}``
+placeholders all resolve to single-bound, unshadowed, non-credential module constants or
+environment defaults, the prompt is that string's text instead. Nothing is run: the text is read
+from the parsed file. Anything whose text is only known when the agent runs (a shadowed,
+dynamically rebound, or unknown name, a call, a format spec, or a bare name in a ``+`` chain)
+stays as written. When ``allow_dynamic_concat=True`` (used for worker prompts), ``+`` chains also
+resolve those single-bound module constants and concatenations or f-strings that mix static text
+with runtime calls or references render the dynamic parts as ``[Dynamic: ...]`` placeholders. In
+both modes, text holding a control character other than a line break or a tab, or one that shows
+as nothing, stays as written: the escape as written is safer to store and show than the character.
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ import unicodedata
 from collections.abc import Mapping, Sequence
 from typing import NamedTuple
 
+from ..providers.agent import string_value
 from .model_citation import names_a_credential
 from .python_source import LARGEST_PARSED_MODULE, parsed, utf8_size
 
@@ -478,12 +483,20 @@ def plain_strings(
     *,
     bindings: Mapping[str, StaticBinding] | None = None,
     env_values: Mapping[str, str] | None = None,
+    allow_dynamic_concat: bool = False,
 ) -> PlainStrings:
-    """Each plain string in ``tree`` once, for every part of the prompt the file holds."""
+    """Each plain string in ``tree`` once, for every part of the prompt the file holds.
+
+    When ``allow_dynamic_concat`` is true, expressions that combine static string literals with
+    dynamic calls or references (such as ``_load_skill(...)`` in a ``+`` chain or ``sep.join``)
+    are also rendered cleanly instead of returning ``None``.
+    """
     resolved = (
         bindings if bindings is not None else module_bindings(tree, env_values=env_values)
     )
-    found = _plain_strings(tree, resolved)
+    found = _plain_strings(
+        tree, resolved, allow_dynamic_concat=allow_dynamic_concat
+    )
     by_line: dict[int, list[int]] = {}
     for index, (node, _) in enumerate(found):
         # The outermost strings don't overlap, so the lines they cover add up to about the
@@ -538,12 +551,56 @@ def _holds_a_control(text: str) -> bool:
     )
 
 
+class _BindingLookup:
+    """Resolve unshadowed static module bindings within a shared UTF-8 byte budget."""
+
+    def __init__(
+        self,
+        bindings: Mapping[str, StaticBinding] | None,
+        shadowed: frozenset[str],
+        max_bytes: int,
+    ) -> None:
+        self._bindings = bindings
+        self._shadowed = shadowed
+        self._max_bytes = max_bytes
+        self.used_bytes = 0
+        self.used_binding = False
+        self.hit_cap = False
+
+    def account(self, text: str) -> bool:
+        """Charge static text against the budget once a binding has been used."""
+        self.used_bytes += utf8_size(text)
+        if self.used_binding and self.used_bytes > self._max_bytes:
+            self.hit_cap = True
+            return False
+        return True
+
+    def resolve(self, name: str) -> str | None:
+        if not self._bindings or name in self._shadowed or self.hit_cap:
+            return None
+        binding = self._bindings.get(name)
+        if binding is None or binding.value is None:
+            return None
+        size = utf8_size(binding.value)
+        if self.used_bytes + size > self._max_bytes:
+            self.hit_cap = True
+            return None
+        self.used_binding = True
+        self.used_bytes += size
+        return binding.value
+
+
 def _plain_strings(
-    tree: ast.Module, bindings: Mapping[str, StaticBinding] | None = None
+    tree: ast.Module,
+    bindings: Mapping[str, StaticBinding] | None = None,
+    *,
+    allow_dynamic_concat: bool = False,
 ) -> list[tuple[ast.expr, str]]:
     """Each string expression made only of plain literals, with its value, outermost only, and
     only where it stands as the text itself: not where code changes it when the agent runs (a
     method called on it, a ``%``, a call's positional argument, a ``+`` with something else).
+    When ``allow_dynamic_concat`` is true, standalone prompt expressions mixing static string
+    literals with dynamic calls/references render dynamic parts as ``[Dynamic: ...]`` placeholders.
     Nothing here recurses: a file may hold a chain of ``+`` deeper than Python's call stack."""
     found: list[tuple[ast.expr, str]] = []
     total_resolved_bytes = 0
@@ -564,18 +621,33 @@ def _plain_strings(
             continue
         active_bindings = None if cap_reached or not stands_alone else bindings
         operands = _operands(node)
-        used_binding = False
-        chain_bytes = 0
+        expr_budget = min(
+            _MAX_RESOLVED_STRING_BYTES,
+            _MAX_TOTAL_RESOLVED_BYTES - total_resolved_bytes,
+        )
+        chain_lookup = _BindingLookup(active_bindings, shadowed, expr_budget)
         values: list[str] = []
         all_plain = True
         for operand in operands:
-            remaining = min(
-                _MAX_RESOLVED_STRING_BYTES - chain_bytes,
-                _MAX_TOTAL_RESOLVED_BYTES - total_resolved_bytes - chain_bytes,
-            )
+            remaining = expr_budget - chain_lookup.used_bytes
             val, resolved_from_binding, hit_cap = _literal_value_with_flag(
                 operand, active_bindings, shadowed, max_bytes=remaining
             )
+            if (
+                allow_dynamic_concat
+                and val is None
+                and not hit_cap
+                and len(operands) > 1
+                and isinstance(operand, ast.Name)
+            ):
+                val = chain_lookup.resolve(operand.id)
+                if chain_lookup.hit_cap:
+                    hit_cap = True
+            elif val is not None:
+                if resolved_from_binding:
+                    chain_lookup.used_binding = True
+                if not chain_lookup.account(val):
+                    hit_cap = True
             if hit_cap:
                 cap_reached = True
                 all_plain = False
@@ -583,24 +655,36 @@ def _plain_strings(
             if val is None:
                 all_plain = False
                 break
-            if resolved_from_binding:
-                used_binding = True
-            chain_bytes += utf8_size(val)
-            if used_binding and (
-                chain_bytes > _MAX_RESOLVED_STRING_BYTES
-                or total_resolved_bytes + chain_bytes > _MAX_TOTAL_RESOLVED_BYTES
-            ):
-                cap_reached = True
-                all_plain = False
-                break
             values.append(val)
         if all_plain:
             if stands_alone:
                 joined = "".join(values)
-                if used_binding:
-                    total_resolved_bytes += chain_bytes
+                if chain_lookup.used_binding:
+                    total_resolved_bytes += chain_lookup.used_bytes
                 found.append((node, joined))
             continue
+        if (
+            allow_dynamic_concat
+            and stands_alone
+            and not cap_reached
+            and (
+                len(operands) > 1
+                or isinstance(node, (ast.JoinedStr, ast.Call))
+            )
+        ):
+            dyn_lookup = _BindingLookup(active_bindings, shadowed, expr_budget)
+            rendered = string_value(
+                node, resolver=dyn_lookup.resolve, allow_dynamic=True
+            )
+            if dyn_lookup.hit_cap:
+                cap_reached = True
+            elif rendered is not None:
+                rendered_bytes = utf8_size(rendered)
+                if rendered_bytes <= expr_budget:
+                    if dyn_lookup.used_binding:
+                        total_resolved_bytes += rendered_bytes
+                    found.append((node, rendered))
+                    continue
         if len(operands) > 1:
             # Joined with something else: its pieces are parts of a text only known at run time.
             waiting.extend(
@@ -685,33 +769,25 @@ def _literal_value_with_flag(
         )
     if isinstance(node, ast.JoinedStr):
         pieces: list[str] = []
-        used_binding = False
-        running_bytes = 0
+        lookup = _BindingLookup(bindings, shadowed, max_bytes)
         for piece in node.values:
             if isinstance(piece, ast.Constant) and isinstance(piece.value, str):
-                running_bytes += utf8_size(piece.value)
-                if used_binding and running_bytes > max_bytes:
+                if not lookup.account(piece.value):
                     return None, True, True
                 pieces.append(piece.value)
             elif (
-                bindings
-                and isinstance(piece, ast.FormattedValue)
+                isinstance(piece, ast.FormattedValue)
                 and piece.conversion == -1
                 and piece.format_spec is None
                 and isinstance(piece.value, ast.Name)
-                and piece.value.id not in shadowed
             ):
-                binding = bindings.get(piece.value.id)
-                if binding is None or binding.value is None:
-                    return None, False, False
-                used_binding = True
-                running_bytes += utf8_size(binding.value)
-                if running_bytes > max_bytes:
-                    return None, True, True
-                pieces.append(binding.value)
+                resolved = lookup.resolve(piece.value.id)
+                if resolved is None:
+                    return None, lookup.hit_cap, lookup.hit_cap
+                pieces.append(resolved)
             else:
                 return None, False, False
-        return "".join(pieces), used_binding, False
+        return "".join(pieces), lookup.used_binding, False
     return None, False, False
 
 

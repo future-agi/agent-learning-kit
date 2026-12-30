@@ -293,7 +293,7 @@ def test_cli_solvability_subparser_defaults() -> None:
     assert args.source == "/work/source"
     assert args.k == 4
     assert args.per_category == 2
-    assert args.model == DEFAULT_REFERENCE_MODEL
+    assert args.model is None
     assert args.budget_seconds == 1800.0
 
 
@@ -750,3 +750,94 @@ def test_verify_solvability_coverage_edge_cases(tmp_path: Path) -> None:
     with pytest.raises(SolvabilityCoverageError) as exc_incomp:
         verify_solvability_coverage(work, bundle, job, require_present=True)
     assert exc_incomp.value.code == "solvability_coverage_incomplete"
+
+
+def test_bug30_resolve_reference_model_precedence_and_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug #30: cli solvability & run_solvability honor sandbox model env vars instead of stale 3.7-flash."""
+    from fi.alk.harness.solvability import resolve_reference_model
+
+    for env_name in (
+        "ALK_SOLVABILITY_MODEL",
+        "ALK_HARNESS_MODEL",
+        "SIMULATOR_LLM_MODEL",
+        "ALK_VISUAL_JUDGE_MODEL",
+    ):
+        monkeypatch.delenv(env_name, raising=False)
+
+    # 1. Clean env falls back to DEFAULT_REFERENCE_MODEL.
+    assert resolve_reference_model() == DEFAULT_REFERENCE_MODEL
+
+    # 2. ALK_HARNESS_MODEL (prefixed and bare gemini-*) resolves to vertex_ai/gemini-3.8-flash.
+    monkeypatch.setenv("ALK_HARNESS_MODEL", "vertex_ai/gemini-3.8-flash")
+    assert resolve_reference_model() == "vertex_ai/gemini-3.8-flash"
+
+    monkeypatch.setenv("ALK_HARNESS_MODEL", "gemini-3.8-flash")
+    assert resolve_reference_model() == "vertex_ai/gemini-3.8-flash"
+
+    # 3. Non-Vertex ALK_HARNESS_MODEL safely skips to SIMULATOR_LLM_MODEL or default without crashing AgentSpec.
+    monkeypatch.setenv("ALK_HARNESS_MODEL", "claude-sonnet-4-6")
+    assert resolve_reference_model() == DEFAULT_REFERENCE_MODEL
+    monkeypatch.setenv("SIMULATOR_LLM_MODEL", "gemini-3.8-flash")
+    assert resolve_reference_model() == "vertex_ai/gemini-3.8-flash"
+
+    # 4. ALK_SOLVABILITY_MODEL beats ALK_HARNESS_MODEL; explicit model beats all env vars.
+    monkeypatch.setenv("ALK_HARNESS_MODEL", "vertex_ai/gemini-3.7-flash")
+    monkeypatch.setenv("ALK_SOLVABILITY_MODEL", "gemini-3.8-flash")
+    assert resolve_reference_model() == "vertex_ai/gemini-3.8-flash"
+    assert resolve_reference_model("vertex_ai/gemini-3.7-flash") == "vertex_ai/gemini-3.7-flash"
+
+    # 5. Invalid explicit or ALK_SOLVABILITY_MODEL fails fast up front with ValueError.
+    with pytest.raises(ValueError, match="Unsupported solvability reference model"):
+        resolve_reference_model("vertex_ai/nonexistent-model")
+    monkeypatch.setenv("ALK_SOLVABILITY_MODEL", "vertex_ai/nonexistent-model")
+    with pytest.raises(ValueError, match="Unsupported ALK_SOLVABILITY_MODEL"):
+        resolve_reference_model()
+
+    # 6. End-to-end run_solvability picks up ALK_HARNESS_MODEL=vertex_ai/gemini-3.8-flash when model=None.
+    monkeypatch.delenv("ALK_SOLVABILITY_MODEL", raising=False)
+    monkeypatch.setenv("ALK_HARNESS_MODEL", "vertex_ai/gemini-3.8-flash")
+    authoring, source = _setup_authoring(tmp_path / "cua")
+    seen_models: list[str] = []
+
+    async def capture_runner(job, *, source, bundle_dir, work, sink):
+        del source, bundle_dir, work, sink
+        seen_models.append(job.agent.config["model"])
+        return 0, 0
+
+    asyncio.run(
+        run_solvability(
+            authoring=authoring, source=source, k=1, per_category=1, runner=capture_runner
+        )
+    )
+    assert seen_models == ["vertex_ai/gemini-3.8-flash"]
+
+    # 7. Non-CUA skip happens BEFORE model resolution, so a bad ALK_SOLVABILITY_MODEL never fails non-CUA jobs.
+    monkeypatch.setenv("ALK_SOLVABILITY_MODEL", "vertex_ai/bad-model")
+    non_cua_auth, non_cua_src = _setup_authoring(
+        tmp_path / "non_cua", environment_needs=[]
+    )
+    skipped = asyncio.run(
+        run_solvability(authoring=non_cua_auth, source=non_cua_src, k=1, runner=capture_runner)
+    )
+    assert skipped == {"skipped": "not_cua"}
+
+    # 8. Invalid explicit/env model on a CUA job overwrites stale procedural-coverage.json with runner_fatal=True.
+    bad_cua_auth, bad_cua_src = _setup_authoring(tmp_path / "bad_model_cua")
+    stale_cov = bad_cua_auth / "generic-harness" / PROCEDURAL_COVERAGE_FILE
+    stale_cov.parent.mkdir(parents=True, exist_ok=True)
+    stale_cov.write_text(json.dumps({"kept_count": 1}), encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported ALK_SOLVABILITY_MODEL"):
+        asyncio.run(
+            run_solvability(
+                authoring=bad_cua_auth,
+                source=bad_cua_src,
+                k=1,
+                per_category=1,
+                runner=capture_runner,
+            )
+        )
+    written = json.loads(stale_cov.read_text(encoding="utf-8"))
+    assert written["runner_fatal"] is True
+    assert "Unsupported ALK_SOLVABILITY_MODEL" in written["runner_error"]

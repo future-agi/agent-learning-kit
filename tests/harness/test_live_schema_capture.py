@@ -54,6 +54,65 @@ def _job() -> HarnessJob:
     )
 
 
+_PROSE = "environment variable DATABASE_URL"
+
+
+@pytest.mark.parametrize(
+    ("store", "names"),
+    [
+        ({"configured_by": "DATABASE_URL"}, ["DATABASE_URL"]),
+        ({"configured_by": _PROSE}, []),
+        (
+            {
+                "configured_by": _PROSE,
+                "configuration": {"source": "environment", "ref": "DATABASE_URL"},
+            },
+            ["DATABASE_URL"],
+        ),
+        (
+            {
+                "configured_by": "PG_URL",
+                "configuration": {"source": "environment", "ref": "DATABASE_URL"},
+            },
+            ["DATABASE_URL"],
+        ),
+        (
+            {
+                "configured_by": _PROSE,
+                "configuration": {"source": "environment", "ref": _PROSE},
+            },
+            [],
+        ),
+        (
+            {
+                "configured_by": _PROSE,
+                "configuration": {"source": "file", "ref": "DATABASE_URL"},
+            },
+            [],
+        ),
+        (
+            {
+                "configured_by": "PG_URL",
+                "configuration": {"source": "file", "ref": "db.yaml"},
+            },
+            ["PG_URL"],
+        ),
+        (
+            {"configured_by": _PROSE, "password_from": "the DB_PASSWORD variable"},
+            [],
+        ),
+    ],
+)
+def test_declared_env_vars_takes_the_configurations_variable(
+    tmp_path: Path, store: dict, names: list[str]
+) -> None:
+    contract = {"data_store": {"kind": "postgres", **store}}
+
+    assert live._declared_env_vars(contract) == names
+    plan = live._detect_boot(tmp_path, tmp_path, contract)
+    assert (plan is not None) == bool(names)
+
+
 def test_capture_skips_when_no_plan(tmp_path: Path) -> None:
     source = tmp_path / "src"
     authoring = tmp_path / "auth"

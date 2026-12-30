@@ -2618,6 +2618,65 @@ export function createTools(backend: unknown, state: unknown) {
     assert typed.candidates == ("src/tools.ts",)
 
 
+def test_secret_named_tool_error_is_not_swallowed_by_field_redactor():
+    """Bug #37: a tool whose name contains a _SECRET_FIELD keyword (e.g. get_secret, verify_token)
+    must not trigger _FIELD in sanitize_diagnostic and wipe out its error detail and trailing
+    guidance, while still redacting real secrets inside the error text."""
+    from fi._diagnostics import sanitize_diagnostic
+    from fi.alk.harness.chat_readiness import _tool_not_bound_failure
+    from fi.alk.harness.contract import AgentContract, Runtime, ToolEntry, ToolSpec
+    from fi.alk.harness.world.runtime import Call
+
+    contract = AgentContract(
+        agent="password-agent",
+        one_liner="Password game",
+        modality="chat",
+        tools=[
+            ToolSpec(name="get_secret", args=["password"], description="Return secret word"),
+            ToolSpec(name="verify_token", args=["token"], description="Verify token"),
+        ],
+        tool_entrypoints=[
+            ToolEntry(
+                tool="get_secret",
+                mode="import",
+                module="server_agents.password_agent",
+                callable="get_secret",
+            ),
+        ],
+        runtime=Runtime(language="python", command=["python", "agent_server.py"]),
+    )
+
+    # Branch 1: CALL_FAILED (detail contains both real error and a secret value that must still redact).
+    raw_call_failed, _ = _tool_not_bound_failure(
+        contract,
+        [
+            Call(
+                name="get_secret",
+                arguments={"password": "apple"},
+                ok=False,
+                error="ValueError: Incorrect password (token sk-secret-value-9999 rejected)",
+            )
+        ],
+        source=None,
+    )
+    sanitized_call_failed = sanitize_diagnostic(
+        raw_call_failed, {"OPENAI_API_KEY": "sk-secret-value-9999"}
+    )
+    assert "get_secret -> ValueError: Incorrect password" in sanitized_call_failed
+    assert "Inspect how the agent's tools are bound to the world." in sanitized_call_failed
+    assert "sk-secret-value-9999" not in sanitized_call_failed
+
+    # Branch 2: NO_ENTRYPOINT (no entrypoint declared for verify_token).
+    raw_no_entry, _ = _tool_not_bound_failure(
+        contract,
+        [Call(name="verify_token", arguments={}, ok=False, error="unreached")],
+        source=None,
+    )
+    sanitized_no_entry = sanitize_diagnostic(raw_no_entry, {})
+    assert "verify_token -> no implementation entrypoint was found" in sanitized_no_entry
+    assert "The world binds a Python agent's tools" in sanitized_no_entry
+
+
 def test_private_workflow_bound_tool_failure_keeps_cause_none_and_surfaces_error(
     tmp_path, profile_app, monkeypatch
 ):
@@ -3441,3 +3500,86 @@ def test_chat_workflow_sends_scenario_request_variables_and_surfaces_tool_error(
         server.shutdown()
         thread.join()
         server.server_close()
+
+
+def test_bug26_probe_chat_ingress_rejects_raw_jsonrpc_error_and_allows_prose(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug #26: probe_chat_ingress must fail loud on HTTP 200 raw JSON-RPC 2.0 error envelopes."""
+    from fi.alk.harness import chat_readiness
+    from fi.alk.harness.authoring_runtime_validation import RuntimeValidationError
+    from fi.alk.harness.contract import RuntimeInterface
+
+    acp_error = (
+        '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,'
+        '"message":"Invalid request","data":"first ACP message must be an initialize request"}}'
+    )
+
+    class _FakeWrapper:
+        def __init__(self, reply_text: str) -> None:
+            self._reply_text = reply_text
+
+        async def call(self, _agent_input):
+            return SimpleNamespace(
+                content=self._reply_text,
+                tool_calls=[],
+                metadata={"external_agent": {"success": True, "status_code": 200}},
+            )
+
+    interface = RuntimeInterface(kind="command")
+    monkeypatch.setattr(
+        chat_readiness, "create_chat_wrapper", lambda *_a, **_kw: _FakeWrapper(acp_error)
+    )
+    with pytest.raises(RuntimeValidationError) as exc_info:
+        asyncio.run(
+            chat_readiness.probe_chat_ingress(
+                interface=interface,
+                endpoint="http://127.0.0.1:8080",
+                authoring=tmp_path,
+                candidate_hash="cand-1",
+                bundle_digest="bundle-1",
+                secret_values={},
+                redaction_values={},
+            )
+        )
+    assert exc_info.value.diagnostics[0].code == "chat_ingress_failed"
+    assert "JSON-RPC 2.0 protocol error" in str(exc_info.value)
+
+    # Prose quoting JSON-RPC passes ingress cleanly.
+    prose = f"Here is a JSON-RPC example:\n{acp_error}"
+    monkeypatch.setattr(
+        chat_readiness, "create_chat_wrapper", lambda *_a, **_kw: _FakeWrapper(prose)
+    )
+    asyncio.run(
+        chat_readiness.probe_chat_ingress(
+            interface=interface,
+            endpoint="http://127.0.0.1:8080",
+            authoring=tmp_path,
+            candidate_hash="cand-1",
+            bundle_digest="bundle-1",
+            secret_values={},
+            redaction_values={},
+        )
+    )
+
+    # Workflow transcript detector catches all-JSON-RPC-error transcripts and allows mixed/prose transcripts.
+    bad_transcript = json.dumps(
+        {
+            "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": acp_error},
+                {"role": "user", "content": "Retry?"},
+                {"role": "assistant", "content": acp_error},
+            ]
+        }
+    )
+    assert chat_readiness._jsonrpc_protocol_workflow_error(bad_transcript) is not None
+    good_transcript = json.dumps(
+        {
+            "messages": [
+                {"role": "user", "content": "Show JSON-RPC error"},
+                {"role": "assistant", "content": prose},
+            ]
+        }
+    )
+    assert chat_readiness._jsonrpc_protocol_workflow_error(good_transcript) is None

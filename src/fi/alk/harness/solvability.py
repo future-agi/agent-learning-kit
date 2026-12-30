@@ -13,7 +13,9 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
 import tempfile
+import typing
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
@@ -42,6 +44,66 @@ logger = logging.getLogger(__name__)
 PROCEDURAL_COVERAGE_SCHEMA_VERSION = "alk.pass-at-k-filter.v1"
 PROCEDURAL_COVERAGE_FILE = "procedural-coverage.json"
 DEFAULT_REFERENCE_MODEL = "vertex_ai/gemini-3.7-flash"
+_INHERITED_REFERENCE_MODEL_ENVS = (
+    "ALK_HARNESS_MODEL",
+    "SIMULATOR_LLM_MODEL",
+    "ALK_VISUAL_JUDGE_MODEL",
+)
+
+
+def _normalize_vertex_gemini(raw: str) -> str:
+    name = raw.strip()
+    if "/" not in name and name.startswith("gemini-"):
+        return f"vertex_ai/{name}"
+    return name
+
+
+def resolve_reference_model(
+    explicit: str | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve the reference-solver vision model for CUA solvability.
+
+    Precedence:
+      1. ``explicit`` (from ``--model`` or caller argument; validated up front)
+      2. ``ALK_SOLVABILITY_MODEL`` (explicit solvability override; validated up front)
+      3. ``ALK_HARNESS_MODEL`` / ``SIMULATOR_LLM_MODEL`` / ``ALK_VISUAL_JUDGE_MODEL``
+         (normalized when bare ``gemini-*``, used when compatible with ``hosted_agent.Model``)
+      4. ``DEFAULT_REFERENCE_MODEL`` fallback
+    """
+    from .hosted_agent import Model as HostedAgentModel
+
+    allowed = frozenset(typing.get_args(HostedAgentModel))
+    if explicit is not None and explicit.strip():
+        candidate = _normalize_vertex_gemini(explicit)
+        if candidate not in allowed:
+            raise ValueError(
+                f"Unsupported solvability reference model {explicit!r}; "
+                f"allowed models: {', '.join(sorted(allowed))}"
+            )
+        return candidate
+
+    env = os.environ if environ is None else environ
+    raw_override = str(env.get("ALK_SOLVABILITY_MODEL") or "").strip()
+    if raw_override:
+        candidate = _normalize_vertex_gemini(raw_override)
+        if candidate not in allowed:
+            raise ValueError(
+                f"Unsupported ALK_SOLVABILITY_MODEL {raw_override!r}; "
+                f"allowed models: {', '.join(sorted(allowed))}"
+            )
+        return candidate
+
+    for env_name in _INHERITED_REFERENCE_MODEL_ENVS:
+        raw_val = str(env.get(env_name) or "").strip()
+        if not raw_val:
+            continue
+        candidate = _normalize_vertex_gemini(raw_val)
+        if candidate in allowed:
+            return candidate
+
+    return DEFAULT_REFERENCE_MODEL
 REFERENCE_SOLVER_PROMPT = (
     "You are the privileged reference solver verifying whether a browser/desktop task is "
     "solvable through the rendered user interface. Complete the user's task cleanly using only "
@@ -459,7 +521,7 @@ async def run_solvability(
     source: Path,
     k: int = 4,
     per_category: int = 2,
-    model: str = DEFAULT_REFERENCE_MODEL,
+    model: str | None = None,
     budget_seconds: float = 1800.0,
     job_path: Path | None = None,
     runner: Callable[..., Awaitable[tuple[int, int]]] = run_frozen_bundle,
@@ -507,99 +569,112 @@ async def run_solvability(
         _write_coverage(output_path, report)
         return report
 
-    solv_job, exec_to_scenario = _clone_solvability_job(
-        base_job, sampled_keys, k=k, model=model
-    )
     caught_exc: Exception | None = None
     runner_error: str | None = None
-    with tempfile.TemporaryDirectory(
-        prefix="alk-solvability-", dir=authoring_root.parent
-    ) as raw_work:
-        work = Path(raw_work)
-        sink = LocalCertifiedSink(work / "run")
-        task = asyncio.ensure_future(
-            runner(
-                solv_job,
-                source=source_root,
-                bundle_dir=bundle_dir,
-                work=work,
-                sink=sink,
-            )
-        )
-        try:
-            _done, pending = await asyncio.wait(
-                {task},
-                timeout=budget_seconds if budget_seconds > 0 else None,
-            )
-            if task in pending:
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    current = asyncio.current_task()
-                    if (
-                        not task.done()
-                        or not task.cancelled()
-                        or (
-                            current is not None
-                            and getattr(current, "cancelling", lambda: 0)() > 0
-                        )
-                    ):
-                        raise
-                    logger.warning(
-                        "solvability budget exhausted after %.1fs; writing procedural-coverage.json from collected receipts",
-                        budget_seconds,
-                    )
-                except Exception as exc:  # noqa: BLE001 - write coverage first, then fail loud if 0 graded
-                    runner_error = _format_runner_error(exc)
-                    caught_exc = exc
-                    logger.warning(
-                        "solvability runner cleanup failed after budget exhaustion; writing procedural-coverage.json from collected receipts",
-                        exc_info=True,
-                    )
-                else:
-                    logger.warning(
-                        "solvability budget exhausted after %.1fs; writing procedural-coverage.json from collected receipts",
-                        budget_seconds,
-                    )
-            else:
-                try:
-                    task.result()
-                except ScenarioDocumentInvalid as exc:
-                    # Deliberate compatibility with test_solvability.py: authored scenario
-                    # document errors still produce procedural-coverage.json (with runner_error) and return.
-                    runner_error = _format_runner_error(exc)
-                    logger.warning(
-                        "solvability runner stopped on invalid scenario document; writing procedural-coverage.json from collected receipts",
-                        exc_info=True,
-                    )
-                except LocalCertifiedRunError as exc:
-                    runner_error = _format_runner_error(exc)
-                    caught_exc = exc
-                    logger.warning(
-                        "solvability runner stopped early; writing procedural-coverage.json from collected receipts",
-                        exc_info=True,
-                    )
-                except Exception as exc:  # noqa: BLE001 - write coverage first, then fail loud if 0 graded
-                    # Includes inner TimeoutError from provision/browser/desktop doors.
-                    runner_error = _format_runner_error(exc)
-                    caught_exc = exc
-                    logger.error(
-                        "solvability runner failed unexpectedly; writing procedural-coverage.json from collected receipts",
-                        exc_info=True,
-                    )
-        except BaseException:
-            if not task.done():
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
-            raise
+    receipts_by_key: dict[str, list[Any]] = defaultdict(list)
+    resolved_model: str | None = None
+    try:
+        resolved_model = resolve_reference_model(model)
+    except ValueError as exc:
+        runner_error = _format_runner_error(exc)
+        caught_exc = exc
 
-        receipts_by_key: dict[str, list[Any]] = defaultdict(list)
-        for receipt in sink.receipts:
-            exec_key = str(getattr(receipt, "scenario_key", "") or "")
-            source_key = exec_to_scenario.get(exec_key, exec_key)
-            receipts_by_key[source_key].append(receipt)
+    if resolved_model is not None:
+        solv_job, exec_to_scenario = _clone_solvability_job(
+            base_job, sampled_keys, k=k, model=resolved_model
+        )
+        with tempfile.TemporaryDirectory(
+            prefix="alk-solvability-", dir=authoring_root.parent
+        ) as raw_work:
+            work = Path(raw_work)
+            # Allow declared per-world users (svc-agent / svc-browser) to traverse into world dirs
+            # without exposing directory listings; suppress OSError here so #1162 coverage writing is
+            # never bypassed outside the runner try block.
+            with contextlib.suppress(OSError):
+                work.chmod(0o711)
+            sink = LocalCertifiedSink(work / "run")
+            task = asyncio.ensure_future(
+                runner(
+                    solv_job,
+                    source=source_root,
+                    bundle_dir=bundle_dir,
+                    work=work,
+                    sink=sink,
+                )
+            )
+            try:
+                _done, pending = await asyncio.wait(
+                    {task},
+                    timeout=budget_seconds if budget_seconds > 0 else None,
+                )
+                if task in pending:
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        current = asyncio.current_task()
+                        if (
+                            not task.done()
+                            or not task.cancelled()
+                            or (
+                                current is not None
+                                and getattr(current, "cancelling", lambda: 0)() > 0
+                            )
+                        ):
+                            raise
+                        logger.warning(
+                            "solvability budget exhausted after %.1fs; writing procedural-coverage.json from collected receipts",
+                            budget_seconds,
+                        )
+                    except Exception as exc:  # noqa: BLE001 - write coverage first, then fail loud if 0 graded
+                        runner_error = _format_runner_error(exc)
+                        caught_exc = exc
+                        logger.warning(
+                            "solvability runner cleanup failed after budget exhaustion; writing procedural-coverage.json from collected receipts",
+                            exc_info=True,
+                        )
+                    else:
+                        logger.warning(
+                            "solvability budget exhausted after %.1fs; writing procedural-coverage.json from collected receipts",
+                            budget_seconds,
+                        )
+                else:
+                    try:
+                        task.result()
+                    except ScenarioDocumentInvalid as exc:
+                        # Deliberate compatibility with test_solvability.py: authored scenario
+                        # document errors still produce procedural-coverage.json (with runner_error) and return.
+                        runner_error = _format_runner_error(exc)
+                        logger.warning(
+                            "solvability runner stopped on invalid scenario document; writing procedural-coverage.json from collected receipts",
+                            exc_info=True,
+                        )
+                    except LocalCertifiedRunError as exc:
+                        runner_error = _format_runner_error(exc)
+                        caught_exc = exc
+                        logger.warning(
+                            "solvability runner stopped early; writing procedural-coverage.json from collected receipts",
+                            exc_info=True,
+                        )
+                    except Exception as exc:  # noqa: BLE001 - write coverage first, then fail loud if 0 graded
+                        # Includes inner TimeoutError from provision/browser/desktop doors.
+                        runner_error = _format_runner_error(exc)
+                        caught_exc = exc
+                        logger.error(
+                            "solvability runner failed unexpectedly; writing procedural-coverage.json from collected receipts",
+                            exc_info=True,
+                        )
+            except BaseException:
+                if not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+                raise
+
+            for receipt in sink.receipts:
+                exec_key = str(getattr(receipt, "scenario_key", "") or "")
+                source_key = exec_to_scenario.get(exec_key, exec_key)
+                receipts_by_key[source_key].append(receipt)
 
     report = build_coverage_report(sampled_keys, receipts_by_key, k=k)
     if runner_error is not None:
@@ -628,6 +703,7 @@ __all__ = [
     "classify_scenario_receipts",
     "is_solvability_coverage_complete",
     "is_solvability_coverage_failed",
+    "resolve_reference_model",
     "run_solvability",
     "sample_solvability_scenarios",
     "verify_solvability_coverage",

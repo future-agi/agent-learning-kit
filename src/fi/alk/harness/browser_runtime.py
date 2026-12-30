@@ -618,6 +618,7 @@ def _world_desktop_environment(
             process_name="desktop",
             stage="desktop",
             domain=FailureDomain.INFRASTRUCTURE,
+            world_index=world_index,
         )
         uid = user.pw_uid if user is not None else None
         gid = user.pw_gid if user is not None else None
@@ -758,7 +759,8 @@ def kit_browser_factory(
         raise _browser_unknown(
             "this image has no browser (alk-chromium) for a browser environment"
         )
-    user = _resolve_process_user(
+    # Fail fast at factory creation when the hosted snapshot is missing the base agent user.
+    _resolve_process_user(
         ProcessUser.SVC_AGENT,
         resolver=context.user_resolver,
         require=context.require_declared_user,
@@ -766,12 +768,21 @@ def kit_browser_factory(
         stage="browser",
         domain=FailureDomain.INFRASTRUCTURE,
     )
-    uid = user.pw_uid if user is not None else None
-    gid = user.pw_gid if user is not None else None
     cfg = getattr(context, "surface_config", None)
     use_custom_runner = context.runner is not default_process_runner
 
     def make(world_index: int, log: Any) -> Any:
+        world_user = _resolve_process_user(
+            ProcessUser.SVC_AGENT,
+            resolver=context.user_resolver,
+            require=context.require_declared_user,
+            process_name="browser",
+            stage="browser",
+            domain=FailureDomain.INFRASTRUCTURE,
+            world_index=world_index,
+        )
+        uid = world_user.pw_uid if world_user is not None else None
+        gid = world_user.pw_gid if world_user is not None else None
         state = context.work_directory / "browser-state" / f"w{world_index}.json"
         state.parent.mkdir(parents=True, exist_ok=True)
 

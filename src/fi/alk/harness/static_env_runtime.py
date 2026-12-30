@@ -7819,7 +7819,19 @@ def _find_js_runner_target(body: str) -> tuple[str, str] | None:
     return None
 
 
-def _rewrite_node_ts_command(start_command: str, install_family: str) -> str:
+def _ts_runner_for_deps(
+    install_family: str, deps: dict[str, Any] | None = None
+) -> str:
+    if install_family == "bun":
+        return "bun run"
+    if deps and "tsx" not in deps and "ts-node" in deps:
+        return "npx ts-node"
+    return "npx tsx"
+
+
+def _rewrite_node_ts_command(
+    start_command: str, install_family: str, deps: dict[str, Any] | None = None
+) -> str:
     stripped = start_command.strip()
     if not stripped:
         return start_command
@@ -7830,7 +7842,7 @@ def _rewrite_node_ts_command(start_command: str, install_family: str) -> str:
     while idx < len(parts) and parts[idx].startswith("--"):
         idx += 1
     if idx < len(parts) and parts[idx].lower().endswith((".ts", ".tsx")):
-        ts_runner = "bun run" if install_family == "bun" else "npx tsx"
+        ts_runner = _ts_runner_for_deps(install_family, deps)
         rest = " ".join(parts[idx:])
         return f"{ts_runner} {rest}"
     return start_command
@@ -7885,14 +7897,31 @@ def _extract_concrete_js_script(
                 if runner_bin == "bun" or (pm == "bun" and is_ts_target):
                     runner = "bun run"
                 elif is_ts_target:
-                    runner = "npx ts-node" if runner_bin == "ts-node" else "npx tsx"
+                    runner = (
+                        "npx ts-node"
+                        if runner_bin == "ts-node"
+                        else (
+                            "npx tsx"
+                            if runner_bin == "tsx"
+                            else _ts_runner_for_deps(pm, deps)
+                        )
+                    )
                 else:
                     runner = "node" if runner_bin == "nodemon" else runner_bin
                 return ("cli", f"{runner} {target_file}", None)
             if runner_bin == "bun" or (pm == "bun" and is_ts_target):
                 cmd = f"bun run {target_file}"
             elif is_ts_target or runner_bin in ("tsx", "ts-node"):
-                cmd = f"npx {'ts-node' if runner_bin == 'ts-node' else 'tsx'} {target_file}"
+                ts_runner = (
+                    "npx ts-node"
+                    if runner_bin == "ts-node"
+                    else (
+                        "npx tsx"
+                        if runner_bin == "tsx"
+                        else _ts_runner_for_deps(pm, deps)
+                    )
+                )
+                cmd = f"{ts_runner} {target_file}"
             else:
                 cmd = f"node {target_file}"
             port = next(
@@ -8018,7 +8047,7 @@ def _js_script_to_start(
                 "server.ts",
                 "server.js",
             ):
-                runner = "bun run" if pm == "bun" else "npx tsx"
+                runner = _ts_runner_for_deps(pm, deps)
                 cmd = (
                     f"{runner} {top_js['rel']}"
                     if top_js["rel"].endswith((".ts", ".tsx"))
@@ -8033,7 +8062,7 @@ def _js_script_to_start(
                 "main.js",
             ) and not any(d in deps for d in ("electron", "electron-vite")):
                 if top_js["rel"].endswith((".ts", ".tsx")):
-                    runner = "bun run" if pm == "bun" else "npx tsx"
+                    runner = _ts_runner_for_deps(pm, deps)
                     return ("cli", f"{runner} {top_js['rel']}", None)
                 return ("cli", f"node {top_js['rel']}", None)
 
@@ -8467,9 +8496,9 @@ def _analyze_runtime(
                 start_command = "langgraph dev"
                 port = 2024
 
+    pkg_deps: dict[str, Any] = {}
     if not mode and language in ("typescript", "javascript"):
         pkg_scripts: dict[str, Any] = {}
-        pkg_deps: dict[str, Any] = {}
         pkg_bin: Any = None
         pkg_exports: Any = None
         cand_pkgs: list[Path] = []
@@ -8666,7 +8695,7 @@ def _analyze_runtime(
                 if first_http["http_kind"] == "next":
                     start_command = "npx next dev"
                 elif first_http["rel"].endswith((".ts", ".tsx")):
-                    runner = "bun run" if install_family == "bun" else "npx tsx"
+                    runner = _ts_runner_for_deps(install_family, pkg_deps)
                     start_command = f"{runner} {first_http['rel']}"
                 else:
                     start_command = f"node {first_http['rel']}"
@@ -8678,7 +8707,7 @@ def _analyze_runtime(
                 else:
                     mode = "cli"
                     if first_js["rel"].endswith((".ts", ".tsx")):
-                        runner = "bun run" if install_family == "bun" else "npx tsx"
+                        runner = _ts_runner_for_deps(install_family, pkg_deps)
                         start_command = f"{runner} {first_js['rel']}"
                     else:
                         start_command = f"node {first_js['rel']}"
@@ -9053,7 +9082,7 @@ def _analyze_runtime(
                 start_command = f"python {ep0}"
             elif ep0.endswith((".ts", ".tsx")):
                 mode = "cli"
-                start_command = f"npx tsx {ep0}"
+                start_command = f"{_ts_runner_for_deps(install_family, pkg_deps)} {ep0}"
             elif ep0.endswith((".js", ".mjs", ".cjs")):
                 mode = "cli"
                 start_command = f"node {ep0}"
@@ -9167,7 +9196,7 @@ def _analyze_runtime(
         ):
             runtime_version = override["runtime_version"].strip()
 
-    start_command = _rewrite_node_ts_command(start_command, install_family)
+    start_command = _rewrite_node_ts_command(start_command, install_family, pkg_deps)
 
     return {
         "mode": mode,

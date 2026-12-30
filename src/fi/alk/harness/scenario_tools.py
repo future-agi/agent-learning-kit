@@ -3098,6 +3098,62 @@ def _no_mutation_cap_advisory(scenarios: Sequence[Scenario]) -> list[str]:
     return []
 
 
+def _no_mutation_cap_submit_error(
+    args: Mapping[str, Any],
+    kept: Sequence[Scenario],
+    *,
+    held: Scenario | None,
+    target_count: int = 0,
+) -> str | None:
+    """Reject a CUA submission/edit that pushes ``expects_no_mutation=True`` past the suite cap."""
+    from .scenario import max_no_mutation_scenarios
+
+    raw_task = args.get("surface_task")
+    if raw_task is None:
+        return None
+    expects_no_mutation = bool(
+        raw_task.get("expects_no_mutation", False)
+        if isinstance(raw_task, Mapping)
+        else getattr(raw_task, "expects_no_mutation", False)
+    )
+    if not expects_no_mutation:
+        return None
+    other_cua = [
+        s for s in kept if s is not held and getattr(s, "surface_task", None) is not None
+    ]
+    other_non_cua = sum(
+        1 for s in kept if s is not held and getattr(s, "surface_task", None) is None
+    )
+    projected_cua = len(other_cua) + 1
+    projected_no_mut = (
+        sum(
+            1
+            for s in other_cua
+            if bool(getattr(s.surface_task, "expects_no_mutation", False))
+        )
+        + 1
+    )
+    if target_count <= 0 and projected_cua < 2:
+        return None
+    cua_target = (
+        max(projected_cua, target_count - other_non_cua)
+        if target_count > 0
+        else projected_cua
+    )
+    allowed = max_no_mutation_scenarios(cua_target)
+    if projected_no_mut > allowed:
+        return (
+            f"surface_no_mutation_cap_exceeded: setting expects_no_mutation=true here would "
+            f"make {projected_no_mut}/{cua_target} CUA scenario(s) non-mutating "
+            f"(max allowed={allowed}; must be <50% and keep at least 1 mutating action scenario). "
+            "Do NOT work around zero_action_baseline failures on read-only/search tasks by "
+            "setting expects_no_mutation=true — instead make the task perform a real "
+            "state-changing action (e.g. creating/updating a record, submitting a form, saving a "
+            "file) or remove expects_no_mutation=true from an existing no-mutation scenario first."
+        )
+    return None
+
+
 _CUA_SURFACE_NEEDS = frozenset({"browser", "desktop"})
 _URL_VERIFIER_MATCH_MODES = frozenset({"final", "visited"})
 _SURFACE_FILENAME_RE = re.compile(
@@ -6224,6 +6280,10 @@ def scenario_tools(
         )
         if strayed:
             return _refuse(strayed)
+        if cap_err := _no_mutation_cap_submit_error(
+            args, kept, held=held, target_count=cap()
+        ):
+            return _refuse(cap_err, gate="surface_no_mutation_cap_exceeded")
         variations = bool(target.get("variations"))
         keys_before = {one.scenario_key for one in kept}
         crowded_level = (
@@ -7529,12 +7589,45 @@ def scenario_tools(
             lambda: redteam_problems(kept),
             lambda: unpinned_callers(kept, set(world_summary_tables(world_root))),
             lambda: crowded_cells(kept),
-            lambda: _no_mutation_cap_advisory(kept),
         ):
             try:
                 noted = noted + remark()
             except Exception as unreadable:  # noqa: BLE001 - advisory only, never fatal
                 logger.warning("suite remark skipped: %s", unreadable)
+        no_mutation_cap_issues: list[str] = []
+        try:
+            cap_advisory = _no_mutation_cap_advisory(kept)
+        except Exception as unreadable:  # noqa: BLE001 - never fatal
+            logger.warning("suite remark skipped: %s", unreadable)
+            cap_advisory = []
+        if cap_advisory:
+            from .scenario import max_no_mutation_scenarios
+
+            effective_count = (
+                min(count, int(target["supports"]))
+                if target.get("supports")
+                else count
+            )
+            cua_kept = [
+                s for s in kept if getattr(s, "surface_task", None) is not None
+            ]
+            no_mut_kept = sum(
+                1
+                for s in cua_kept
+                if bool(getattr(s.surface_task, "expects_no_mutation", False))
+            )
+            if (
+                effective_count <= 0
+                or len(kept) >= effective_count
+                or no_mut_kept
+                > max_no_mutation_scenarios(max(len(cua_kept), effective_count))
+            ):
+                # Enforce via the existing checkpoint-refusal flow: writes the suite checkpoint
+                # first, refuses initial over-cap saves so the writer fixes the split, and never
+                # leaves zero scenarios on disk if turns run out.
+                no_mutation_cap_issues = cap_advisory
+            else:
+                noted = noted + cap_advisory
         suite_diversity = (
             suite_diversity_problems(kept)
             + keyword_problems(kept)
@@ -7543,9 +7636,16 @@ def scenario_tools(
         )
         if target.get("variations"):
             noted.extend(suite_diversity)
-            diversity = controls_off_their_case(written, kept, world_root)
+            diversity = (
+                controls_off_their_case(written, kept, world_root)
+                + no_mutation_cap_issues
+            )
         else:
-            diversity = controls_off_their_case(written, kept, world_root) + suite_diversity
+            diversity = (
+                controls_off_their_case(written, kept, world_root)
+                + suite_diversity
+                + no_mutation_cap_issues
+            )
         if settled:
             noted.append(
                 f"{settled} scenarios had a keyword rewritten: one spelling per word across the "

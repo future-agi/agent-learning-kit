@@ -49,6 +49,7 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -823,11 +824,16 @@ def can_drop_privileges() -> bool:
 
 
 def safe_chown(path: Path, uid: int | None, gid: int | None) -> None:
-    """Chown ``path`` when running with privilege-drop authority."""
+    """Chown ``path`` without following symlinks when running with privilege-drop authority."""
     if uid is None or gid is None or not can_drop_privileges():
         return
+    from . import user_files
+
     try:
-        os.chown(path, uid, gid)
+        if path.is_symlink():
+            logger.warning("refusing to chown symlink %s", path)
+            return
+        user_files.chown_no_follow(path, uid, gid)
     except OSError as exc:
         logger.warning("chown %s -> %s:%s failed: %s", path, uid, gid, exc)
 
@@ -4030,33 +4036,113 @@ class BrowserSession:
             self.close()
         self.profile_dir.mkdir(parents=True, exist_ok=True)
         self.downloads_dir.mkdir(parents=True, exist_ok=True)
-        default_profile = self.profile_dir / "Default"
-        default_profile.mkdir(parents=True, exist_ok=True)
-        prefs_path = default_profile / "Preferences"
-        if not prefs_path.exists():
-            prefs_path.write_text(
-                json.dumps(
-                    {
-                        "credentials_enable_service": False,
-                        "profile": {
-                            "password_manager_enabled": False,
-                            "password_manager_leak_detection": False,
-                        },
-                        "safebrowsing": {"enabled": False, "enhanced": False},
-                        "browser": {"enable_spellchecking": False},
-                        "spellcheck": {
-                            "dictionaries": [],
-                            "use_spelling_service": False,
-                        },
-                        "net": {"network_prediction_options": 2},
-                        "component_updater": {"component_updates_enabled": False},
-                    }
-                ),
-                encoding="utf-8",
-            )
         browser_uid, browser_gid = _resolve_browser_ugid(
             self._agent_uid, self._agent_gid
         )
+        default_prefs = json.dumps(
+            {
+                "credentials_enable_service": False,
+                "profile": {
+                    "password_manager_enabled": False,
+                    "password_manager_leak_detection": False,
+                },
+                "safebrowsing": {"enabled": False, "enhanced": False},
+                "browser": {"enable_spellchecking": False},
+                "spellcheck": {
+                    "dictionaries": [],
+                    "use_spelling_service": False,
+                },
+                "net": {"network_prediction_options": 2},
+                "component_updater": {"component_updates_enabled": False},
+            }
+        )
+        # Create and chown Default/ and Default/Preferences via dir_fd + O_NOFOLLOW so an
+        # unprivileged browser/agent user reusing profile_dir on respawn cannot swap a symlink
+        # or hard link into the path before root/svc-control writes or chowns it.
+        from . import user_files
+
+        dir_flags = (
+            os.O_RDONLY
+            | os.O_DIRECTORY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        file_flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            profile_fd = os.open(self.profile_dir, dir_flags)
+        except OSError as exc:
+            raise RuntimeError(
+                f"unsafe or inaccessible browser profile directory {self.profile_dir}: {exc}"
+            ) from exc
+        try:
+            try:
+                os.mkdir("Default", 0o700, dir_fd=profile_fd)
+            except FileExistsError:
+                pass
+            try:
+                default_fd = os.open("Default", dir_flags, dir_fd=profile_fd)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"unsafe browser Default profile directory under {self.profile_dir}: {exc}"
+                ) from exc
+            try:
+                try:
+                    pref_fd = os.open("Preferences", file_flags, 0o600, dir_fd=default_fd)
+                except FileExistsError:
+                    pass
+                else:
+                    with os.fdopen(pref_fd, "w", encoding="utf-8") as handle:
+                        handle.write(default_prefs)
+                if (
+                    browser_uid is not None
+                    and browser_gid is not None
+                    and can_drop_privileges()
+                ):
+                    try:
+                        os.fchown(default_fd, browser_uid, browser_gid)
+                    except OSError as exc:
+                        logger.warning(
+                            "chown %s/Default -> %s:%s failed: %s",
+                            self.profile_dir,
+                            browser_uid,
+                            browser_gid,
+                            exc,
+                        )
+                    try:
+                        pref_info = os.lstat("Preferences", dir_fd=default_fd)
+                        if (
+                            stat.S_ISREG(pref_info.st_mode)
+                            and pref_info.st_nlink == 1
+                        ):
+                            user_files.chown_no_follow(
+                                "Preferences",
+                                browser_uid,
+                                browser_gid,
+                                dir_fd=default_fd,
+                            )
+                        else:
+                            logger.warning(
+                                "refusing to chown non-regular or multi-linked Preferences under %s/Default",
+                                self.profile_dir,
+                            )
+                    except OSError as exc:
+                        logger.warning(
+                            "chown %s/Default/Preferences -> %s:%s failed: %s",
+                            self.profile_dir,
+                            browser_uid,
+                            browser_gid,
+                            exc,
+                        )
+            finally:
+                os.close(default_fd)
+        finally:
+            os.close(profile_fd)
         safe_chown(self.browser_dir, browser_uid, browser_gid)
         safe_chown(self.profile_dir, browser_uid, browser_gid)
         safe_chown(self.downloads_dir, browser_uid, browser_gid)

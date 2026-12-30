@@ -58,6 +58,10 @@ from urllib.parse import quote as urlquote, unquote as urlunquote, urlsplit
 from pydantic import BaseModel, Field, JsonValue, PrivateAttr, ValidationError
 
 from .bundle import CapabilityProtocol
+from .generated_runtime import (
+    is_hosted_sandbox_execution,
+    repo_admits_shipped_python,
+)
 from .bundle_v2 import (
     REMOTE_CUA_PACKAGING,
     BaselineStrategy,
@@ -282,6 +286,7 @@ SECTION_2F_DOMAIN: dict[str, FailureDomain] = {
     "resource_capacity_unavailable": FailureDomain.INFRASTRUCTURE,
     "policy_unsupported_sdk": FailureDomain.AGENT,
     "policy_endpoint_missing": FailureDomain.ENVIRONMENT,
+    "runtime_isolation_failed": FailureDomain.INFRASTRUCTURE,
 }
 
 
@@ -849,8 +854,19 @@ _SIMULATION_MARK_SITECUSTOMIZE = (
 # The Node counterpart of `simulation_mark_bootstrap.py`, loaded with `--require` so that it runs
 # before CommonJS and ES module code alike, on every Node version the image carries.
 _NODE_MARK_HOOK = "simulation_mark_node.cjs"
+_NODE_HOOK_PROGRAMS = "node_hook_programs.cjs"
+_NODE_MARK_FILES = (
+    _NODE_MARK_HOOK,
+    _NODE_HOOK_PROGRAMS,
+)
 _NODE_TOOL_HOOK = "tool_trace_node.cjs"
 _NODE_TOOL_TRACE_HOOK = _NODE_TOOL_HOOK
+_NODE_TOOL_TRACE_FILES = (
+    _NODE_TOOL_TRACE_HOOK,
+    "tool_trace_node_family.cjs",
+    "tool_trace_node_esm.mjs",
+    _NODE_HOOK_PROGRAMS,
+)
 
 
 def _hook_auth_token_path(world_dir: Path) -> Path:
@@ -2213,6 +2229,13 @@ _MISSING_INTERPRETER_OUTPUT_PATTERNS = (
     ),
 )
 
+_HOSTED_BLOCKED_CPYTHON_DOWNLOAD_PATTERNS = (
+    re.compile(
+        r"\bpython-build-standalone\b|\bfailed to download\b.{0,160}\b(?:cpython-\d+\.\d+(?:\.\d+)?|managed python)\b",
+        re.IGNORECASE,
+    ),
+)
+
 
 def _default_build_step_timeout_seconds() -> float:
     raw = (os.environ.get(_BUILD_STEP_TIMEOUT_ENV) or "").strip()
@@ -2233,10 +2256,22 @@ def _is_disk_full_failure(text: str | None) -> bool:
     return any(pattern.search(text) for pattern in _DISK_FULL_PATTERNS)
 
 
-def _is_missing_interpreter_build_output(text: str | None) -> bool:
+def _is_disk_full_os_error(exc: OSError) -> bool:
+    return exc.errno == errno.ENOSPC or _is_disk_full_failure(str(exc))
+
+
+def _is_missing_interpreter_build_output(
+    text: str | None, *, hosted: bool = False
+) -> bool:
     if not text:
         return False
-    return any(pattern.search(text) for pattern in _MISSING_INTERPRETER_OUTPUT_PATTERNS)
+    if any(pattern.search(text) for pattern in _MISSING_INTERPRETER_OUTPUT_PATTERNS):
+        return True
+    if hosted and any(
+        pattern.search(text) for pattern in _HOSTED_BLOCKED_CPYTHON_DOWNLOAD_PATTERNS
+    ):
+        return True
+    return False
 _PACKAGE_INSTALL_EXECUTABLES = frozenset(
     {
         "npm",
@@ -2467,14 +2502,26 @@ def _build_step_evidence(
     return evidence
 
 
+def _is_hosted_sandbox_build(*, require_declared_user: bool = False) -> bool:
+    """Return True when building inside the hosted sandbox (where egress blocks CPython downloads)."""
+    return is_hosted_sandbox_execution(require_declared_user=require_declared_user)
+
+
 def _classify_build_step_failure(
-    build_dir: Path, working_directory: str, build_log: str
+    build_dir: Path,
+    working_directory: str,
+    build_log: str,
+    *,
+    missing_interpreter: bool = False,
+    source_root: Path | None = None,
+    hosted: bool = False,
 ) -> FailureReason | None:
     """Classify deterministic source build failures from build output and project metadata."""
     npm_reason = classify_npm_lockfile(build_log)
     if npm_reason is not None:
         return npm_reason
 
+    rel_dir = working_directory.strip().strip("/")
     pyproject_path = build_dir / "pyproject.toml"
     requires_python: str | None = None
     pyproject_evidence: tuple[DiagnosticLocation, ...] = ()
@@ -2494,16 +2541,53 @@ def _classify_build_step_failure(
             raw_requires = project_table.get("requires-python")
             if isinstance(raw_requires, str) and raw_requires.strip():
                 requires_python = raw_requires.strip()
-        rel_dir = working_directory.strip().strip("/")
         rel_pyproject = (
             "pyproject.toml"
             if rel_dir in ("", ".")
             else f"{rel_dir}/pyproject.toml"
         )
-        line_no = find_pyproject_line(pyproject_path, "requires-python")
+        token = "requires-python" if requires_python or not hosted else "environments"
+        line_no = find_pyproject_line(pyproject_path, token)
         if is_portable_relative_path(rel_pyproject) and line_no is not None:
             pyproject_evidence = (
                 DiagnosticLocation(source_path=rel_pyproject, line=line_no),
+            )
+
+    if hosted:
+        escape_repo = source_root if source_root is not None else build_dir
+        escape_agent: str | None = working_directory if source_root is not None else None
+        admits_shipped = repo_admits_shipped_python(escape_repo, escape_agent)
+        if missing_interpreter:
+            if admits_shipped is False:
+                return FailureReason(
+                    code=ReasonCode.PYTHON_VERSION_UNSUPPORTED,
+                    owner=RepairOwner.SOURCE,
+                    evidence=pyproject_evidence,
+                    evaluated_python_refusal=True,
+                )
+            if admits_shipped is True:
+                return None
+            py_reason = classify_python_version(
+                build_log=build_log,
+                evidence=pyproject_evidence,
+            )
+            if py_reason is not None:
+                return replace(py_reason, evaluated_python_refusal=True)
+            cpython_match = re.search(
+                r"\bcpython-(\d+\.\d+)(?:\.\d+)?\b",
+                build_log,
+                re.IGNORECASE,
+            )
+            if cpython_match is not None:
+                cpython_reason = classify_python_version(cpython_match.group(1))
+                if cpython_reason is not None:
+                    return replace(cpython_reason, evaluated_python_refusal=True)
+            return None
+        if admits_shipped is False:
+            return FailureReason(
+                code=ReasonCode.PYTHON_VERSION_UNSUPPORTED,
+                owner=RepairOwner.SOURCE,
+                evidence=pyproject_evidence,
             )
 
     py_reason = classify_python_version(
@@ -2939,7 +3023,7 @@ def build_process_tree(
     try:
         runtime_environment = prepare_runtime_environment(build_dir)
     except OSError as exc:
-        if exc.errno == errno.ENOSPC or _is_disk_full_failure(str(exc)):
+        if _is_disk_full_os_error(exc):
             raise ProcessRuntimeError(
                 "build",
                 "build_failed",
@@ -2971,6 +3055,15 @@ def build_process_tree(
     env.update(runtime_environment)
     for vcs_key, vcs_value in _vcs_versioning_bypass_env(build_dir).items():
         env.setdefault(vcs_key, vcs_value)
+    hosted_build = _is_hosted_sandbox_build(
+        require_declared_user=require_declared_user
+    )
+    ambient_uv_downloads = (os.environ.get("UV_PYTHON_DOWNLOADS") or "").strip()
+    if hosted_build and ambient_uv_downloads:
+        env.setdefault("UV_PYTHON_DOWNLOADS", ambient_uv_downloads)
+    elif hosted_build:
+        # Hosted sandbox egress blocks CPython downloads; fail immediately on unshipped minors instead of retrying.
+        env.setdefault("UV_PYTHON_DOWNLOADS", "never")
     if resolved_user is not None:
         env["HOME"] = _declared_home(resolved_user, process)
     for step in process.build_commands:
@@ -3044,7 +3137,7 @@ def build_process_tree(
                     domain=FailureDomain.AGENT,
                 ) from exc
             except OSError as exc:
-                if exc.errno == errno.ENOSPC or _is_disk_full_failure(str(exc)):
+                if _is_disk_full_os_error(exc):
                     raise ProcessRuntimeError(
                         "build",
                         "build_failed",
@@ -3066,9 +3159,17 @@ def build_process_tree(
                 retain_log=retain_process_log,
                 secret_purposes=secret_purposes,
             )
-            if network_attempt < max(
-                0, build_step_network_retries
-            ) and _is_transient_build_network_failure(result):
+            if (
+                network_attempt < max(0, build_step_network_retries)
+                and not (
+                    hosted_build
+                    and _is_missing_interpreter_build_output(
+                        f"{result.stderr or ''}\n{result.stdout or ''}",
+                        hosted=True,
+                    )
+                )
+                and _is_transient_build_network_failure(result)
+            ):
                 delay = min(8.0, 2.0**network_attempt)
                 logger.warning(
                     "transient package-network failure building %s; retrying %r in %.1fs "
@@ -3149,9 +3250,14 @@ def build_process_tree(
                     process=process.name,
                     domain=FailureDomain.ENVIRONMENT,
                 )
-            if _is_missing_interpreter_build_output(raw_build_log):
+            if _is_missing_interpreter_build_output(raw_build_log, hosted=hosted_build):
                 build_reason = _classify_build_step_failure(
-                    build_dir, process.working_directory, raw_build_log
+                    build_dir,
+                    process.working_directory,
+                    raw_build_log,
+                    missing_interpreter=True,
+                    source_root=resolved_source_root,
+                    hosted=hosted_build,
                 )
                 raise ProcessRuntimeError(
                     "build",
@@ -3204,7 +3310,11 @@ def build_process_tree(
                 if tier_succeeded:
                     continue
             build_reason = _classify_build_step_failure(
-                build_dir, process.working_directory, raw_build_log
+                build_dir,
+                process.working_directory,
+                raw_build_log,
+                source_root=resolved_source_root,
+                hosted=hosted_build,
             )
             raise ProcessRuntimeError(
                 "build",
@@ -4625,6 +4735,41 @@ def expand_surface_placeholders(
     return expanded_env, expanded_command
 
 
+def _format_os_error(exc: OSError, *, step: str) -> str:
+    """Format an ``OSError`` with step, error class, symbolic errno, and redacted strerror without host paths."""
+    from .outbound import redact_outbound_text
+
+    err_name = type(exc).__name__
+    err_code = errno.errorcode.get(exc.errno, str(exc.errno)) if exc.errno is not None else ""
+    reason = (exc.strerror or "").strip() if isinstance(exc.strerror, str) else ""
+    if not reason and isinstance(exc.errno, int):
+        try:
+            reason = os.strerror(exc.errno).strip()
+        except (ValueError, OverflowError):
+            reason = ""
+    if not reason and exc.filename is None and exc.filename2 is None:
+        reason = str(exc).strip()
+    reason = redact_outbound_text(reason)[:200] or err_name
+    code_part = f"[{err_code}]" if err_code else ""
+    return f"step={step}, {err_name}{code_part}: {reason}"
+
+
+def _spawn_infrastructure_diagnostic(
+    process_name: str,
+    message: str,
+    *,
+    secret_values: Mapping[str, str],
+) -> HarnessDiagnostic:
+    return HarnessDiagnostic.create(
+        stage=HarnessStage.BUILDING_ENVIRONMENT,
+        component="process_runtime",
+        code="runtime_spawn_infrastructure_failed",
+        message=message,
+        location=DiagnosticLocation(process=process_name),
+        secret_values=secret_values.values(),
+    )
+
+
 def spawn_source_process(
     process: SourceProcess,
     *,
@@ -4645,6 +4790,7 @@ def spawn_source_process(
     egress_environment: dict[str, str] | None = None,
     site_key: str | None = None,
     runtime_validation: bool = False,
+    validation_lane: bool = False,
     build_inputs: Mapping[str, str] | None = None,
     declared_tool_args: Mapping[str, Sequence[str]] | None = None,
 ) -> SpawnedWorldProcess:
@@ -4666,6 +4812,12 @@ def spawn_source_process(
 
     `declared_tool_args` is the contract's argument names per tool; the world's door and the tool trace read a
     handler that takes all its arguments as one dict by them.
+
+    `runtime_validation` enables validation-only stdio stubbing and empty world-MCP addresses
+    (set only for the control service). `validation_lane` records that this spawn belongs to the
+    authoring runtime-validation lane for any process (including non-control processes) so
+    validation-lane `ENOSPC` stays repairable while real runs keep `ENOSPC` as retryable
+    infrastructure.
     """
     customer_code_environment = dict(customer_code_environment or {})
     resolved_user = _resolve_process_user(
@@ -4746,19 +4898,19 @@ def spawn_source_process(
                     0o444,
                     verify_content=True,
                 )
+        node_hook_files: list[str] = []
         if mark_hook_due:
-            # The Node counterpart of the mark hook, which NODE_OPTIONS names below.
-            user_files.place_file(
-                world_dir / _NODE_MARK_HOOK,
-                Path(__file__).with_name(_NODE_MARK_HOOK).read_bytes(),
-                0o444,
-                verify_content=True,
-            )
+            # The Node counterpart of the mark hook, which NODE_OPTIONS names below,
+            # and the modules it loads from its own folder.
+            node_hook_files.extend(_NODE_MARK_FILES)
         if node_tool_trace_due:
-            # The Node in-process tool-call capture preload, named in NODE_OPTIONS below.
+            # The Node in-process tool-call capture preload, named in NODE_OPTIONS below,
+            # and the modules it loads from its own folder.
+            node_hook_files.extend(_NODE_TOOL_TRACE_FILES)
+        for hook_name in dict.fromkeys(node_hook_files):
             user_files.place_file(
-                world_dir / _NODE_TOOL_TRACE_HOOK,
-                Path(__file__).with_name(_NODE_TOOL_TRACE_HOOK).read_bytes(),
+                world_dir / hook_name,
+                Path(__file__).with_name(hook_name).read_bytes(),
                 0o444,
                 verify_content=True,
             )
@@ -4938,37 +5090,74 @@ def spawn_source_process(
     )
     if private_tree:
         runtime_dir = world_dir / "runtime"
+        step = "check_runtime_dir"
         try:
             # Stop/reap precedes every spawn/reset. Never reuse another world's
             # writable tree or hard-link files back to the shared build.
             if runtime_dir.is_symlink():
                 raise OSError("runtime directory must not be a symlink")
+            step = "rmtree_runtime_dir"
             if runtime_dir.exists():
                 shutil.rmtree(runtime_dir)
             # The declared user owns build_dir and may swap an entry for a link mid-copy, so the
             # copy goes by descriptor and never follows one. Copies come out writable.
+            step = "copy_tree"
             user_files.copy_tree(
                 build_dir, runtime_dir, ignore=_IGNORED_GENERATED_SOURCE_DIRECTORIES
             )
             from .runtime_files import relocate_runtime_files
 
+            step = "relocate_runtime_files"
             relocate_runtime_files(build_dir, runtime_dir)
             if resolved_user is not None:
+                step = "own_tree"
                 user_files.own_tree(
                     runtime_dir,
                     uid=resolved_user.pw_uid,
                     gid=resolved_user.pw_gid,
                     chown=chown,
                 )
+            step = "link_shared_build_outputs"
             _link_shared_build_outputs(build_dir, runtime_dir)
         except OSError as exc:
             if not runtime_dir.is_symlink():
                 shutil.rmtree(runtime_dir, ignore_errors=True)
+            detail = _format_os_error(exc, step=step)
+            logger.warning(
+                "spawn_source_process failed to isolate runtime files (%s): %s",
+                process.name,
+                detail,
+                exc_info=True,
+            )
+            if validation_lane and _is_disk_full_os_error(exc):
+                raise ProcessRuntimeError(
+                    "spawn",
+                    "spawn_failed",
+                    f"could not isolate runtime files: platform disk space limit (ENOSPC): {detail}",
+                    process=process.name,
+                    domain=FailureDomain.ENVIRONMENT,
+                ) from exc
+            message = f"could not isolate runtime files ({detail})"
+            if step == "copy_tree" and user_files.is_non_regular_file_error(exc):
+                raise ProcessRuntimeError(
+                    "spawn",
+                    "spawn_failed",
+                    message,
+                    process=process.name,
+                ) from exc
             raise ProcessRuntimeError(
                 "spawn",
                 "spawn_failed",
-                "could not isolate runtime files",
+                message,
                 process=process.name,
+                domain=FailureDomain.INFRASTRUCTURE,
+                diagnostics=(
+                    _spawn_infrastructure_diagnostic(
+                        process.name,
+                        message,
+                        secret_values=secret_values,
+                    ),
+                ),
             ) from exc
     stubbed_stdio_mcp = False
     if stdio_plan:
@@ -4989,9 +5178,11 @@ def spawn_source_process(
         stubbed_stdio_mcp = validation and not world_url and stubbed_without_world
     from .runtime_files import prepare_runtime_environment
 
+    cache_step = "prepare_runtime_environment"
     try:
         runtime_environment = prepare_runtime_environment(runtime_dir)
         if resolved_user is not None and private_tree:
+            cache_step = "own_runtime_caches"
             user_files.own_tree(
                 runtime_dir / ".alk-runtime",
                 uid=resolved_user.pw_uid,
@@ -4999,11 +5190,35 @@ def spawn_source_process(
                 chown=chown,
             )
     except OSError as exc:
+        detail = _format_os_error(exc, step=cache_step)
+        logger.warning(
+            "spawn_source_process failed to prepare runtime caches (%s): %s",
+            process.name,
+            detail,
+            exc_info=True,
+        )
+        if validation_lane and _is_disk_full_os_error(exc):
+            raise ProcessRuntimeError(
+                "spawn",
+                "spawn_failed",
+                f"could not prepare runtime caches: platform disk space limit (ENOSPC): {detail}",
+                process=process.name,
+                domain=FailureDomain.ENVIRONMENT,
+            ) from exc
+        message = f"could not prepare runtime caches ({detail})"
         raise ProcessRuntimeError(
             "spawn",
             "spawn_failed",
-            "could not prepare runtime caches",
+            message,
             process=process.name,
+            domain=FailureDomain.INFRASTRUCTURE,
+            diagnostics=(
+                _spawn_infrastructure_diagnostic(
+                    process.name,
+                    message,
+                    secret_values=secret_values,
+                ),
+            ),
         ) from exc
     from .runtime_files import materialize_config_resources
 
@@ -6122,6 +6337,17 @@ def wait_for_dependency(
 
 _OUTPUT_TAIL_LINES = 40
 _OUTPUT_TAIL_CHARS = 1500
+_INLINE_BASE64_DATA_URL_RE = re.compile(
+    r"(data:[A-Za-z0-9.+/-]+(?:;[A-Za-z0-9.=+-]+)*;base64,)([A-Za-z0-9+/=_-]{120,})"
+)
+
+
+def _compact_inline_data_urls(text: str) -> str:
+    """Replace large base64 data: URLs in stack frames so real error messages survive tail slicing."""
+    return _INLINE_BASE64_DATA_URL_RE.sub(
+        lambda match: f"{match.group(1)}<omitted {len(match.group(2))} base64 chars>",
+        text,
+    )
 
 
 def _output_tail(handle: SpawnedProcess, secret_values=None) -> str:
@@ -6134,7 +6360,9 @@ def _output_tail(handle: SpawnedProcess, secret_values=None) -> str:
         if secret_values
         else output
     ).splitlines()[-_OUTPUT_TAIL_LINES:]
-    tail = "\n".join(line.rstrip() for line in lines if line.strip())
+    tail = "\n".join(
+        _compact_inline_data_urls(line.rstrip()) for line in lines if line.strip()
+    )
     if not tail:
         return "; process wrote no output"
     if len(tail) > _OUTPUT_TAIL_CHARS:
@@ -8085,6 +8313,7 @@ def spawn_world(
                         context.runtime_validation
                         and name == manifest.runtime.control_service
                     ),
+                    validation_lane=context.runtime_validation,
                     build_inputs=context.build_inputs or None,
                     declared_tool_args=_declared_tool_args(context.bundle_dir)
                     if _TOOL_BINDINGS & effective_process.environment.keys()
@@ -12742,10 +12971,15 @@ class ProcessRuntimeProvider:
             )
         bundle_digest = bundle.digest
         requested = instances
+        open_for_users = (
+            isolation_mode() is IsolationMode.PER_USER or os.geteuid() == 0
+        )
         if isolation_mode() is IsolationMode.PER_USER:
             _require_template_world_databases(bundle)
             _open_for_declared_users(work_directory, instances)
             _open_seed_files_for_declared_users(bundle, bundle_dir)
+        elif open_for_users:
+            _open_for_declared_users(work_directory, instances)
         # C2 §1 rule 4's crisp trichotomy, keyed on WHICH branch runs. FIRST BUILD and DIGEST
         # REBUILD both take the first-call branch (plan + scan run, stage-5 catches ARMED);
         # RECONCILE takes the else branch (carry the first plan forward, catches NOT armed).
@@ -12765,7 +12999,7 @@ class ProcessRuntimeProvider:
                 # the secrets unlink — this is a re-sealed bundle, not a new job identity, so the
                 # in-memory secret map must survive it).
                 self._teardown_processes_and_directories(work_directory)
-                if isolation_mode() is IsolationMode.PER_USER:
+                if open_for_users:
                     # The teardown removed the directories opened above.
                     _open_for_declared_users(work_directory, instances)
             if not self._secrets_loaded:

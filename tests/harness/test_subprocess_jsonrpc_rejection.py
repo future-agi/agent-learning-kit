@@ -27,41 +27,41 @@ def _load_adapter(monkeypatch, command: list[str], input_spec: dict | None = Non
     [
         (
             '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid request","data":"first ACP message must be an initialize request"}}\n',
-            "-32600",
+            -32600,
         ),
         (
             '{"jsonrpc": "2.0", "id": 1, "error": {"code": -32700, "message": "Parse error"}}',
-            "-32700",
+            -32700,
         ),
         (
             '{"jsonrpc": "2.0", "id": "req-42", "error": {"code": -32602, "message": "Invalid params", "data": {"field": "prompt"}}}',
-            "-32602",
+            -32602,
         ),
         (
             '{\n  "jsonrpc": "2.0",\n  "id": null,\n  "error": {\n    "code": -32600,\n    "message": "Invalid request"\n  }\n}\n',
-            "-32600",
+            -32600,
         ),
         (
             '[{"jsonrpc":"2.0","id":null,"error":{"code":-32601,"message":"Method not found"}}]',
-            "-32601",
+            -32601,
         ),
         (
             (
                 '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid request"}}\n'
                 '{"jsonrpc":"2.0","id":null,"error":{"code":-32602,"message":"Invalid params"}}\n'
             ),
-            "-32600",
+            -32600,
         ),
         (
             (
                 '[{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}]\n'
                 '{"jsonrpc":"2.0","id":2,"error":{"code":-32600,"message":"Invalid request"}}\n'
             ),
-            "-32601",
+            -32601,
         ),
         (
             "\x1b[31m{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}\x1b[0m\n",
-            "-32603",
+            -32603,
         ),
         (
             (
@@ -70,7 +70,7 @@ def _load_adapter(monkeypatch, command: list[str], input_spec: dict | None = Non
                 "|  Span Processor: BatchSpanProcessor\n\n"
                 '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid request"}}\n'
             ),
-            "-32600",
+            -32600,
         ),
     ],
     ids=[
@@ -86,12 +86,13 @@ def _load_adapter(monkeypatch, command: list[str], input_spec: dict | None = Non
     ],
 )
 def test_response_text_rejects_strict_jsonrpc_error_envelopes(
-    monkeypatch, stdout: str, expected_code: str
+    monkeypatch, stdout: str, expected_code: int
 ) -> None:
     ns = _load_adapter(monkeypatch, [sys.executable, "-c", "pass"])
-    with pytest.raises(RuntimeError, match="JSON-RPC 2.0 error") as exc_info:
+    with pytest.raises(ns["JsonRpcErrorEnvelopeError"]) as exc_info:
         ns["_response_text"](stdout, "")
-    assert expected_code in str(exc_info.value)
+    assert isinstance(exc_info.value, RuntimeError)
+    assert exc_info.value.code == expected_code
 
 
 def test_invoke_rejects_acp_stdio_server_returning_jsonrpc_error_with_exit_zero(
@@ -118,10 +119,10 @@ def test_invoke_rejects_acp_stdio_server_returning_jsonrpc_error_with_exit_zero(
         "messages": [{"role": "user", "content": "Hello"}],
         "new_message": {"role": "user", "content": "Hello"},
     }
-    with pytest.raises(RuntimeError, match="JSON-RPC 2.0 error") as exc_info:
+    with pytest.raises(ns["JsonRpcErrorEnvelopeError"]) as exc_info:
         ns["_invoke"](payload)
-    assert "-32600" in str(exc_info.value)
-    assert "initialize" in str(exc_info.value)
+    assert isinstance(exc_info.value, RuntimeError)
+    assert exc_info.value.code == -32600
 
 
 @pytest.mark.parametrize(

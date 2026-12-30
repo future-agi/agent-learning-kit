@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import tarfile
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -25,7 +26,7 @@ from fi.alk.harness.bundle_author_v2 import (
     _contract_column_declarations,
     _contract_sql_type,
     _docker_python,
-    _dockerfile_run,
+    dockerfile_run,
     _observed_by_frameworks,
     _source_schema_artifacts,
     _sqlite_sql,
@@ -722,6 +723,160 @@ def test_connect_only_provider_source_needs_no_agent_process(tmp_path: Path) -> 
         parallelism=1,
         secret_refs={"RETELL_API_KEY": "target_provider"},
     )
+
+
+def test_provider_connect_only_chat_ignores_json_runtime_language_and_dockerfile(
+    tmp_path,
+):
+    """Bug #33: connect-only provider jobs run no local source code, so runtime.language='json'
+    (and runtime.dockerfile) from provider_definition.json must not fail process-lane gates."""
+    source = tmp_path / "source"
+    source.mkdir()
+    job = HarnessJob.model_validate(
+        {
+            "job_id": "job-retell-chat-json",
+            "run_id": "run-retell-chat-json",
+            "execution": "hosted",
+            "source": {"kind": "provider", "visibility": "public"},
+            "agent": {
+                "connector": "retell_chat",
+                "mode": "connect_only",
+                "config": {"agent_id": "agent_retell_chat_1"},
+                "secret_refs": {
+                    "RETELL_API_KEY": {
+                        "manager": "platform-vault",
+                        "key": "retell-key",
+                        "purpose": "target_provider",
+                    }
+                },
+            },
+            "scenario_count": 1,
+            "runtime": {
+                "isolation": "dedicated_vm",
+                "cpu_units": 2,
+                "memory_mb": 4096,
+                "parallelism": 1,
+            },
+        }
+    )
+
+    plan = resolve_environment_plan(
+        source,
+        job,
+        contract_modality="chat",
+        contract_runtime={"language": "json", "dockerfile": "Dockerfile"},
+    )
+    assert plan.packaging == "provider_connect_only"
+    assert plan.control_service is None
+    assert [process.name for process in plan.processes] == ["world-db"]
+
+
+def test_remote_cua_ignores_json_runtime_language(tmp_path):
+    """Remote CUA jobs run no local customer source process and skip the source-language gate."""
+    source = tmp_path / "source"
+    source.mkdir()
+    job = HarnessJob.model_validate(
+        {
+            "job_id": "job-remote-cua-json",
+            "run_id": "run-remote-cua-json",
+            "execution": "hosted",
+            "source": {
+                "kind": "remote",
+                "endpoint": "https://agent.example.com/turn",
+            },
+            "agent": {
+                "connector": "cua_endpoint",
+                "config": {},
+                "secret_refs": {
+                    "CUA_ENDPOINT_TOKEN": {
+                        "manager": "platform-vault",
+                        "key": "cua-token",
+                        "purpose": "target_provider",
+                    }
+                },
+            },
+            "scenario_count": 1,
+            "metadata": {
+                "generic_harness_v1": True,
+                "surface_works_by": "page",
+                "browser_local_world": True,
+            },
+            "runtime": {
+                "isolation": "dedicated_vm",
+                "cpu_units": 2,
+                "memory_mb": 4096,
+                "parallelism": 1,
+            },
+        }
+    )
+
+    from fi.alk.harness.bundle_author_v2 import REMOTE_CUA_PACKAGING
+
+    plan = resolve_environment_plan(
+        source,
+        job,
+        contract_modality="chat",
+        contract_runtime={"language": "json"},
+    )
+    assert plan.packaging == REMOTE_CUA_PACKAGING
+    assert plan.control_service is None
+
+
+def test_non_connect_only_provider_and_repo_still_reject_json_runtime_language(
+    tmp_path,
+):
+    """Repo-backed jobs and PROVIDER_IMPORT jobs still enforce the process-lane language gate."""
+    from fi.alk.harness.failure_reasons import ReasonCode
+
+    source = tmp_path / "source"
+    source.mkdir()
+    repo_job = _job(connector="auto")
+    with pytest.raises(BundleAuthorError, match="runtime_language_unsupported") as repo_exc:
+        resolve_environment_plan(
+            source,
+            repo_job,
+            contract_modality="chat",
+            contract_runtime={"language": "json"},
+        )
+    assert repo_exc.value.reason is not None
+    assert repo_exc.value.reason.code is ReasonCode.RUNTIME_LANGUAGE_UNSUPPORTED
+
+    provider_import_job = HarnessJob.model_validate(
+        {
+            "job_id": "job-provider-import-json",
+            "run_id": "run-provider-import-json",
+            "execution": "hosted",
+            "source": {"kind": "provider", "visibility": "public"},
+            "agent": {
+                "connector": "retell",
+                "mode": "provider_import",
+                "config": {"agent_id": "agent_retell_import_1"},
+                "secret_refs": {
+                    "RETELL_API_KEY": {
+                        "manager": "platform-vault",
+                        "key": "retell-key",
+                        "purpose": "target_provider",
+                    }
+                },
+            },
+            "scenario_count": 1,
+            "runtime": {
+                "isolation": "dedicated_vm",
+                "cpu_units": 2,
+                "memory_mb": 4096,
+                "parallelism": 1,
+            },
+        }
+    )
+    with pytest.raises(BundleAuthorError, match="runtime_language_unsupported") as imp_exc:
+        resolve_environment_plan(
+            source,
+            provider_import_job,
+            contract_modality="voice",
+            contract_runtime={"language": "json"},
+        )
+    assert imp_exc.value.reason is not None
+    assert imp_exc.value.reason.code is ReasonCode.RUNTIME_LANGUAGE_UNSUPPORTED
 
 
 @pytest.mark.parametrize(
@@ -3959,7 +4114,7 @@ def test_uv_workspace_and_package_sync_keep_plain_sync(
         ("3.10", None, ">=3.10,<3.14", None, "<3.14,==3.12.*,>=3.10"),
         ("3.10.12", None, ">=3.10,<3.14", None, "<3.14,==3.12.*,>=3.10"),
         ("", "3.10", ">=3.10,<3.14", None, "<3.14,==3.12.*,>=3.10"),
-        ("3.10", None, ">=3.10,<3.11", None, "<3.11,==3.10.*,>=3.10"),
+        ("3.15", None, ">=3.10", None, "==3.12.*,>=3.10"),
         (
             "3.10",
             None,
@@ -3972,7 +4127,7 @@ def test_uv_workspace_and_package_sync_keep_plain_sync(
         "minor_310",
         "patch_310",
         "dot_python_version_310",
-        "only_310_allowed",
+        "unshipped_315_with_broad_floor",
         "uv_environments_excludes_312",
     ],
 )
@@ -4009,7 +4164,65 @@ def test_native_python_never_requests_unprovisioned_minor(
     assert build_cmd[py_idx + 1] == expected_selector
 
     # Docker image-tag path (interpreter_selector=False) remains unchanged when environments admit 3.10.
-    if uv_environments is None:
+    if uv_environments is None and requires.startswith(">=3.10"):
+        assert _python_language_version(tmp_path, "3.10") == "3.10"
+
+
+@pytest.mark.parametrize(
+    ("declared", "requires", "expect_source_refusal"),
+    [
+        ("3.10", ">=3.10,<3.11", True),
+        ("3.15", "==3.15.*", True),
+        ("3.12", "==3.15.*", True),
+        ("3.15.3", "==3.15.*", True),
+        ("3.10", ">=3.11", False),
+        ("3.12", ">=3.13", False),
+    ],
+    ids=[
+        "only_310_allowed",
+        "unshipped_315",
+        "native_312_with_unshipped_315_requires",
+        "exact_patch_315",
+        "unshipped_310_below_311_floor",
+        "native_312_below_313_floor",
+    ],
+)
+def test_native_python_refuses_unprovisioned_only_projects(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    declared: str,
+    requires: str,
+    expect_source_refusal: bool,
+) -> None:
+    """Bug #36: hosted projects whose requires-python admits no preinstalled native Python refuse
+    cleanly at plan time instead of emitting ==3.15.* or contradictory ==3.12.*,==3.15.* to uv sync."""
+    from fi.alk.harness.bundle_author_v2 import _plan_python
+    from fi.alk.harness.failure_reasons import ReasonCode
+    from fi.alk.harness.generated_runtime import _python_language_version
+
+    monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
+    (tmp_path / "agent.py").write_text("print('hi')\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(
+        f'[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "{requires}"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(BundleAuthorError) as exc_info:
+        _plan_python(
+            tmp_path,
+            name="agent",
+            root=tmp_path,
+            entry="agent.py",
+            control=True,
+            needs_secrets=False,
+            version=declared,
+        )
+    if expect_source_refusal:
+        assert exc_info.value.reason is not None
+        assert exc_info.value.reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+    else:
+        assert exc_info.value.reason is None
+    if declared == "3.10":
+        # Docker image-tag path (interpreter_selector=False) still accepts 3.10.
         assert _python_language_version(tmp_path, "3.10") == "3.10"
 
 
@@ -4020,11 +4233,6 @@ def test_native_python_never_requests_unprovisioned_minor(
             "FROM python:3.10-slim\n",
             '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.10"\n',
             "python3.12",
-        ),
-        (
-            "FROM python:3.10-slim\n",
-            '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.10,<3.11"\n',
-            "python3.10",
         ),
         (
             "FROM python:3.10-slim\n",
@@ -4040,7 +4248,6 @@ def test_native_python_never_requests_unprovisioned_minor(
     ],
     ids=[
         "dockerfile_310_admits_312",
-        "dockerfile_310_only_310_allowed",
         "dockerfile_310_uv_environments_313",
         "dockerfile_310_without_pyproject",
     ],
@@ -4070,6 +4277,77 @@ def test_native_plan_without_declared_version_substitutes_unprovisioned_dockerfi
         )
         build_cmd = process.build_commands[0]
         assert build_cmd[build_cmd.index("--python") + 1] == expected_python
+
+
+@pytest.mark.parametrize(
+    ("dockerfile_text", "requires"),
+    [
+        ("FROM python:3.10-slim\n", ">=3.10,<3.11"),
+        ("", "==3.15.*"),
+        ("FROM python:3.15-slim\n", "==3.15.*"),
+    ],
+    ids=[
+        "dockerfile_310_only_310_allowed",
+        "no_dockerfile_requires_315",
+        "dockerfile_315_requires_315",
+    ],
+)
+def test_docker_python_refuses_when_no_native_python_is_admitted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dockerfile_text: str,
+    requires: str,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_python
+    from fi.alk.harness.failure_reasons import ReasonCode
+    from fi.alk.harness.generated_runtime import GeneratedRuntimeError
+
+    monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
+    (tmp_path / "agent.py").write_text("print('hi')\n", encoding="utf-8")
+    if dockerfile_text:
+        (tmp_path / "Dockerfile").write_text(dockerfile_text, encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(
+        f'[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "{requires}"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(GeneratedRuntimeError) as gr_exc:
+        _docker_python(tmp_path)
+    assert gr_exc.value.reason is not None
+    assert gr_exc.value.reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+
+    with pytest.raises(BundleAuthorError) as ba_exc:
+        _plan_python(
+            tmp_path,
+            name="agent",
+            root=tmp_path,
+            entry="agent.py",
+            control=True,
+            needs_secrets=False,
+        )
+    assert ba_exc.value.reason is not None
+    assert ba_exc.value.reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+
+
+def test_uv_run_process_sets_uv_python_downloads_never(tmp_path: Path) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_python
+
+    (tmp_path / "agent.py").write_text("print('hi')\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.12"\n',
+        encoding="utf-8",
+    )
+    process = _plan_python(
+        tmp_path,
+        name="agent",
+        root=tmp_path,
+        entry="agent.py",
+        control=True,
+        needs_secrets=False,
+        run_override=["uv", "run", "python", "agent.py"],
+    )
+    assert process.environment["UV_OFFLINE"] == "1"
+    assert process.environment["UV_NO_SYNC"] == "1"
+    assert process.environment["UV_PYTHON_DOWNLOADS"] == "never"
 
 
 def test_native_pythons_match_hosted_image() -> None:
@@ -12601,7 +12879,7 @@ def test_a_python_dockerfile_cmd_starts_the_jobs_entry_with_its_launcher(
         },
     )
 
-    assert _dockerfile_run(source, entry=source / entry) == [
+    assert dockerfile_run(source, entry=source / entry) == [
         ".venv/bin/python",
         started,
         "--port",
@@ -18062,3 +18340,852 @@ def test_adk_bundle_preserves_repaired_selectors_on_matching_path_and_replaces_s
     assert sealed2["path"] == "/run_sse"
     assert sealed2["response_path"] == "content.parts.text"
     assert sealed2.get("refusal_path") in ("", None)
+
+
+@pytest.mark.parametrize(
+    ("command", "run_command"),
+    [
+        (
+            ["npx", "tsx", "src/agent.ts"],
+            ["./node_modules/.bin/tsx", "src/agent.ts"],
+        ),
+        (["tsx", "src/agent.ts"], ["./node_modules/.bin/tsx", "src/agent.ts"]),
+        (
+            ["node", "--import", "tsx", "src/agent.ts"],
+            ["node", "--import", "tsx", "src/agent.ts"],
+        ),
+    ],
+)
+def test_native_node_plan_runs_a_runner_a_dependency_brings(
+    tmp_path: Path, command: list[str], run_command: list[str]
+) -> None:
+    """npm links the runner of a dependency too, so package.json need not name it."""
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "agent.ts").write_text("console.log('ready');\n", encoding="utf-8")
+    (tmp_path / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "graph-agent",
+                "dependencies": {"@langchain/langgraph-cli": "^1.0.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    process = _plan_source_process(
+        tmp_path, **_node_plan_kwargs(tmp_path, run_override=command)
+    )
+    assert process.run_command == run_command
+    assert "TS_NODE_LOG_ERROR" not in process.environment
+
+
+@pytest.mark.parametrize(
+    ("command", "scripts"),
+    [
+        (["npm", "start"], {"start": "ts-node src/index.ts"}),
+        (["npm", "run", "serve"], {"serve": "nodemon --exec 'ts-node src/index.ts'"}),
+        (["npm", "start"], {"prestart": "ts-node src/seed.ts", "start": "node dist/index.js"}),
+        (["npx", "ts-node", "src/index.ts"], {}),
+        (["node", "-r", "ts-node/register", "src/index.ts"], {}),
+    ],
+)
+def test_native_node_plan_lets_ts_node_start_past_type_errors(
+    tmp_path: Path, command: list[str], scripts: dict[str, str]
+) -> None:
+    """ts-node still type-checks and compiles with the types it reads; an error is logged, not thrown."""
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "index.ts").write_text("console.log('ready');\n", encoding="utf-8")
+    (tmp_path / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "express-ts-agent",
+                "scripts": scripts,
+                "dependencies": {"express": "^4.21.0"},
+                "devDependencies": {"ts-node": "^10.9.2", "typescript": "^5.7.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    process = _plan_source_process(
+        tmp_path, **_node_plan_kwargs(tmp_path, run_override=command)
+    )
+    assert process.environment["TS_NODE_LOG_ERROR"] == "1"
+    assert "TS_NODE_TRANSPILE_ONLY" not in process.environment
+
+    declared = _plan_source_process(
+        tmp_path,
+        **_node_plan_kwargs(
+            tmp_path, run_override=command, environment={"TS_NODE_LOG_ERROR": "false"}
+        ),
+    )
+    assert declared.environment["TS_NODE_LOG_ERROR"] == "false"
+
+
+def test_native_node_plan_leaves_ts_node_alone_when_it_does_not_start_the_agent(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    (tmp_path / "server.js").write_text("console.log('ok');\n", encoding="utf-8")
+    (tmp_path / "ts-node-demo.js").write_text("console.log('ok');\n", encoding="utf-8")
+    (tmp_path / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "plain",
+                "scripts": {"start": "node server.js", "lint": "ts-node lint.ts"},
+                "devDependencies": {"ts-node": "^10.9.2"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    for command in (["node", "server.js"], ["node", "ts-node-demo.js"], ["npm", "start"]):
+        process = _plan_source_process(
+            tmp_path, **_node_plan_kwargs(tmp_path, run_override=command)
+        )
+        assert "TS_NODE_LOG_ERROR" not in process.environment
+
+
+@pytest.mark.parametrize(
+    ("command", "packages"),
+    [
+        (["node", "--import", "tsx", "src/index.ts"], ["tsx"]),
+        (["node", "--import=tsx/esm", "src/index.ts"], ["tsx"]),
+        (["node", "--watch", "--import", "tsx", "src/index.ts"], ["tsx"]),
+        (["node", "--import=", "src/index.ts"], []),
+        (["node", "--title", "tsx", "-r", "@acme/trace/register", "a.js"], ["@acme/trace"]),
+        (["node", "--require", "./boot.cjs", "--import", "node:fs", "a.js"], []),
+        (["node", "server.js", "--import", "tsx"], []),
+        (["tsx", "--import", "dotenv/config", "src/index.ts"], []),
+    ],
+)
+def test_node_preload_packages_reads_only_bare_preloads(
+    command: list[str], packages: list[str]
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import node_preload_packages
+
+    assert node_preload_packages(command) == packages
+
+
+def test_a_sealed_hayhooks_run_api_is_served_by_its_multiturn_chat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import importlib.util
+    import sys
+
+    from fi.alk.harness import bundle_author_v2 as author
+    from fi.alk.harness.callback_http_adapter import __file__ as adapter_path
+
+    cookbook = tmp_path / "cookbook"
+    sub = cookbook / "multimodal_agent" / "vision-enabled-agent"
+    sub.mkdir(parents=True)
+    (sub / "hayhooks.py").write_text(
+        "class BasePipelineWrapper:\n"
+        "    def setup(self): pass\n"
+        "    def run_api(self): raise NotImplementedError\n"
+        "    async def run_chat_completion_async(self, model, messages, body): raise NotImplementedError\n",
+        encoding="utf-8",
+    )
+    (sub / "pipeline_wrapper.py").write_text(
+        "from typing import Optional\n"
+        "from hayhooks import BasePipelineWrapper\n\n"
+        "class PipelineWrapper(BasePipelineWrapper):\n"
+        "    def setup(self):\n"
+        "        self.ready = True\n\n"
+        "    def run_api(self, query: str, image_path: Optional[str] = None) -> str:\n"
+        "        return f'single-turn:{query}'\n\n"
+        "    async def run_chat_completion_async(\n"
+        "        self, model: str, messages: list[dict], body: dict\n"
+        "    ):\n"
+        "        assert self.ready is True\n"
+        "        return 'multi-turn:' + '|'.join(m['content'] for m in messages)\n",
+        encoding="utf-8",
+    )
+
+    job = _job(connector="auto")
+    job = job.model_copy(
+        update={"source": job.source.model_copy(update={"subfolder": "multimodal_agent/vision-enabled-agent"})}
+    )
+    plan = author.resolve_environment_plan(
+        cookbook,
+        job,
+        contract_interface_kind="callable",
+        contract_modality="chat",
+        contract_runtime={
+            "execution": "auto",
+            "workdir": "multimodal_agent/vision-enabled-agent",
+            "command": [],
+            "interface": {
+                "kind": "callable",
+                "protocol": "fi.alk",
+                "entrypoint": "pipeline_wrapper:PipelineWrapper.run_api",
+            },
+        },
+    )
+    control = next(p for p in plan.processes if p.name == plan.control_service)
+    sealed_ep = control.environment.get("ALK_CALLBACK_ENTRYPOINT")
+    assert sealed_ep == "pipeline_wrapper:PipelineWrapper.run_api"
+
+    # End-to-end check: loading the sealed entrypoint through callback_http_adapter retains Turn 2 city.
+    monkeypatch.syspath_prepend(str(sub))
+    for mod_name in ("hayhooks", "pipeline_wrapper"):
+        monkeypatch.setitem(sys.modules, mod_name, None)
+        del sys.modules[mod_name]
+    monkeypatch.setenv("ALK_CALLBACK_ENTRYPOINT", sealed_ep)
+    spec = importlib.util.spec_from_file_location("cb_hh_bundle_e2e", adapter_path)
+    assert spec is not None and spec.loader is not None
+    cb_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cb_mod)
+    cb_mod.CALLBACK = cb_mod._load_callback()
+    payload = {
+        "thread_id": "t1",
+        "messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello!"},
+            {"role": "user", "content": "What is the weather in London?"},
+            {"role": "assistant", "content": "It is rainy in London."},
+            {"role": "user", "content": "What city did I just ask about?"},
+        ],
+        "new_message": {"role": "user", "content": "What city did I just ask about?"},
+    }
+
+    async def _run_turn():
+        cb_mod.LOOP = asyncio.get_running_loop()
+        return await asyncio.to_thread(cb_mod._invoke, payload)
+
+    reply = asyncio.run(_run_turn())["content"]
+    assert reply.startswith("multi-turn:")
+    assert "London" in reply
+
+
+def test_bundle_preserves_hayhooks_run_api_when_chat_unfillable_stub_or_plain(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pinned .run_api is sealed as written, and still runs when no chat can take the conversation."""
+    import asyncio
+    import importlib.util
+    import sys
+
+    from fi.alk.harness import bundle_author_v2 as author
+    from fi.alk.harness.callback_http_adapter import __file__ as adapter_path
+
+    stand_in_hayhooks = (
+        "class BasePipelineWrapper:\n"
+        "    def setup(self): pass\n"
+        "    def run_api(self): raise NotImplementedError\n"
+        "    def run_chat_completion(self, model, messages, body): raise NotImplementedError\n"
+    )
+    cases = {
+        "variant_a": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, question: str) -> str: return f'api:{question}'\n"
+            "    def run_chat_completion(self, thread_id: str) -> str:\n"
+            "        return f'UNEXPECTED_CHAT:{thread_id}'\n"
+        ),
+        "variant_c": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, urls: list[str], question: str) -> str: return f'api:{urls}:{question}'\n"
+            "    def run_chat_completion(self, thread_id: str) -> str:\n"
+            "        return f'UNEXPECTED_CHAT:{thread_id}'\n"
+        ),
+        "unfillable_tenant": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, query: str) -> str: return query\n"
+            "    def run_chat_completion(self, model, messages, body, tenant_id): return tenant_id\n"
+        ),
+        "stub_chat": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, query: str) -> str: return f'api:{query}'\n"
+            "    def run_chat_completion(self, model, messages, body):\n"
+            "        raise NotImplementedError('unsupported')\n"
+        ),
+        "staticmethod_chat": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, query: str) -> str: return f'api:{query}'\n"
+            "    @staticmethod\n"
+            "    def run_chat_completion(model, messages, body):\n"
+            "        return messages[-1]['content']\n"
+        ),
+        "classmethod_chat": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, query: str) -> str: return f'api:{query}'\n"
+            "    @classmethod\n"
+            "    def run_chat_completion(cls, model, messages, body):\n"
+            "        return messages[-1]['content']\n"
+        ),
+        "api_only": (
+            "from hayhooks import BasePipelineWrapper\n"
+            "class PipelineWrapper(BasePipelineWrapper):\n"
+            "    def run_api(self, query: str) -> str: return query\n"
+        ),
+        "plain_class": (
+            "class PipelineWrapper:\n"
+            "    def run_api(self, query: str) -> str: return query\n"
+            "    def run_chat_completion(self, model, messages, body): return messages[-1]['content']\n"
+        ),
+    }
+    for name, code in cases.items():
+        repo = tmp_path / name
+        repo.mkdir()
+        (repo / "hayhooks.py").write_text(stand_in_hayhooks, encoding="utf-8")
+        (repo / "pipeline_wrapper.py").write_text(code, encoding="utf-8")
+        plan = author.resolve_environment_plan(
+            repo,
+            _job(connector="auto"),
+            contract_interface_kind="callable",
+            contract_modality="chat",
+            contract_runtime={
+                "execution": "auto",
+                "command": [],
+                "interface": {
+                    "kind": "callable",
+                    "protocol": "fi.alk",
+                    "entrypoint": "pipeline_wrapper:PipelineWrapper.run_api",
+                },
+            },
+        )
+        control = next(p for p in plan.processes if p.name == plan.control_service)
+        assert (
+            control.environment.get("ALK_CALLBACK_ENTRYPOINT")
+            == "pipeline_wrapper:PipelineWrapper.run_api"
+        ), name
+
+    # Runtime verification for Variant A & Variant C under both class-level and .run_api entrypoints.
+    def _invoke_wrapper(repo_dir: Path, entrypoint: str) -> str:
+        monkeypatch.syspath_prepend(str(repo_dir))
+        for mod_name in ("hayhooks", "pipeline_wrapper"):
+            monkeypatch.setitem(sys.modules, mod_name, None)
+            del sys.modules[mod_name]
+        monkeypatch.setenv("ALK_CALLBACK_ENTRYPOINT", entrypoint)
+        spec = importlib.util.spec_from_file_location("cb_hh_variant_e2e", adapter_path)
+        assert spec is not None and spec.loader is not None
+        cb_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cb_mod)
+        cb_mod.CALLBACK = cb_mod._load_callback()
+        payload = {
+            "thread_id": "t1",
+            "messages": [{"role": "user", "content": "hello"}],
+            "new_message": {"role": "user", "content": "hello"},
+        }
+
+        async def _run_turn():
+            cb_mod.LOOP = asyncio.get_running_loop()
+            return await asyncio.to_thread(cb_mod._invoke, payload)
+
+        return asyncio.run(_run_turn())["content"]
+
+    for ep in ("pipeline_wrapper:PipelineWrapper", "pipeline_wrapper:PipelineWrapper.run_api"):
+        assert _invoke_wrapper(tmp_path / "variant_a", ep) == "api:hello"
+        with pytest.raises(TypeError) as exc_info:
+            _invoke_wrapper(tmp_path / "variant_c", ep)
+        assert "'run_api'" in str(exc_info.value) and "'question'" in str(exc_info.value)
+
+    for case_name in ("staticmethod_chat", "classmethod_chat", "stub_chat"):
+        assert (
+            _invoke_wrapper(tmp_path / case_name, "pipeline_wrapper:PipelineWrapper.run_api")
+            == "api:hello"
+        )
+
+    stub_sync_repo = tmp_path / "stub_sync_real_async"
+    stub_sync_repo.mkdir()
+    (stub_sync_repo / "hayhooks.py").write_text(
+        stand_in_hayhooks
+        + "    async def run_chat_completion_async(self, model, messages, body): raise NotImplementedError\n",
+        encoding="utf-8",
+    )
+    (stub_sync_repo / "pipeline_wrapper.py").write_text(
+        "from hayhooks import BasePipelineWrapper\n"
+        "class PipelineWrapper(BasePipelineWrapper):\n"
+        "    def setup(self):\n"
+        "        self.ready = True\n"
+        "    def run_api(self, query: str) -> str:\n"
+        "        return f'api:{query}'\n"
+        "    def run_chat_completion(self, model, messages, body):\n"
+        "        raise NotImplementedError('use async')\n"
+        "    async def run_chat_completion_async(self, model, messages, body):\n"
+        "        assert self.ready is True\n"
+        "        return 'async-chat:' + '|'.join(m['content'] for m in messages)\n",
+        encoding="utf-8",
+    )
+    stub_plan = author.resolve_environment_plan(
+        stub_sync_repo,
+        _job(connector="auto"),
+        contract_interface_kind="callable",
+        contract_modality="chat",
+        contract_runtime={
+            "execution": "auto",
+            "command": [],
+            "interface": {
+                "kind": "callable",
+                "protocol": "fi.alk",
+                "entrypoint": "pipeline_wrapper:PipelineWrapper.run_api",
+            },
+        },
+    )
+    stub_control = next(
+        p for p in stub_plan.processes if p.name == stub_plan.control_service
+    )
+    stub_ep = stub_control.environment.get("ALK_CALLBACK_ENTRYPOINT")
+    assert stub_ep == "pipeline_wrapper:PipelineWrapper.run_api"
+    assert _invoke_wrapper(stub_sync_repo, stub_ep) == "async-chat:hello"
+
+
+_HAYHOOKS_PARITY_BASE = """
+from abc import ABC, abstractmethod
+
+
+class BasePipelineWrapper(ABC):
+    @abstractmethod
+    def setup(self): ...
+
+    def run_api(self): raise NotImplementedError
+
+    async def run_api_async(self): raise NotImplementedError
+
+    def run_chat_completion(self, model, messages, body): raise NotImplementedError
+
+    async def run_chat_completion_async(self, model, messages, body): raise NotImplementedError
+"""
+_HH_IMPORT = "from hayhooks import BasePipelineWrapper\n"
+_HH_SETUP = "    def setup(self): pass\n"
+_HH_WRAPPER = f"{_HH_IMPORT}class W(BasePipelineWrapper):\n{_HH_SETUP}"
+_HH_API = "    def run_api(self, query): return query\n"
+_HH_API_ASYNC = "    async def run_api_async(self, query): return query\n"
+_HH_API_UNFILLABLE = "    def run_api(self, urls, tenant): return tenant\n"
+_HH_CHAT = "    def run_chat_completion(self, model, messages, body): return messages\n"
+_HH_CHAT_ASYNC = "    async def run_chat_completion_async(self, model, messages, body): return messages\n"
+_HH_CHAT_UNFILLABLE = (
+    "    def run_chat_completion(self, model, messages, body, tenant): return tenant\n"
+)
+_HH_CHAT_STUB = "    def run_chat_completion(self, model, messages, body): raise NotImplementedError\n"
+_HH_CHAT_PROMPT = "    def run_chat_completion(self, prompt): return prompt\n"
+
+
+def _hayhooks_load(
+    monkeypatch: pytest.MonkeyPatch, attribute: str, module: str = "pipeline_wrapper"
+) -> Callable[[dict[str, object]], object]:
+    from fi.alk.harness import callback_http_adapter as adapter
+
+    for name in ("hayhooks", "pipeline_wrapper", "shared", "pkg", "pkg.wrapper"):
+        monkeypatch.setitem(sys.modules, name, None)
+        del sys.modules[name]
+    monkeypatch.setenv("ALK_CALLBACK_ENTRYPOINT", f"{module}:{attribute}")
+    return adapter._load_callback()
+
+
+def _hayhooks_loader_pick(monkeypatch: pytest.MonkeyPatch, attribute: str) -> str:
+    """The method the callback adapter's own loader binds for ``pipeline_wrapper:attribute``."""
+    from fi.alk.harness import callback_http_adapter as adapter
+
+    monkeypatch.setattr(
+        adapter,
+        "_adapt_hayhooks_method",
+        lambda _bound, method_name=None: method_name or "__call__",
+    )
+    return _hayhooks_load(monkeypatch, attribute)
+
+
+def _hayhooks_suggestion(source: str) -> tuple[str, str] | None:
+    """The static rule's ``(entrypoint attribute, method)`` for class ``W``."""
+    import ast
+
+    from fi.alk.harness.bundle_author_v2 import hayhooks_class_candidates_from_tree
+
+    _handled, candidates = hayhooks_class_candidates_from_tree(ast.parse(source))
+    return next((c for c in candidates if c[0].split(".")[0] == "W"), None)
+
+
+@pytest.mark.parametrize(
+    ("source", "method"),
+    [
+        pytest.param(_HH_WRAPPER + _HH_API, "run_api", id="api"),
+        pytest.param(_HH_WRAPPER + _HH_API_ASYNC, "run_api_async", id="api-async"),
+        pytest.param(_HH_WRAPPER + _HH_API_ASYNC + _HH_API, "run_api", id="both-apis"),
+        pytest.param(_HH_WRAPPER + _HH_CHAT, "run_chat_completion", id="chat"),
+        pytest.param(
+            _HH_WRAPPER + _HH_CHAT_ASYNC, "run_chat_completion_async", id="chat-async"
+        ),
+        pytest.param(
+            _HH_WRAPPER + _HH_API + _HH_CHAT, "run_chat_completion", id="chat-and-api"
+        ),
+        pytest.param(
+            _HH_WRAPPER + _HH_API + _HH_API_ASYNC + _HH_CHAT_ASYNC,
+            "run_chat_completion_async",
+            id="chat-async-and-both-apis",
+        ),
+        pytest.param(
+            _HH_WRAPPER + _HH_CHAT_ASYNC + _HH_CHAT,
+            "run_chat_completion",
+            id="both-chats",
+        ),
+        pytest.param(
+            _HH_WRAPPER
+            + "    def run_chat_completion(self, *, messages, extra=1, **kwargs): return messages\n"
+            + _HH_API,
+            "run_chat_completion",
+            id="keyword-only-messages",
+        ),
+        pytest.param(
+            _HH_WRAPPER + _HH_CHAT_UNFILLABLE + _HH_API,
+            "run_api",
+            id="unknown-required-parameter-falls-back-to-api",
+        ),
+        pytest.param(
+            _HH_WRAPPER
+            + "    def run_chat_completion(self, messages, *, tenant): return tenant\n"
+            + _HH_API,
+            "run_api",
+            id="unknown-required-keyword-falls-back-to-api",
+        ),
+        pytest.param(
+            _HH_WRAPPER
+            + "    def run_chat_completion(self, model, messages, body, /): return messages\n"
+            + _HH_API,
+            "run_api",
+            id="positional-only-chat-falls-back-to-api",
+        ),
+        pytest.param(
+            _HH_WRAPPER
+            + "    def run_chat_completion(self, thread_id): return thread_id\n"
+            + _HH_API,
+            "run_api",
+            id="thread-only-chat-falls-back-to-api",
+        ),
+        pytest.param(
+            _HH_WRAPPER + _HH_API_UNFILLABLE, "run_api", id="only-an-unfillable-api"
+        ),
+        pytest.param(
+            _HH_WRAPPER + _HH_API_UNFILLABLE + _HH_API_ASYNC,
+            "run_api_async",
+            id="unfillable-api-falls-back-to-async-api",
+        ),
+        pytest.param(
+            _HH_WRAPPER + _HH_CHAT_UNFILLABLE + _HH_API_UNFILLABLE,
+            "run_api",
+            id="nothing-fillable",
+        ),
+        pytest.param(
+            f"{_HH_IMPORT}class P(BasePipelineWrapper):\n{_HH_SETUP}{_HH_CHAT}"
+            f"class W(P):\n{_HH_API}",
+            "run_chat_completion",
+            id="inherited-chat",
+        ),
+        pytest.param(
+            f"{_HH_IMPORT}class P(BasePipelineWrapper):\n{_HH_SETUP}{_HH_CHAT}"
+            f"class W(P):\n{_HH_API}{_HH_CHAT_UNFILLABLE}",
+            "run_api",
+            id="inherited-chat-overridden-as-unfillable",
+        ),
+        pytest.param(
+            f"{_HH_IMPORT}class P(BasePipelineWrapper):\n{_HH_SETUP}{_HH_API}{_HH_CHAT}"
+            f"class Left(P): pass\nclass Right(P):\n{_HH_CHAT_UNFILLABLE}"
+            "class W(Left, Right): pass\n",
+            "run_api",
+            id="diamond-right-parent-overrides-chat-as-unfillable",
+        ),
+        pytest.param(
+            f"{_HH_IMPORT}class P(BasePipelineWrapper):\n{_HH_SETUP}{_HH_API}{_HH_CHAT_UNFILLABLE}"
+            f"class Left(P): pass\nclass Right(P):\n{_HH_CHAT}"
+            "class W(Left, Right): pass\n",
+            "run_chat_completion",
+            id="diamond-right-parent-overrides-chat-as-fillable",
+        ),
+        pytest.param(
+            f"{_HH_IMPORT}class Mixin:\n{_HH_CHAT}"
+            f"class W(Mixin, BasePipelineWrapper):\n{_HH_SETUP}{_HH_API}",
+            "run_chat_completion",
+            id="mixin-before-the-base",
+        ),
+        pytest.param(
+            f"{_HH_IMPORT}class Mixin:\n{_HH_CHAT}"
+            f"class W(BasePipelineWrapper, Mixin):\n{_HH_SETUP}{_HH_API}",
+            "run_api",
+            id="mixin-hidden-behind-the-base",
+        ),
+        pytest.param(
+            "from hayhooks import BasePipelineWrapper as Base\n"
+            f"class W(Base):\n{_HH_SETUP}{_HH_API}{_HH_CHAT}",
+            "run_chat_completion",
+            id="aliased-base",
+        ),
+        pytest.param(
+            "import hayhooks as hh\n"
+            f"class W(hh.BasePipelineWrapper):\n{_HH_SETUP}{_HH_API}{_HH_CHAT}",
+            "run_chat_completion",
+            id="aliased-module",
+        ),
+    ],
+)
+def test_hayhooks_static_rule_picks_the_method_the_loader_binds(
+    source: str, method: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "hayhooks.py").write_text(_HAYHOOKS_PARITY_BASE, encoding="utf-8")
+    (tmp_path / "pipeline_wrapper.py").write_text(source, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    assert _hayhooks_suggestion(source) == ("W", method)
+    assert _hayhooks_loader_pick(monkeypatch, "W") == method
+    assert _hayhooks_loader_pick(monkeypatch, "W.run_api") == (
+        method if "chat" in method else "run_api"
+    )
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(f"class W:\n{_HH_SETUP}{_HH_API}{_HH_CHAT}", id="plain-class"),
+        pytest.param(
+            f"class BasePipelineWrapper: pass\nclass W(BasePipelineWrapper):\n{_HH_API}{_HH_CHAT}",
+            id="local-class-named-like-the-base",
+        ),
+    ],
+)
+def test_hayhooks_static_rule_and_loader_both_refuse_other_classes(
+    source: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "pipeline_wrapper.py").write_text(source, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    assert _hayhooks_suggestion(source) is None
+    assert _hayhooks_loader_pick(monkeypatch, "W.run_api") == "run_api"
+    with pytest.raises(RuntimeError, match="no runnable method"):
+        _hayhooks_loader_pick(monkeypatch, "W")
+
+
+_HH_CHAT_JOIN = (
+    "    def run_chat_completion(self, model, messages, body): "
+    "return '|'.join(m['content'] for m in messages)\n"
+)
+_HH_SHARED = f"{_HH_IMPORT}class Shared(BasePipelineWrapper):\n{_HH_SETUP}{_HH_CHAT_JOIN}"
+_HH_TRACED = (
+    "import functools\n"
+    "def traced(fn):\n"
+    "    @functools.wraps(fn)\n"
+    "    def inner(*args, **kwargs): return fn(*args, **kwargs)\n"
+    "    return inner\n"
+)
+_HH_ANSWER = (
+    "def answer(self, model, messages, body):\n"
+    "    return '|'.join(m['content'] for m in messages)\n"
+)
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        pytest.param(
+            {
+                "pipeline_wrapper.py": f"{_HH_TRACED}{_HH_WRAPPER}{_HH_API}    @traced\n{_HH_CHAT_JOIN}"
+            },
+            id="wraps-decorated-chat",
+        ),
+        pytest.param(
+            {
+                "pipeline_wrapper.py": f"{_HH_TRACED}{_HH_WRAPPER}    @traced\n{_HH_API}    @traced\n{_HH_CHAT_JOIN}"
+            },
+            id="wraps-decorated-api-and-chat",
+        ),
+        pytest.param(
+            {
+                "pipeline_wrapper.py": f"{_HH_ANSWER}{_HH_WRAPPER}{_HH_API}    run_chat_completion = answer\n"
+            },
+            id="assigned-chat",
+        ),
+        pytest.param(
+            {
+                "pipeline_wrapper.py": f"{_HH_ANSWER}{_HH_WRAPPER}{_HH_API}W.run_chat_completion = answer\n"
+            },
+            id="chat-assigned-after-the-class",
+        ),
+        pytest.param(
+            {
+                "pipeline_wrapper.py": f"import functools\n{_HH_WRAPPER}{_HH_API}"
+                "    def _chat(self, model, messages, body, sep):\n"
+                "        return sep.join(m['content'] for m in messages)\n"
+                "    run_chat_completion = functools.partialmethod(_chat, sep='|')\n"
+            },
+            id="partialmethod-chat",
+        ),
+        pytest.param(
+            {"pipeline_wrapper.py": f"{_HH_WRAPPER}{_HH_API}    if True:\n    {_HH_CHAT_JOIN}"},
+            id="chat-inside-an-if",
+        ),
+        pytest.param(
+            {
+                "pipeline_wrapper.py": f"{_HH_IMPORT}Base = BasePipelineWrapper\n"
+                f"class W(Base):\n{_HH_SETUP}{_HH_API}{_HH_CHAT_JOIN}"
+            },
+            id="base-renamed-by-assignment",
+        ),
+        pytest.param(
+            {
+                "pipeline_wrapper.py": f"{_HH_IMPORT}class Inner(BasePipelineWrapper):\n"
+                f"{_HH_SETUP}{_HH_API}{_HH_CHAT_JOIN}W = Inner\n"
+            },
+            id="class-alias",
+        ),
+        pytest.param(
+            {
+                "shared.py": _HH_SHARED,
+                "pipeline_wrapper.py": f"from shared import Shared\nclass W(Shared):\n{_HH_API}",
+            },
+            id="base-in-another-file",
+        ),
+        pytest.param(
+            {
+                "shared.py": _HH_SHARED,
+                "pipeline_wrapper.py": f"from shared import *\nclass W(Shared):\n{_HH_API}",
+            },
+            id="base-from-a-star-import",
+        ),
+        pytest.param(
+            {
+                "shared.py": f"class Mixin:\n{_HH_CHAT_JOIN}",
+                "pipeline_wrapper.py": f"{_HH_IMPORT}from shared import Mixin\n"
+                f"class W(Mixin, BasePipelineWrapper):\n{_HH_SETUP}{_HH_API}",
+            },
+            id="mixin-in-another-file",
+        ),
+        pytest.param(
+            {
+                "pkg/__init__.py": "from .wrapper import W\n",
+                "pkg/wrapper.py": _HH_WRAPPER + _HH_API + _HH_CHAT_JOIN,
+            },
+            id="package-re-export",
+        ),
+    ],
+)
+def test_a_sealed_hayhooks_run_api_answers_with_the_chat_the_class_does(
+    files: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness import bundle_author_v2 as author
+
+    for name, source in {"hayhooks.py": _HAYHOOKS_PARITY_BASE, **files}.items():
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text(source, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    module = "pipeline_wrapper" if "pipeline_wrapper.py" in files else "pkg"
+
+    plan = author.resolve_environment_plan(
+        tmp_path,
+        _job(connector="auto"),
+        contract_interface_kind="callable",
+        contract_modality="chat",
+        contract_runtime={
+            "execution": "auto",
+            "command": [],
+            "interface": {
+                "kind": "callable",
+                "protocol": "fi.alk",
+                "entrypoint": f"{module}:W.run_api",
+            },
+        },
+    )
+    control = next(p for p in plan.processes if p.name == plan.control_service)
+    sealed = control.environment["ALK_CALLBACK_ENTRYPOINT"]
+    assert sealed == f"{module}:W.run_api"
+    attributes = {"W", sealed.partition(":")[2]}
+    if module == "pipeline_wrapper":
+        suggestion = _hayhooks_suggestion(files["pipeline_wrapper.py"])
+        attributes |= {suggestion[0]} if suggestion else set()
+    conversation = [{"role": "user", "content": text} for text in ("first", "second")]
+    for attribute in attributes:
+        callback = _hayhooks_load(monkeypatch, attribute, module)
+        reply = callback({"messages": conversation, "new_message": conversation[-1]})
+        assert reply == "first|second", attribute
+
+
+@pytest.mark.parametrize(
+    ("source", "class_pick", "suggested", "pinned"),
+    [
+        pytest.param(
+            _HH_WRAPPER + _HH_CHAT_STUB + _HH_API,
+            "run_chat_completion",
+            ("W.run_api", "run_api"),
+            "run_api",
+            id="loader-binds-a-stub-so-the-method-is-pinned",
+        ),
+        pytest.param(
+            _HH_WRAPPER + _HH_CHAT_STUB + _HH_API_UNFILLABLE + _HH_API_ASYNC,
+            "run_chat_completion",
+            ("W.run_api_async", "run_api_async"),
+            "run_api",
+            id="pinned-api-is-the-fillable-one",
+        ),
+        pytest.param(
+            _HH_WRAPPER + _HH_CHAT_STUB + _HH_CHAT_ASYNC + _HH_API,
+            "run_chat_completion",
+            ("W.run_chat_completion_async", "run_chat_completion_async"),
+            "run_chat_completion_async",
+            id="stub-before-a-real-async-chat",
+        ),
+        pytest.param(
+            _HH_WRAPPER
+            + "    @staticmethod\n"
+            + "    def run_chat_completion(model, messages, body): return messages\n"
+            + _HH_API,
+            "run_chat_completion",
+            ("W.run_api", "run_api"),
+            "run_api",
+            id="staticmethod-chat-is-not-bound-to-the-wrapper",
+        ),
+        pytest.param(
+            _HH_WRAPPER + _HH_CHAT + "    def __call__(self, query): return query\n",
+            "__call__",
+            ("W.run_chat_completion", "run_chat_completion"),
+            "run_chat_completion",
+            id="call-hides-the-run-methods",
+        ),
+        pytest.param(
+            _HH_WRAPPER + _HH_CHAT_PROMPT + _HH_API,
+            "run_chat_completion",
+            ("W", "run_chat_completion"),
+            "run_api",
+            id="chat-without-messages-does-not-replace-a-pinned-api",
+        ),
+        pytest.param(
+            _HH_WRAPPER + _HH_CHAT_PROMPT + _HH_CHAT_ASYNC + _HH_API,
+            "run_chat_completion",
+            ("W.run_chat_completion_async", "run_chat_completion_async"),
+            "run_chat_completion_async",
+            id="chat-with-messages-beats-one-without",
+        ),
+        pytest.param(
+            _HH_WRAPPER
+            + _HH_CHAT_UNFILLABLE
+            + "    def run(self, query): return query\n",
+            "run",
+            ("W", "run_chat_completion"),
+            "run_api",
+            id="plain-run-fallback-is-not-read",
+        ),
+    ],
+)
+def test_hayhooks_static_rule_differs_from_the_loader_only_here(
+    source: str,
+    class_pick: str,
+    suggested: tuple[str, str],
+    pinned: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / "hayhooks.py").write_text(_HAYHOOKS_PARITY_BASE, encoding="utf-8")
+    (tmp_path / "pipeline_wrapper.py").write_text(source, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    assert _hayhooks_suggestion(source) == suggested
+    assert _hayhooks_loader_pick(monkeypatch, "W") == class_pick
+    assert _hayhooks_loader_pick(monkeypatch, "W.run_api") == pinned
+    if "." in suggested[0]:
+        assert _hayhooks_loader_pick(monkeypatch, suggested[0]) == suggested[1]

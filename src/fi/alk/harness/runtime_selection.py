@@ -58,7 +58,8 @@ class ComposeSelection:
 
 
 # Every file a Compose selection reads, includes too.
-_COMPOSE_BYTES = 2 * 1024 * 1024
+COMPOSE_MAX_BYTES = 2 * 1024 * 1024
+_COMPOSE_BYTES = COMPOSE_MAX_BYTES
 
 
 def select_runtime(

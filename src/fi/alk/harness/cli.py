@@ -2004,6 +2004,21 @@ async def _auto_stages(
                     )
                     _report_failure_file(destination)
                     return EXIT_REFUSED
+                if job.source.kind not in (SourceKind.PROVIDER, SourceKind.WEBSITE):
+                    from .bundle_author_v2 import refuse_saved_native_js_lockfile
+
+                    manifest_refusal = refuse_saved_native_js_lockfile(
+                        destination, source, subfolder=job.source.subfolder or ""
+                    )
+                    if manifest_refusal is not None:
+                        emit(
+                            "harness.stage.failed",
+                            label,
+                            status=EXIT_REFUSED,
+                            code=manifest_refusal,
+                        )
+                        _report_failure_file(destination)
+                        return EXIT_REFUSED
                 if (
                     job.source.kind is not SourceKind.PROVIDER
                     and (destination / "contract.json").is_file()
@@ -2560,8 +2575,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     solvability.add_argument(
         "--model",
-        default="vertex_ai/gemini-3.7-flash",
-        help="vision model for the reference solver",
+        default=None,
+        help=(
+            "vision model for the reference solver "
+            "(defaults to ALK_SOLVABILITY_MODEL / ALK_HARNESS_MODEL / "
+            "SIMULATOR_LLM_MODEL / DEFAULT_REFERENCE_MODEL)"
+        ),
     )
     solvability.add_argument(
         "--budget-seconds",

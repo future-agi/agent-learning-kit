@@ -73,3 +73,64 @@ def test_existing_native_minor_pins_stay_intact(tmp_path: Path, minor: str) -> N
         _python_language_version(tmp_path, minor, interpreter_selector=True)
         == f"=={minor}.*"
     )
+
+
+@pytest.mark.parametrize(
+    ("declared", "requires", "expect_source_refusal"),
+    [
+        ("3.15", "==3.15.*", True),
+        ("3.12", "==3.15.*", True),
+        ("3.15.3", "==3.15.*", True),
+        ("3.10", ">=3.10,<3.11", True),
+        ("3.12", ">=3.13", False),
+        ("3.10", ">=3.11", False),
+    ],
+)
+def test_unshipped_or_contradictory_minor_with_requires_python_is_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    declared: str,
+    requires: str,
+    expect_source_refusal: bool,
+) -> None:
+    """Bug #36: hosted never emits unshipped ==3.15.* or contradictory ==3.12.*,==3.15.* selectors."""
+    monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
+    (tmp_path / "pyproject.toml").write_text(
+        f'[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "{requires}"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(GeneratedRuntimeError) as exc_info:
+        _python_language_version(tmp_path, declared, interpreter_selector=True)
+    if expect_source_refusal:
+        assert exc_info.value.reason is not None
+        assert exc_info.value.reason.code == ReasonCode.PYTHON_VERSION_UNSUPPORTED
+    else:
+        # Compatible repos stay repairable (reason=None) rather than emitting a contradictory selector.
+        assert exc_info.value.reason is None
+
+
+def test_unshipped_315_pin_with_compatible_floor_selects_shipped_native_minor(
+    tmp_path: Path,
+) -> None:
+    """An unshipped 3.15 pin on a >=3.10 project substitutes the shipped native minor."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.10"\n',
+        encoding="utf-8",
+    )
+    assert (
+        _python_language_version(tmp_path, "3.15", interpreter_selector=True)
+        == f"=={_NATIVE_PYTHONS[0]}.*,>=3.10"
+    )
+
+
+def test_explicit_native_override_beats_incompatible_requires_python(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "==3.8.*"\n',
+        encoding="utf-8",
+    )
+    assert (
+        _python_language_version(
+            tmp_path, "==3.8.*", interpreter_selector=True, override="3.12"
+        )
+        == "3.12"
+    )

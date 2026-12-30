@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Iterable, Literal, Mapping, Sequence
@@ -20,6 +20,8 @@ from .diagnostics import DiagnosticLocation, RepairOwner
 from .public_material import SECRET_CONTENT_PATTERNS
 
 if TYPE_CHECKING:
+    from packaging.specifiers import SpecifierSet
+
     from .credentials import CredentialManifest
 
 if sys.version_info >= (3, 11):
@@ -91,6 +93,7 @@ class ReasonCode(_StrEnum):
     BUILD_CACHE_UNAVAILABLE = "build_cache_unavailable"
     REPAIR_EXHAUSTED = "repair_exhausted"
     TOOL_NOT_BOUND = "tool_not_bound"
+    JS_MANIFEST_INVALID = "js_manifest_invalid"
 
 
 REASON_BUCKETS: Mapping[ReasonCode, Bucket] = MappingProxyType(
@@ -111,6 +114,7 @@ REASON_BUCKETS: Mapping[ReasonCode, Bucket] = MappingProxyType(
         ReasonCode.BUILD_CACHE_UNAVAILABLE: "platform_internal",
         ReasonCode.REPAIR_EXHAUSTED: "platform_internal",
         ReasonCode.TOOL_NOT_BOUND: "user_actionable",
+        ReasonCode.JS_MANIFEST_INVALID: "user_actionable",
     }
 )
 
@@ -132,6 +136,7 @@ REASON_OWNERS: Mapping[ReasonCode, RepairOwner] = MappingProxyType(
         ReasonCode.BUILD_CACHE_UNAVAILABLE: RepairOwner.INFRASTRUCTURE,
         ReasonCode.REPAIR_EXHAUSTED: RepairOwner.AUTHORING,
         ReasonCode.TOOL_NOT_BOUND: RepairOwner.SOURCE,
+        ReasonCode.JS_MANIFEST_INVALID: RepairOwner.SOURCE,
     }
 )
 
@@ -469,6 +474,11 @@ class FailureReason:
     candidates: tuple[str, ...] = ()
     evidence: tuple[DiagnosticLocation, ...] = ()
     tools: tuple[ToolBinding, ...] = ()
+    # Non-serialized internal marker (excluded from equality, repr, and failure-cause.json):
+    # True only when produced by an evaluated plan-time or build/runtime_unsupported Python
+    # version check, distinguishing it from raw build_failed pip-log matches without matching
+    # substrings of exception text.
+    evaluated_python_refusal: bool = field(default=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.code, ReasonCode):
@@ -622,6 +632,7 @@ def reason_of(exc: BaseException) -> FailureReason | None:
 SOURCE_REFUSALS: frozenset[ReasonCode] = frozenset(
     {
         ReasonCode.SOURCE_SCHEMA_UNSUPPORTED,
+        ReasonCode.JS_MANIFEST_INVALID,
     }
 )
 
@@ -805,6 +816,53 @@ def classify_npm_lockfile(build_log: str) -> FailureReason | None:
             owner=RepairOwner.SOURCE,
         )
     return None
+
+
+def specifier_admits_minor(minor: str, specifier: SpecifierSet) -> bool:
+    """Return True if any patch release of ``minor`` satisfies ``specifier``.
+
+    Used for hosted admissibility checks (e.g. recognizing exact patch pins such as
+    ``==3.12.3`` or bounded patch intervals within a shipped minor in
+    ``_pyproject_admits_native_python``), never for choosing which interpreter minor
+    to execute or for generic ``classify_python_version`` matching.
+    """
+    from packaging.version import InvalidVersion, Version
+
+    if Version(f"{minor}.0") in specifier or Version(f"{minor}.9999") in specifier:
+        return True
+    parts = minor.split(".")
+    if len(parts) < 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+        return False
+    target = (int(parts[0]), int(parts[1]))
+    for clause in specifier:
+        raw = clause.version.strip()
+        if clause.operator == "===":
+            if (
+                re.fullmatch(r"\d+\.\d+(?:\.\d+)?", raw)
+                and (raw == minor or raw.startswith(f"{minor}."))
+                and raw in specifier
+            ):
+                return True
+            continue
+        cleaned = raw.rstrip("*")
+        if cleaned.endswith("."):
+            cleaned = cleaned[:-1]
+        try:
+            ver = Version(cleaned)
+        except InvalidVersion:
+            continue
+        if (ver.major, ver.minor) != target:
+            continue
+        candidates = [
+            ver,
+            Version(f"{minor}.{ver.micro}"),
+            Version(f"{minor}.{ver.micro + 1}"),
+        ]
+        if ver.micro > 0:
+            candidates.append(Version(f"{minor}.{ver.micro - 1}"))
+        if any(candidate in specifier for candidate in candidates):
+            return True
+    return False
 
 
 def _specifier_supports_any_native(

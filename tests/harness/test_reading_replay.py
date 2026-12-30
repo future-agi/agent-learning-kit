@@ -35,7 +35,11 @@ from fi.alk.harness.bundle_author_v2 import (
 )
 from fi.alk.harness.tools import accept_contract
 
-_UV_OFFLINE_ENV = {"UV_NO_SYNC": "1", "UV_OFFLINE": "1"}
+_UV_OFFLINE_ENV = {
+    "UV_NO_SYNC": "1",
+    "UV_OFFLINE": "1",
+    "UV_PYTHON_DOWNLOADS": "never",
+}
 _CALLBACK_BRIDGE_SOURCE = Path(_harness_pkg.__file__).with_name("callback_http_adapter.py").read_text(encoding="utf-8")
 
 

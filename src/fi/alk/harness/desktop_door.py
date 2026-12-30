@@ -687,6 +687,46 @@ class DesktopSession:
             kwargs["preexec_fn"] = set_no_new_privs
         return kwargs
 
+    def _setup_agent_xauthority(self, harness_xauth_path: Path) -> Path:
+        """Create the agent's private ``.xauth-*/.Xauthority`` copy and chown it to the world user."""
+        self.desktop_dir.mkdir(parents=True, exist_ok=True)
+        self.workspace_dir.mkdir(parents=True, exist_ok=True)
+        self._xauth_dir = self.desktop_dir / f".xauth-{secrets.token_hex(12)}"
+        self._xauth_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(self._xauth_dir, 0o700)
+        xauth_path = self._xauth_dir / ".Xauthority"
+        if self._harness_xauthority:
+            cookie_bytes = harness_xauth_path.read_bytes()
+            fd = os.open(
+                xauth_path,
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            try:
+                os.write(fd, cookie_bytes)
+            finally:
+                os.close(fd)
+            os.chmod(xauth_path, 0o600)
+            self._xauthority = str(xauth_path)
+        else:
+            self._xauthority = None
+        if (
+            self._uid is not None
+            and self._gid is not None
+            and can_drop_privileges()
+        ):
+            if not self._xauthority:
+                raise RuntimeError(
+                    "xauth failed to generate Xauthority cookie under PER_USER isolation"
+                )
+            for path in (self.desktop_dir, self.workspace_dir, self._xauth_dir):
+                safe_chown(path, self._uid, self._gid)
+            safe_chown(xauth_path, self._uid, self._gid)
+        return xauth_path
+
     def start(self) -> None:
         if self._xvfb_proc is not None and self._xvfb_proc.poll() is None:
             return
@@ -705,41 +745,7 @@ class DesktopSession:
             os.chmod(self._harness_xauth_dir, 0o700)
             harness_xauth_path = self._harness_xauth_dir / ".Xauthority"
             self._harness_xauthority = _create_xauthority(harness_xauth_path, disp)
-
-            self._xauth_dir = self.desktop_dir / f".xauth-{secrets.token_hex(12)}"
-            self._xauth_dir.mkdir(parents=True, exist_ok=True)
-            os.chmod(self._xauth_dir, 0o700)
-            xauth_path = self._xauth_dir / ".Xauthority"
-            if self._harness_xauthority:
-                cookie_bytes = harness_xauth_path.read_bytes()
-                fd = os.open(
-                    xauth_path,
-                    os.O_WRONLY
-                    | os.O_CREAT
-                    | os.O_EXCL
-                    | getattr(os, "O_NOFOLLOW", 0),
-                    0o600,
-                )
-                try:
-                    os.write(fd, cookie_bytes)
-                finally:
-                    os.close(fd)
-                os.chmod(xauth_path, 0o600)
-                self._xauthority = str(xauth_path)
-            else:
-                self._xauthority = None
-            if (
-                self._uid is not None
-                and self._gid is not None
-                and can_drop_privileges()
-            ):
-                if not self._xauthority:
-                    raise RuntimeError(
-                        "xauth failed to generate Xauthority cookie under PER_USER isolation"
-                    )
-                for path in (self.desktop_dir, self.workspace_dir, self._xauth_dir):
-                    safe_chown(path, self._uid, self._gid)
-                safe_chown(xauth_path, self._uid, self._gid)
+            self._setup_agent_xauthority(harness_xauth_path)
 
             xvfb_cmd = [
                 xvfb_bin,

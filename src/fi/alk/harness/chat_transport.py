@@ -159,6 +159,7 @@ def create_endpoint_wrapper(
     include_tools: bool = True,
     system_prompt=None,
     metadata=None,
+    secret_values=None,
     http_wrapper_type=HTTPAgentWrapper,
 ):
     """The wrapper for a connected (not uploaded) agent, chosen by its config's ``transport``.
@@ -201,6 +202,7 @@ def create_endpoint_wrapper(
         include_tools=include_tools,
         system_prompt=system_prompt,
         metadata=metadata,
+        secret_values=secret_values,
     )
     if transport == "sse":
         if config.get("request_template") is None or not config.get("sse"):

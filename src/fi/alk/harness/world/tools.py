@@ -33,7 +33,7 @@ import sys
 import tempfile
 import textwrap
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -96,6 +96,7 @@ from ..simulator import (
 )
 from ..tools import brief as _brief
 from ..tools import schema
+from ..world_roles import configuration_variable, local_auth_names
 from .kinds import for_contract
 from .mutate import UNDAMAGED, blind, unnoticed, unnoticed_in_place
 from .probe import ProbeReport, dirty_state, handler_crashes, probe
@@ -648,6 +649,60 @@ def unseeded_database(contract: Any, destination: Path) -> str:
     if manifest.get("external_runtime") or manifest.get("native_runtime"):
         return ""
     return "" if _seeds_itself(contract) else _baseline_store(contract)
+
+
+_ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _has_base_records(value: Any) -> bool:
+    if isinstance(value, Mapping):
+        return any(_has_base_records(item) for item in value.values())
+    if isinstance(value, (list, tuple, set)):
+        return any(_has_base_records(item) for item in value)
+    if isinstance(value, str):
+        return bool(value.strip())
+    return value is not None
+
+
+def ignored_filesystem_base_data(contract: Any) -> tuple[str, tuple[str, ...]] | None:
+    """Return ``(configured_by, ignored_collections)`` when a tool-free ``filesystem`` store
+    configured by a real environment variable declares non-empty ``base_environment`` records
+    that are ignored because the world starts empty, or None otherwise."""
+    if not holds_no_business_state(contract):
+        return None
+    store = getattr(contract, "data_store", None)
+    kind = str(getattr(store, "kind", "") or "").strip().lower()
+    if kind != "filesystem":
+        return None
+    configured_by = configuration_variable(store, local_auth_names(contract))
+    if configured_by is None:
+        configured_by = str(getattr(store, "configured_by", "") or "").strip()
+    if not _ENV_VAR_NAME_RE.fullmatch(configured_by):
+        return None
+    base_env = getattr(contract, "base_environment", None)
+    if not isinstance(base_env, Mapping) or not base_env:
+        return None
+    ignored = tuple(
+        sorted(str(key) for key, value in base_env.items() if _has_base_records(value))
+    )
+    if not ignored:
+        return None
+    return configured_by, ignored
+
+
+def ignored_filesystem_base_data_note(contract: Any) -> str:
+    """One-line build note naming ``base_environment`` collections ignored for a
+    variable-configured ``filesystem`` store, or empty string when not applicable."""
+    found = ignored_filesystem_base_data(contract)
+    if found is None:
+        return ""
+    configured_by, collections = found
+    named = ", ".join(collections)
+    return (
+        f"Note: ignoring base_environment data ({named}) for filesystem store "
+        f"configured by {configured_by}; the world starts empty because the "
+        "harness does not seed filesystem stores without a loader."
+    )
 
 
 def _still_refusing(counts: dict[str, int], gate: str, problems: list[str]) -> bool:
@@ -5953,10 +6008,19 @@ def world_tools(
             and str(entry.get("reason") or "").strip()
         ]
         save_untestable_rules(destination, active_untestable)
+        ignored_fs_note = (
+            ignored_filesystem_base_data_note(contract) if data_free else ""
+        )
+        caller_notes = str(args.get("notes") or "")
+        saved_notes = (
+            f"{caller_notes}\n{ignored_fs_note}"
+            if caller_notes and ignored_fs_note
+            else (caller_notes or ignored_fs_note)
+        )
         path = save(
             world,
             destination,
-            notes=str(args.get("notes") or ""),
+            notes=saved_notes,
             sequences=sequences,
             # Written out with the world. They are judgement about this agent, and a world reopened
             # without them would have to have them rewritten before it could be saved again.
@@ -5997,6 +6061,7 @@ def world_tools(
                 if unseeded
                 else ""
             )
+            + (f"{ignored_fs_note}\n" if ignored_fs_note else "")
             + (
                 "DEFERRED: live fixture readiness and native response checks remain required."
                 if native_runtime

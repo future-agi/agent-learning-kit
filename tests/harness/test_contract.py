@@ -9,6 +9,7 @@ from fi.alk.harness.contract import (
     _unfillable_placeholders,
     validate_contract,
 )
+from fi.alk.harness.tools import accept_contract
 
 
 def test_response_path_schema_describes_supported_selector_in_authoring_and_repair(tmp_path):
@@ -1069,3 +1070,128 @@ def test_a_credential_an_older_contract_holds_in_one_part_of_the_runtime_does_no
         saved=_kept_field_contract(runtime=older),
     )
     assert not [one for one in problems if "holds a credential" in one]
+
+
+def _save_pipeline_wrapper(tmp_path, source, runtime):
+    root = tmp_path / "source"
+    root.mkdir()
+    (root / "pipeline_wrapper.py").write_text(source, encoding="utf-8")
+    return accept_contract(
+        {
+            "agent": "chat",
+            "modality": "chat",
+            "real_use_cases": ["Answer questions"],
+            "data_store": {"kind": "none"},
+            "runtime": runtime,
+        },
+        tmp_path / "out",
+        source_root=root,
+        require_setup_contract=True,
+    )
+
+
+_HAYHOOKS_IMPORT = "from hayhooks import BasePipelineWrapper\n"
+_HAYHOOKS_WRAPPER = f"{_HAYHOOKS_IMPORT}class PipelineWrapper(BasePipelineWrapper):\n"
+_RUN_API = "    def run_api(self, query): return query\n"
+_CHAT_ASYNC = "    async def run_chat_completion_async(self, model, messages, body): return messages\n"
+_CHAT_STUB = "    def run_chat_completion(self, model, messages, body): raise NotImplementedError\n"
+
+
+@pytest.mark.parametrize(
+    "attribute",
+    [
+        "PipelineWrapper",
+        "PipelineWrapper.run_api",
+        "PipelineWrapper.run_chat_completion_async",
+    ],
+)
+def test_save_accepts_every_entrypoint_of_a_hayhooks_wrapper(tmp_path, attribute):
+    result = _save_pipeline_wrapper(
+        tmp_path,
+        _HAYHOOKS_WRAPPER + _RUN_API + _CHAT_ASYNC,
+        {
+            "execution": "auto",
+            "command": [],
+            "interface": {
+                "kind": "callable",
+                "protocol": "fi.alk",
+                "entrypoint": f"pipeline_wrapper:{attribute}",
+            },
+        },
+    )
+
+    assert not result.get("is_error"), result["content"][0]["text"]
+
+
+@pytest.mark.parametrize(
+    ("source", "suggested"),
+    [
+        pytest.param(
+            _HAYHOOKS_WRAPPER + _RUN_API + _CHAT_ASYNC, "PipelineWrapper", id="class"
+        ),
+        pytest.param(
+            _HAYHOOKS_WRAPPER + _CHAT_STUB + _RUN_API + _CHAT_ASYNC,
+            "PipelineWrapper.run_chat_completion_async",
+            id="stub-chat-before-async-chat",
+        ),
+        pytest.param(
+            _HAYHOOKS_WRAPPER
+            + "    def run_chat_completion(self, prompt): return prompt\n"
+            + _RUN_API
+            + _CHAT_ASYNC,
+            "PipelineWrapper.run_chat_completion_async",
+            id="prompt-chat-before-async-chat",
+        ),
+        pytest.param(
+            _HAYHOOKS_WRAPPER + _CHAT_STUB + _RUN_API,
+            "PipelineWrapper.run_api",
+            id="stub-chat-before-api",
+        ),
+        pytest.param(
+            _HAYHOOKS_WRAPPER
+            + "    @staticmethod\n    def run_chat_completion(model, messages, body): return messages\n"
+            + _RUN_API,
+            "PipelineWrapper.run_api",
+            id="staticmethod-chat-before-api",
+        ),
+        pytest.param(
+            f"{_HAYHOOKS_IMPORT}class Base(BasePipelineWrapper):\n{_RUN_API}{_CHAT_ASYNC}"
+            "class PipelineWrapper(Base):\n    def setup(self): self.ready = True\n",
+            "PipelineWrapper",
+            id="base-before-its-subclass",
+        ),
+        pytest.param(
+            f"{_HAYHOOKS_IMPORT}class Base(BasePipelineWrapper):\n{_RUN_API}"
+            "class PipelineWrapper(Base):\n    run_api = print\n",
+            "PipelineWrapper",
+            id="subclass-that-only-reassigns-a-run-method",
+        ),
+        pytest.param(
+            f"class PipelineWrapper:\n{_RUN_API}",
+            "PipelineWrapper.run_api",
+            id="not-hayhooks",
+        ),
+    ],
+)
+def test_a_library_run_as_a_command_is_pointed_at_its_callable(
+    tmp_path, source, suggested
+):
+    result = _save_pipeline_wrapper(
+        tmp_path,
+        source,
+        {
+            "execution": "native",
+            "command": ["python", "pipeline_wrapper.py"],
+            "interface": {
+                "kind": "command",
+                "protocol": "fi.alk",
+                "command_input": {"mode": "stdin_text"},
+            },
+        },
+    )
+
+    assert result.get("is_error")
+    text = result["content"][0]["text"]
+    assert "command-entrypoint-not-cli" in text
+    assert f"'entrypoint': 'pipeline_wrapper:{suggested}'" in text
+    assert "pipeline_wrapper:Base" not in text

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import stat
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -47,6 +48,7 @@ _PACKAGE_JSON = "package.json"
 # An honest manifest is a few KB; a larger one is read as no manifest.
 _LARGEST_PACKAGE_JSON = 64 * 1024
 _DEPENDENCY_FIELDS = ("dependencies", "devDependencies", "optionalDependencies")
+_ALL_DEPENDENCY_FIELDS = (*_DEPENDENCY_FIELDS, "peerDependencies")
 _TRACEAI_SCOPE = "@traceai/"
 # Runtimes whose built-in Future AGI sink emits traceAI's spans (`fi.span.kind`, the model, the
 # token counts), named one by one.
@@ -213,7 +215,7 @@ def detect_node_instrumentation(
         return "none"
     # An unread manifest (a link, or past the size limit) still marks the package.
     pkg_manifest, unread = _read_package_manifest(package / _PACKAGE_JSON)
-    dependencies = _dependencies(pkg_manifest)
+    dependencies = package_dependencies(pkg_manifest)
     above = next(
         (candidate for candidate in package.parents
          if candidate.is_relative_to(root) and _manifest_exists(candidate)),
@@ -227,7 +229,7 @@ def detect_node_instrumentation(
         workspace, above_unread = _read_package_manifest(above / _PACKAGE_JSON)
         unread = unread or above_unread
         if names_workspace_member(workspace, package.relative_to(above).as_posix()):
-            dependencies |= _dependencies(workspace)
+            dependencies |= package_dependencies(workspace)
     answer = _node_answer(dependencies)
     return "unknown" if answer == "none" and unread else answer
 
@@ -314,7 +316,7 @@ def _maps_member(patterns: list[Any], member: str, budget: workspace_glob.Budget
 def _node_instrumentation(root: Path) -> str:
     """How a Node agent is traced, from the packages its package.json depends on."""
     manifest, unread = _read_package_manifest(root / _PACKAGE_JSON)
-    answer = _node_answer(_dependencies(manifest))
+    answer = _node_answer(package_dependencies(manifest))
     return "unknown" if answer == "none" and unread else answer
 
 
@@ -483,19 +485,26 @@ def _read_package_manifest(path: Path) -> tuple[dict[str, Any], bool]:
     return manifest, False
 
 
-def _package_manifest(path: Path) -> dict[str, Any]:
+def package_manifest(path: Path) -> dict[str, Any]:
     """A package.json's fields; none for a link, a non-file, or one too large to read."""
     manifest, _ = _read_package_manifest(path)
     return manifest
 
 
-def _dependencies(manifest: dict[str, Any]) -> set[str]:
-    """The package names a manifest depends on."""
+def package_dependencies(
+    *manifests: Mapping[str, Any],
+    include_peer: bool = False,
+) -> set[str]:
+    """The package names declared in dependency sections across the given manifests."""
+    fields = _ALL_DEPENDENCY_FIELDS if include_peer else _DEPENDENCY_FIELDS
     names: set[str] = set()
-    for field in _DEPENDENCY_FIELDS:
-        declared = manifest.get(field)
-        if isinstance(declared, dict):
-            names.update(name for name in declared if isinstance(name, str))
+    for manifest in manifests:
+        for field in fields:
+            declared = manifest.get(field)
+            if isinstance(declared, Mapping):
+                names.update(
+                    name for name in declared if isinstance(name, str) and name
+                )
     return names
 
 

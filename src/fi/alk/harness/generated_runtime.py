@@ -19,6 +19,7 @@ import stat
 import subprocess
 import sys
 import urllib.parse
+from collections import deque
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -30,6 +31,11 @@ from packaging.utils import canonicalize_name
 if TYPE_CHECKING:
     from packaging.specifiers import SpecifierSet
 
+from .compose_discovery import (
+    COMPOSE_WALK_MAX_DIRS,
+    ancestor_dirs_within,
+    has_compose_file,
+)
 from .diagnostics import DiagnosticLocation, RepairOwner
 from .failure_reasons import (
     FailureReason,
@@ -37,6 +43,7 @@ from .failure_reasons import (
     find_pyproject_line,
     find_pyproject_optional_dependency_line,
     portable_candidates,
+    specifier_admits_minor,
 )
 from .public_material import (
     inspect_public_file,
@@ -248,6 +255,7 @@ def detect_generated_runtime(
             component,
             str(getattr(runtime, "version", "") or ""),
             override=py_override,
+            source_root=root,
         )
         command = explicit_command or _python_command(
             component, input_policy=input_policy
@@ -504,11 +512,169 @@ def _language_version(value: str, default: str) -> str:
 _NATIVE_PYTHONS = ("3.12", "3.13", "3.11", "3.14")
 
 
+def is_hosted_sandbox_execution(*, require_declared_user: bool = False) -> bool:
+    """Return True inside a hosted sandbox where egress blocks CPython downloads."""
+    from .privilege import IsolationMode, isolation_mode
+    from .secrets import is_hosted_or_sandbox_process
+
+    hosted_flag = os.environ.get("ALK_HOSTED_EXECUTION", "").strip()
+    if hosted_flag == "0":
+        return False
+    return (
+        is_hosted_or_sandbox_process()
+        or require_declared_user
+        or isolation_mode() is IsolationMode.PER_USER
+    )
+
+
 def _minor_in_specifier(minor: str, specifier: SpecifierSet) -> bool:
-    """Return True if any patch release of ``minor`` satisfies ``specifier``."""
+    """Return True if the ``.0`` or ``.9999`` boundary release of ``minor`` satisfies ``specifier``.
+
+    Use this helper for Python version selection (``_native_python_minor``,
+    ``_docker_python``, ``install_ladder._allowed_next_pythons``), where a narrow
+    patch-only constraint such as ``==3.12.10`` or ``!=3.12.0,<3.12.3`` must not
+    cause selection of a moving ``3.12`` minor. For hosted admissibility checks
+    (whether a project allows any patch release of a shipped minor at all), use
+    ``failure_reasons.specifier_admits_minor`` instead.
+    """
     from packaging.version import Version
 
     return Version(f"{minor}.0") in specifier or Version(f"{minor}.9999") in specifier
+
+
+def _pyproject_defines_package(document: dict[str, Any]) -> bool:
+    """Return True when ``pyproject.toml`` defines a Python package/runtime rather than
+    only lint/test/typecheck tool configuration (for example ``[tool.ruff]``, ``[tool.pytest]``,
+    or ``[tool.mypy]``)."""
+    if not document:
+        return False
+    if isinstance(document.get("project"), dict) or isinstance(
+        document.get("build-system"), dict
+    ):
+        return True
+    tool = document.get("tool")
+    if isinstance(tool, dict):
+        if isinstance(tool.get("poetry"), dict) or isinstance(tool.get("uv"), dict):
+            return True
+    return False
+
+
+def _source_has_python_escape_hatch(
+    source_root: Path,
+    current_root: Path,
+    *,
+    max_depth: int = 4,
+    max_dirs: int | None = None,
+) -> bool:
+    """Return True when the repository has a Compose file or another runnable Python package
+    (outside ``current_root``) that admits at least one shipped Python minor, or when the
+    bounded repository walk is truncated.
+    """
+    from .static_env_runtime import (
+        EXAMPLE_DIRS,
+        SKIP_DIRS,
+        TEST_DOC_DIRS,
+    )
+
+    try:
+        repo_root = source_root.resolve()
+        active_root = current_root.resolve()
+    except OSError:
+        return False
+    if not repo_root.is_dir():
+        return False
+
+    effective_max_dirs = COMPOSE_WALK_MAX_DIRS if max_dirs is None else max_dirs
+    keep_dirs = ancestor_dirs_within(repo_root, (active_root,))
+    if has_compose_file(
+        repo_root,
+        keep_dirs=keep_dirs,
+        max_dirs=effective_max_dirs,
+    ):
+        return True
+
+    non_agent_dirs = SKIP_DIRS | TEST_DOC_DIRS | EXAMPLE_DIRS
+    queue: deque[tuple[Path, int]] = deque([(repo_root, 0)])
+    visited = 0
+    while queue:
+        if visited >= effective_max_dirs:
+            return True
+        folder, depth = queue.popleft()
+        visited += 1
+
+        if folder != active_root:
+            pyproject = folder / "pyproject.toml"
+            defines_pkg = False
+            if pyproject.is_file() and not pyproject.is_symlink():
+                doc = _pyproject_document(pyproject)
+                defines_pkg = _pyproject_defines_package(doc)
+                if defines_pkg and _pyproject_admits_native_python(doc) is not False:
+                    return True
+            if not defines_pkg and any(
+                not marker.is_symlink()
+                for marker in _python_markers(folder)
+                if marker.name != "pyproject.toml"
+            ):
+                return True
+
+        if depth < max_depth:
+            for child in sorted(_unignored_folders(folder)):
+                if (
+                    child.name.lower() in non_agent_dirs
+                    and not active_root.is_relative_to(child)
+                ):
+                    continue
+                queue.append((child, depth + 1))
+
+    return False
+
+
+def repo_admits_shipped_python(
+    repo_root: Path,
+    agent_root: Path | str | None = None,
+) -> bool | None:
+    """Return whether ``repo_root`` (targeting ``agent_root``) admits any shipped Python
+    or has a runnable escape hatch (Compose file or another compatible Python package).
+
+    Returns ``True`` when the active package's ``pyproject.toml`` admits at least one
+    shipped Python or the repository has an escape hatch, ``False`` when the active
+    package excludes every shipped Python and no escape hatch exists, and ``None`` when
+    no constraining Python metadata or escape hatch is declared.
+    """
+    try:
+        resolved_repo = Path(repo_root).resolve()
+    except OSError:
+        return None
+    if not resolved_repo.is_dir():
+        return None
+    if agent_root is None:
+        resolved_agent = resolved_repo
+    elif isinstance(agent_root, str):
+        cleaned = agent_root.strip().strip("/")
+        try:
+            resolved_agent = (
+                resolved_repo
+                if cleaned in ("", ".")
+                else (resolved_repo / cleaned).resolve()
+            )
+        except OSError:
+            return None
+    else:
+        try:
+            resolved_agent = agent_root.resolve()
+        except OSError:
+            return None
+    if not resolved_agent.is_relative_to(resolved_repo):
+        return None
+
+    admits_native = _pyproject_admits_native_python(
+        _pyproject_document(resolved_agent / "pyproject.toml")
+    )
+    if admits_native is True:
+        return True
+    if _source_has_python_escape_hatch(resolved_repo, resolved_agent):
+        return True
+    return admits_native
 
 
 def _uv_environment_filter(
@@ -539,6 +705,117 @@ def _uv_environment_filter(
         )
 
     return environments, supported
+
+
+_POETRY_CARET_TILDE_RE = re.compile(r"^([~^])(\d+)(?:\.(\d+))?(?:\.(\d+))?$")
+_POETRY_BARE_VERSION_RE = re.compile(r"^\d+(?:\.\d+){1,2}$")
+_POETRY_WILDCARD_VERSION_RE = re.compile(r"^\d+(?:\.\d+)*\.\*$")
+_PEP440_OPERATOR_PREFIXES = ("===", "~=", "==", "!=", ">=", "<=", ">", "<")
+
+
+def _poetry_python_specifier(document: dict[str, Any]) -> SpecifierSet | None:
+    """Translate a simple ``[tool.poetry.dependencies].python`` string to a PEP 440 ``SpecifierSet``.
+
+    Returns ``None`` (failing open) when absent, unconstrained (``*``), structured as a table/list,
+    or using complex Poetry expressions such as ``||`` unions or pre-release tags.
+    """
+    from packaging.specifiers import InvalidSpecifier, SpecifierSet
+
+    tool = document.get("tool")
+    poetry = tool.get("poetry") if isinstance(tool, dict) else None
+    deps = poetry.get("dependencies") if isinstance(poetry, dict) else None
+    raw = deps.get("python") if isinstance(deps, dict) else None
+    if not isinstance(raw, str):
+        return None
+    spec_text = raw.strip()
+    if not spec_text or spec_text == "*" or "||" in spec_text:
+        return None
+    translated: list[str] = []
+    for raw_part in spec_text.split(","):
+        part = raw_part.strip()
+        if not part:
+            return None
+        if part == "*":
+            continue
+        if part.startswith(_PEP440_OPERATOR_PREFIXES):
+            translated.append(part)
+            continue
+        if match := _POETRY_CARET_TILDE_RE.fullmatch(part):
+            op, major_s, minor_s, patch_s = match.groups()
+            major = int(major_s)
+            minor = int(minor_s) if minor_s is not None else None
+            patch = int(patch_s) if patch_s is not None else None
+            lower = f"{major}.{minor or 0}.{patch or 0}"
+            if op == "^":
+                if major > 0 or minor is None:
+                    upper = f"{major + 1}.0.0"
+                elif minor > 0 or patch is None:
+                    upper = f"0.{minor + 1}.0"
+                else:
+                    upper = f"0.0.{patch + 1}"
+            else:
+                upper = (
+                    f"{major + 1}.0.0"
+                    if minor is None
+                    else f"{major}.{minor + 1}.0"
+                )
+            translated.append(f">={lower},<{upper}")
+            continue
+        if _POETRY_WILDCARD_VERSION_RE.fullmatch(part) or _POETRY_BARE_VERSION_RE.fullmatch(
+            part
+        ):
+            translated.append(f"=={part}")
+            continue
+        return None
+    if not translated:
+        return None
+    try:
+        return SpecifierSet(",".join(translated))
+    except InvalidSpecifier:
+        return None
+
+
+def _pyproject_admits_native_python(document: dict[str, Any]) -> bool | None:
+    """Return whether ``pyproject.toml`` Python constraints admit any shipped interpreter.
+
+    Returns ``False`` when ``project.requires-python``, ``[tool.poetry.dependencies].python``,
+    and/or Python-only ``[tool.uv].environments`` exclude every minor in ``_NATIVE_PYTHONS``,
+    ``True`` when those project constraints are present and admit at least one shipped minor,
+    or ``None`` when no constraining Python metadata is declared or the constraint cannot be
+    parsed unambiguously.
+    """
+    from packaging.specifiers import InvalidSpecifier, SpecifierSet
+
+    project_table = document.get("project")
+    requires = (
+        str(project_table.get("requires-python", "") or "").strip()
+        if isinstance(project_table, dict)
+        else ""
+    )
+    environments, supported = _uv_environment_filter(document)
+    if not any(supported(candidate) for candidate in _NATIVE_PYTHONS):
+        return False
+    if requires:
+        try:
+            project = SpecifierSet(requires)
+        except InvalidSpecifier:
+            return None
+        return any(
+            specifier_admits_minor(candidate, project) and supported(candidate)
+            for candidate in _NATIVE_PYTHONS
+        )
+    poetry_spec = _poetry_python_specifier(document)
+    if poetry_spec is not None:
+        return any(
+            specifier_admits_minor(candidate, poetry_spec) and supported(candidate)
+            for candidate in _NATIVE_PYTHONS
+        )
+    if environments and not all(
+        supported(candidate)
+        for candidate in ("3.8", "3.9", "3.10", "3.11", "3.12", "3.13", "3.14", "3.15")
+    ):
+        return True
+    return None
 
 
 def _native_python_minor(
@@ -584,6 +861,7 @@ def _python_language_version(
     *,
     interpreter_selector: bool = False,
     override: str | None = None,
+    source_root: Path | None = None,
 ) -> str:
     """Choose an image version or a native interpreter constraint.
 
@@ -617,11 +895,17 @@ def _python_language_version(
         else ""
     )
     environments, supported = _uv_environment_filter(document)
+    hosted_native = interpreter_selector and is_hosted_sandbox_execution()
     try:
         project = SpecifierSet(requires)
         if interpreter_selector:
             declared = _native_python_minor(declared, project, supported)
-        if re.fullmatch(r"3\.\d+", declared) and supported(declared):
+        if (
+            re.fullmatch(r"3\.\d+", declared)
+            and supported(declared)
+            and (not interpreter_selector or specifier_admits_minor(declared, project))
+            and (not hosted_native or declared in _NATIVE_PYTHONS)
+        ):
             if interpreter_selector:
                 return str(SpecifierSet(f"=={declared}.*,{requires}".rstrip(",")))
             # Image tags select a moving patch; installation validates Requires-Python.
@@ -631,6 +915,10 @@ def _python_language_version(
                 re.fullmatch(r"3\.\d+(?:\.\d+)?", declared)
                 and Version(declared) in project
                 and supported(declared)
+                and (
+                    not hosted_native
+                    or ".".join(declared.split(".")[:2]) in _NATIVE_PYTHONS
+                )
             ):
                 return declared
         else:
@@ -655,19 +943,41 @@ def _python_language_version(
         pin = pin_path.read_text(encoding="utf-8", errors="replace").strip()
         if re.fullmatch(r"3\.\d+(?:\.\d+)?", pin):
             source_pin = f"; source .python-version: {pin}"
-    evidence: tuple[DiagnosticLocation, ...] = ()
-    pyproject_path = root / "pyproject.toml"
-    if requires and pyproject_path.is_file():
-        line = find_pyproject_line(pyproject_path, "requires-python") or 1
-        evidence = (DiagnosticLocation(source_path="pyproject.toml", line=line),)
-    raise GeneratedRuntimeError(
-        f"generated_runtime_python_version_unsupported: {configured.strip() or requires}"
-        f" (project requires-python: {requires or 'unspecified'}; uv environments: {environments}{source_pin})",
-        reason=FailureReason(
+    reason: FailureReason | None = None
+    if hosted_native:
+        if (
+            repo_admits_shipped_python(
+                source_root if source_root is not None else root, root
+            )
+            is False
+        ):
+            evidence: tuple[DiagnosticLocation, ...] = ()
+            pyproject_path = root / "pyproject.toml"
+            if pyproject_path.is_file() and (requires or environments):
+                token = "requires-python" if requires else "environments"
+                line = find_pyproject_line(pyproject_path, token) or 1
+                evidence = (DiagnosticLocation(source_path="pyproject.toml", line=line),)
+            reason = FailureReason(
+                code=ReasonCode.PYTHON_VERSION_UNSUPPORTED,
+                owner=RepairOwner.SOURCE,
+                evidence=evidence,
+                evaluated_python_refusal=True,
+            )
+    else:
+        evidence = ()
+        pyproject_path = root / "pyproject.toml"
+        if requires and pyproject_path.is_file():
+            line = find_pyproject_line(pyproject_path, "requires-python") or 1
+            evidence = (DiagnosticLocation(source_path="pyproject.toml", line=line),)
+        reason = FailureReason(
             code=ReasonCode.PYTHON_VERSION_UNSUPPORTED,
             owner=RepairOwner.SOURCE,
             evidence=evidence,
-        ),
+        )
+    raise GeneratedRuntimeError(
+        f"generated_runtime_python_version_unsupported: {configured.strip() or requires}"
+        f" (project requires-python: {requires or 'unspecified'}; uv environments: {environments}{source_pin})",
+        reason=reason,
     )
 
 

@@ -280,6 +280,9 @@ class SessionSpec:
     # A call that reaches outside them is refused with where it may read. None leaves
     # them unconfined. A worker with a folder of its own is held to that one instead.
     read_root: str | tuple[str, ...] | None = None
+    # Optional source roots (e.g. agent subfolder + /work/source) to hint when a relative Read
+    # misses in `cwd` (such as /work/authoring). Never weakens `secret_refusal` or `read_root`.
+    read_hint_roots: tuple[str, ...] = ()
 
     def granted(self) -> list[str]:
         """Every tool name this session may call, qualified the way the model calls it."""

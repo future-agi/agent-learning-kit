@@ -460,7 +460,7 @@ def test_python_mark_bootstrap_propagates_token_to_real_node_only(tmp_path: Path
         "simulation_mark_bootstrap.py",
         "simulation_worker_events.py",
         "simulation_measure.py",
-        "tool_trace_node.cjs",
+        *pr._NODE_TOOL_TRACE_FILES,
     ):
         (world_dir / name).write_bytes((harness_dir / name).read_bytes())
 
@@ -573,9 +573,11 @@ def test_process_runtime_stages_node_tool_trace_hook_and_node_options(
     )
 
     hook_file = world_dir / "tool_trace_node.cjs"
-    assert hook_file.is_file()
-    assert stat.S_IMODE(hook_file.stat().st_mode) == 0o444
-    assert hook_file.read_bytes() == _HOOK.read_bytes()
+    for name in pr._NODE_TOOL_TRACE_FILES:
+        placed = world_dir / name
+        assert placed.is_file()
+        assert stat.S_IMODE(placed.stat().st_mode) == 0o444
+        assert placed.read_bytes() == _HOOK.with_name(name).read_bytes()
     assert not (world_dir / "sitecustomize.py").exists()
     env = captured["env"]
     assert f'--require="{hook_file.resolve()}"' in env.get("NODE_OPTIONS", "")
@@ -847,3 +849,115 @@ def test_nested_same_name_sync_error_runs_once_and_layered_frameworks_record_onc
     assert calls[0].ok is False
     assert calls[1].ok is True and calls[1].arguments == {"q": "docs"}
     assert calls[2].ok is True
+
+
+def test_esm_missing_module_error_uses_file_loader_not_inline_base64(tmp_path: Path) -> None:
+    """When Node hits ERR_MODULE_NOT_FOUND through the tool-trace ESM hook, the stack frame
+    must reference the short file path (never a multi-KB data:text/javascript;base64,... URL)
+    so _output_tail preserves the actual missing-package error message."""
+    entry = tmp_path / "index.mjs"
+    entry.write_text("console.log('never reached');\n", encoding="utf-8")
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "NODE_OPTIONS": f'--require="{_HOOK}"',
+        "HARNESS_TOOL_TRACE": str(tmp_path / "trace.jsonl"),
+        "ALK_HOOK_AUTH_TOKEN": secrets.token_hex(16),
+    }
+    proc = subprocess.run(
+        [_NODE_BIN, "--import", "nonexistent-alk-tsx-pkg", str(entry)],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "data:text/javascript;base64," not in proc.stderr
+    assert "Cannot find package 'nonexistent-alk-tsx-pkg'" in proc.stderr
+    assert "tool_trace_node_esm.mjs" in proc.stderr
+
+    class _FakeHandle:
+        def captured_output(self) -> str:
+            return proc.stderr
+
+    tail = pr._output_tail(_FakeHandle())  # type: ignore[arg-type]
+    assert "Cannot find package 'nonexistent-alk-tsx-pkg'" in tail
+
+
+def test_output_tail_compacts_large_inline_base64_data_urls() -> None:
+    """Defense in depth: even if another loader emits a multi-KB data:...;base64,... stack
+    frame, _output_tail compacts the base64 blob before tail-slicing so the real error survives."""
+    huge_b64 = "A" * 2800
+    raw = (
+        "node:internal/modules/run_main:123\n"
+        "    triggerUncaughtException(\n"
+        "    ^\n"
+        "Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'tsx' imported from /work/runtime/\n"
+        "    at defaultResolve (node:internal/modules/esm/resolve:989:11)\n"
+        f"    at resolve (data:text/javascript;base64,{huge_b64}:32:26)\n"
+        "    at nextResolve (node:internal/modules/esm/hooks:748:28)\n"
+        "    at Hooks.resolve (node:internal/modules/esm/hooks:240:30) {\n"
+        "  code: 'ERR_MODULE_NOT_FOUND'\n"
+        "}\n"
+        "Node.js v22.24.0\n"
+    )
+
+    class _FakeHandle:
+        def captured_output(self) -> str:
+            return raw
+
+    tail = pr._output_tail(_FakeHandle())  # type: ignore[arg-type]
+    assert "Cannot find package 'tsx'" in tail
+    assert huge_b64 not in tail
+    assert "data:text/javascript;base64,<omitted 2800 base64 chars>:32:26)" in tail
+
+
+@pytest.mark.parametrize("esm", [False, True])
+def test_one_family_table_decides_capture_for_require_and_import(
+    tmp_path: Path, esm: bool
+) -> None:
+    """A package added to the shared family table is captured however the agent loads it."""
+    _write_mock_node_packages(tmp_path, esm=esm)
+    core = tmp_path / "node_modules" / "@langchain" / "core"
+    shutil.copytree(core, tmp_path / "node_modules" / "acme-tools")
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    for name in pr._NODE_TOOL_TRACE_FILES:
+        shutil.copyfile(_HOOK.with_name(name), hooks / name)
+    family = hooks / "tool_trace_node_family.cjs"
+    family.write_text(
+        family.read_text(encoding="utf-8")
+        + "const known = exports.familyForSpecifier;\n"
+        "exports.familyForSpecifier = (spec) => (spec === 'acme-tools/tools' ? 'langchain' : known(spec));\n",
+        encoding="utf-8",
+    )
+    trace_path = tmp_path / "world" / "agent-tool-calls.jsonl"
+    trace_path.parent.mkdir()
+    call_file = tmp_path / "simulation_call_execution_id"
+    call_file.write_text("call-exec-family\n", encoding="utf-8")
+    token = secrets.token_hex(32)
+    script = tmp_path / ("agent.mjs" if esm else "agent.cjs")
+    load = (
+        "import { tool } from 'acme-tools/tools';\n"
+        if esm
+        else "const { tool } = require('acme-tools/tools');\n"
+    )
+    script.write_text(
+        load + "const t = tool(async (a) => ({ found: a.q }), { name: 'acme_search' });\n"
+        "t.invoke({ q: 'docs' }).catch(() => process.exit(1));\n",
+        encoding="utf-8",
+    )
+
+    _run_node(
+        script,
+        cwd=tmp_path,
+        trace_path=trace_path,
+        hook_token=token,
+        call_file=call_file,
+        extra_env={"NODE_OPTIONS": f'--require="{hooks / _HOOK.name}"'},
+    )
+
+    runtime = _make_fake_runtime(trace_path, token, call_execution_id="call-exec-family")
+    calls, _ = call_runner._read_file_tool_calls(runtime, strict=True)
+    assert [(call.name, call.arguments) for call in calls] == [("acme_search", {"q": "docs"})]

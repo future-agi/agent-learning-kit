@@ -243,6 +243,7 @@ class HttpChatCallRunner:
             timeout=timeout,
             include_tools=include_tools,
             system_prompt=system_prompt,
+            secret_values=self._context.target_provider_secret_values,
             metadata={
                 "target": "http_chat_endpoint",
                 "scenario": scenario.scenario_key,

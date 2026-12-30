@@ -4,6 +4,95 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Preserve omitted router entry nodes and clean worker prompt concatenations
+  (`fi.alk.providers.agent`, `fi.alk.harness.prompt_text`, `fi.alk.harness.tools`,
+  `fi.alk.harness.contract`): when a multi-worker contract has multiple source workers with
+  declared edges, no spanning root, and no coordinator prompt or tools, `_worker_units` now
+  synthesizes a `main` router transitioning to the entry workers while keeping existing
+  `behaviour` and `setup_hash` identical for all other topologies. Dynamic prompt evaluation
+  (uniform `[Dynamic: ...]` call placeholders, `join()`, multiline concatenation parsing, and
+  shared budgeted binding resolution) applies only to worker prompts copied from source
+  (`worker.prompt_from`) whose text could not already be read by prior prompt cleaning; only
+  those prompts re-hash on the next read, while plain literals, triple-quoted strings,
+  parenthesised literals, plain text files, YAML values, reader-written
+  `worker.instructions`, and all main prompts keep identical saved text, behaviour text, and
+  `setup_hash`.
+- Callback adapter regression fixes and round follow-ups (`fi.alk.harness.callback_http_adapter`,
+  `fi.alk.harness.call_runner`, `fi.alk.harness.subprocess_http_adapter`, `fi.alk.harness.world.tools`,
+  `fi.alk.harness.build`, `fi.alk.harness.node_hook_programs`, `fi.alk.harness.process_runtime`,
+  `fi.alk.harness.framework_servers`, `fi.alk.harness.runtime_repair`, `fi.alk.harness.tools`,
+  `fi.alk.harness.node_native_addons`, `fi.alk.harness.bundle_author_v2`,
+  `fi.alk.harness.compose_discovery`, `fi.alk.harness.source_schema.live`,
+  `fi.alk.harness.generated_runtime`):
+  - Callback adapter regressions and Hayhooks dispatch: bind `user_prompt` when required or defaulted to
+    `None` or empty/whitespace-only text (keeping non-empty text and non-string defaults such as `0` or
+    `b""` as configured, when no primary prompt or other unbound required parameter is present), so
+    callables such as `def f(request, user_prompt=None)` and `def f(request, user_prompt="")` keep
+    receiving their primary argument while `def f(user_prompt="", messages=None)` and `def f(state=None,
+    user_prompt=" ")` still receive the utterance; unify `_can_fill_with_introspection`/
+    `_call_with_introspection` and `_load_callback`/`_call_hayhooks_method` behind shared planners (with
+    actionable `TypeError` messages naming missing required parameters); keep Pydantic AI `Agent`
+    subclasses that override `run` or `run_sync` with custom signatures or plain `str`/`dict` results on
+    the plain callback path while keeping framework `Agent` runs wrapped; rank overridden
+    `run_chat_completion`/`run_chat_completion_async` in three tiers from `_plan_hayhooks_call`
+    (`"message"` for a recognised message slot before `run_api*`, `"guess"` for an unrecognised first
+    positional parameter after `run_api*` and before plain `run`, and `"none"` for `()`, `(model)`,
+    `(body)`, `_THREAD_PARAMS`, `(*args)`, and `**kwargs`-only/bare-decorated chat methods only when no
+    other method can be filled and no unfillable `run_api`/`run_api_async` exists, so an unfillable
+    `run_api`/`run_api_async` raises its missing-parameter `TypeError` as on `dev`, while chat methods
+    without `"messages"` keep `dev`'s introspection keyword set when invoked).
+  - MCP, stdio, world, and Node hook follow-ups: match JSON-RPC ids in `_extract_mcp_jsonrpc_response` when
+    `request_id` is known (preferring exact id matches, then string/int equivalents, then null/missing-id
+    responses and `"server-error"` error replies, then the last unmatched error even when unmatched results
+    appear in the same stream, without borrowing another call's non-null result); send empty input (EOF)
+    rather than a blank line for empty `stdin_text` utterances while keeping non-empty utterances
+    newline-terminated; emit a one-line build note when a `filesystem` store with a variable
+    `configured_by` drops non-empty `base_environment` records; move duplicated Node hook program checks
+    into a frozen shared `node_hook_programs.cjs` module with private program sets; raise structured
+    `JsonRpcErrorEnvelopeError` with `.code` for JSON-RPC 2.0 error envelopes.
+  - Node authoring, Dockerfile, Compose discovery, and Python admissibility follow-ups: restore
+    `callable-entrypoint-missing` advice on mixed Python and Node repositories with setup enabled and raise
+    `NODE_CALLABLE_REFUSAL` in `bundle_author_v2`; move lockfile package presence scanning into
+    `node_native_addons`; inherit `ENTRYPOINT`, `CMD`, `WORKDIR`, and `ENV` across Dockerfile `FROM <stage>`
+    stages (dropping bare inherited shell/interpreter commands without arguments while preserving `WORKDIR`
+    and `ENV`) and allow `/tini-static` and entrypoint shell scripts in runner checks; deduplicate Node
+    manifest, runner, and disk-full helpers and drop redundant aliases; unify contained file walking and
+    Compose detection in `compose_discovery` (with `COMPOSE_MAX_BYTES` 2 MiB parity and a `services` byte
+    pre-check that skips non-Compose YAML parses); align `_source_has_python_escape_hatch` to
+    `COMPOSE_WALK_MAX_DIRS`; and read simple `[tool.poetry.dependencies].python` constraints in
+    `_pyproject_admits_native_python`.
+- End a build at once when the declared callable has required parameters the callback adapter cannot fill and the
+  repository has no other chat entry (`fi.alk.harness.authoring_runtime_validation`,
+  `fi.alk.harness.chat_ingress_scan`): the adapter's own planner decides what is fillable, and a fillable entry in any
+  scanned file, or source that cannot be judged, still goes to repair. The adapter names the callable in an
+  `unfillable_callable` field of its error reply (`fi.alk.harness.callback_http_adapter`), and a second failure ends
+  the build only for the same callable. A `failure_rule` whose `status_path` is missing from an HTTP 2xx reply can now
+  be corrected or removed by the repair (`fi.alk.harness.chat_readiness`, `fi.alk.harness.runtime_repair`,
+  `fi.simulate.agent.wrappers.http`).
+- Reject unprovisioned Python minors in hosted runs without repair loops
+  (`fi.alk.harness.compose_discovery`, `fi.alk.harness.generated_runtime`,
+  `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.failure_reasons`,
+  `fi.alk.harness.process_runtime`, `fi.alk.harness.diagnostics`,
+  `fi.alk.harness.authoring_runtime_validation`, TH-16758): hosted sandbox runs (using the shared
+  `is_hosted_sandbox_execution` signal, leaving local developer runs identical to prior behavior) now refuse
+  exact minor or patch pins outside the shipped interpreters at plan time, default `UV_PYTHON_DOWNLOADS=never`
+  at build time (honoring explicit `build_environment` overrides and hosted ambient overrides while leaving
+  local builds unchanged), classify blocked managed-CPython download failures without transient retries, and
+  map `python_version_unsupported` in `_fallback_diagnostic` from structured error origin
+  (`GeneratedRuntimeError` or `ProcessRuntimeError` `build`/`runtime_unsupported`) rather than error-message
+  substrings. Plan, build, and validation share `repo_admits_shipped_python` to attach source-owned
+  `python_version_unsupported` only when the repository's own `requires-python` or `[tool.uv].environments`
+  excludes every shipped interpreter and no Compose file (discovered via the shared `compose_discovery` module
+  matching both standard Compose filenames and `.yml`/`.yaml` files with a top-level `services` mapping, failing
+  open on walk truncation) or other runnable Python package admits one (skipping `docs/`, `examples/`,
+  `tests/`, `fixtures/`, and tool-only `pyproject.toml` files). Interpreter selection (`_minor_in_specifier`)
+  and generic failure classification (`_specifier_supports_any_native`) keep prior behavior unchanged while
+  hosted admissibility (`_pyproject_admits_native_python`) uses `specifier_admits_minor` so exact
+  shipped-minor patch pins such as `==3.12.3` are not refused at plan time. Ordinary `pip` install failures
+  that print ignored older package versions, monorepo/Compose repositories with a runnable alternative,
+  conflicts caused only by `runtime.version` or a stale `.python-version` on a compatible repository (keeping
+  their exact existing behavior on local runs, and staying repairable on hosted runs), Docker image tags, and
+  package downloads whose names contain `python` keep their existing behavior.
 - Tool calls of a Python agent that the harness starts for each turn are read again
   (`fi.alk.harness.simulation_mark_bootstrap`) when it is started with `uv run ... python` or by a relative path such
   as `.venv/bin/python`, as uv, pip and Poetry projects are: the startup hook now hands its signing token to that
@@ -17,6 +106,20 @@ All notable release changes for Agent Learning Kit are tracked here.
   cut-off warnings are said once per run for each kind, not once per batch; `alk_truncated` still marks every
   batch's rows. On a Postgres world, `records()` reads the one table asked for, so serving the clock line no
   longer reads every table at each episode open (`fi.alk.harness.world.stores.postgres`).
+- Hand over explicit `module:graph` compiled LangGraph entrypoints from the callback adapter to the LangGraph
+  HTTP adapter at load time and attach a default `InMemoryStore` when a compiled graph has `store is None`
+  (`fi.alk.harness.bundle_author_v2`, `fi.alk.harness.callback_http_adapter`,
+  `fi.alk.harness.langgraph_http_adapter`): every explicit chat callable entrypoint receives
+  `ALK_LANGGRAPH_TIMEOUT_SECONDS` matching the agent's chat deadline (default or `chat_call_timeout_seconds`)
+  and passes the LangGraph adapter source to `callback_http_adapter.main()`, which inspects the loaded object
+  once on the same event loop and hands over to `langgraph_http_adapter` only when `langgraph.graph.state` is
+  already in `sys.modules` and the loaded object is a compiled `CompiledStateGraph` taking a `messages` state
+  (including bindings and bound `ainvoke`/`invoke` methods). Implicit `langgraph.json` graphs with no explicit
+  entrypoint keep their existing plan-time route, plain callables never import LangGraph or LangChain,
+  checkpointer graphs remain refused at load, explicit stores are preserved, the default `InMemoryStore` lives
+  for the whole process, and LangGraph functional-API (`@entrypoint`) workflows, non-messages state graphs,
+  plain callables, classes, lambdas, partials, decorated callables, imported functions, rebound attributes,
+  and non-LangGraph runnables stay on `callback_http_adapter`.
 - A Node agent's simulation traces reach the simulation project (`fi.alk.harness.simulation_mark_node`,
   `fi.alk.harness.simulation_mark_bootstrap`, TH-16369). The Node trace hook also covers the undici `Agent`, which
   `@traceai/fi-core` 1.4.2 sends through, and undici's own `fetch`. A Node process that the command adapter starts
@@ -30,6 +133,22 @@ All notable release changes for Agent Learning Kit are tracked here.
   `make_rollout_func` carries `alk_truncated`, one entry per row (`"max_completion_length"`,
   `"max_tool_calling_iterations"` or `None`), kept on `GRPOTrainer.last_rollout` and passed to reward
   functions; one warning per batch for each kind of cut-off. Grading is unchanged.
+- Chat endpoint runs (`fi.alk.harness.http_chat_call_runner`): a failed HTTP or SSE call reports the endpoint's
+  status and answer, with its saved key redacted, instead of `<diagnostic omitted: credential context unavailable>`.
+- Retell chat runs (`fi.alk.harness.retell_chat_call_runner`): a finished chat reports the cost Retell billed for it.
+- LiveKit voice runs (`fi.simulate.simulation.engines.livekit`): the caller's background sound stops before the room is
+  deleted, so a passing call no longer waits five seconds and logs a cleanup error.
+- Node tool-trace ESM hook and TypeScript runner repair (`fi.alk.harness.process_runtime`,
+  `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.runtime_repair`, `fi.alk.harness.static_env_runtime`):
+  the Node ESM tool-trace loader now lives in `tool_trace_node_esm.mjs` and shares `familyForSpecifier` with
+  `tool_trace_node.cjs` via `tool_trace_node_family.cjs` (staged together into each world directory) so Node
+  stack traces no longer inline a multi-KB `data:text/javascript;base64,...` URL, and `_output_tail` compacts
+  large inline base64 `data:` URLs before truncation. Native Node launches through `ts-node` default
+  `TS_NODE_LOG_ERROR=1` (keeping full type-aware compilation and decorator metadata while logging type errors
+  instead of crashing), static TS runner detection prefers declared `ts-node` over uninstalled `tsx`, and
+  runtime repair refuses switching a command to an undeclared Node preload or TypeScript runner while still
+  allowing runners the repository already launches (in `package.json` scripts, the final stage of its active
+  `Dockerfile`, or the current command) or installs under `node_modules/.bin`.
 - A one-shot command's reply no longer includes a tracing SDK's start-up banner
   (`fi.alk.harness.subprocess_http_adapter`): the "OpenTelemetry Tracing Details" block that TraceAI and
   Phoenix `register()` print to stdout is removed before the reply is returned. A turn that prints only
@@ -72,11 +191,27 @@ All notable release changes for Agent Learning Kit are tracked here.
   `ALK_TOOL_DECLARED_ARGS`. Both bootstraps unwrap a single mapping parameter only when the contract
   declares the inner keys rather than that parameter name, leaving tools that declare a dict argument and
   other frameworks unchanged, while keeping `claude_agent_sdk` route-mode unwrapping intact.
+- Pre-spawn runtime isolation and cache `OSError`s (`fi.alk.harness.process_runtime`,
+  `fi.alk.harness.diagnostics`, `fi.alk.harness.authoring_runtime_validation`, `fi.alk.harness.user_files`):
+  `spawn_source_process` now logs and reports the failing step, error class, symbolic `errno`, and `strerror`
+  without host paths. Disk-full errors (`ENOSPC`) during isolation or cache setup are classified as
+  `FailureDomain.ENVIRONMENT` (`platform disk space limit (ENOSPC)`) with no infrastructure diagnostic on the
+  runtime-validation lane so large build trees remain repairable, while staying `FailureDomain.INFRASTRUCTURE`
+  (retried) on real runs where multi-world fan-out or mid-run state can fill the sandbox disk. Other
+  isolation and cache filesystem errors (such as `EIO`, `EACCES`, or `EDQUOT`) attach a retryable
+  `runtime_spawn_infrastructure_failed` diagnostic for bounded infrastructure retries with zero
+  `runtime_repair` loops. Build-created non-regular file errors (FIFOs and Unix sockets,
+  `not a folder, file or link`) and unrelated spawn errors (port conflicts, stdio MCP rewrites,
+  managed-engine spawn) keep their existing recovery paths.
 - Serve an environment's agent brief with the task listing (`fi.alk.harness.ors_routes`,
   `fi.alk.harness.bundle_releases`): a packaged environment's `sample_agent.md` is sealed into its release as
   `agent_brief.md`, and `task_tools` returns it as `agent_brief` for `format=openai`, `anthropic` and `mcp`,
   closed with the date and time of that episode's world. Absent when the environment has no brief; the `ors`
   shape is unchanged. Packaged environments get new digests and need a re-seal.
+- Hayhooks wrappers keep the conversation (`fi.alk.harness.callback_http_adapter`,
+  `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.runtime_repair`): authoring suggests the class entrypoint,
+  and when a pinned `module:Class.run_api` belongs to a `BasePipelineWrapper` subclass whose chat method takes
+  `messages`, the callback adapter runs that chat method.
 - A Hayhooks pipeline wrapper runs as a callable agent (`fi.alk.harness.callback_http_adapter`): `setup()` is
   called before the first turn of a `BasePipelineWrapper` subclass, `module:PipelineWrapper` finds the run method
   the class overrides, `run_chat_completion` gets its `model`, `messages` and `body`, and a streamed reply is read
@@ -107,6 +242,29 @@ All notable release changes for Agent Learning Kit are tracked here.
   variables equal to the contract port without a remote or malformed `*_HOST`/`*_URL` peer now resolve
   to `{{PORT_<control>}}` across Python and JS/TS/Deno env-read forms (reusing `env_read_patterns_for`
   and `strip_comments_preserving_lines`) and clear `fixed_port=None` for parallel `W >= 2` execution.
+- Reject uninstalled native Node LangGraph.js CLI commands and Node-only `callable` ingress earlier
+  (`fi.alk.harness.framework_servers`, `fi.alk.harness.tools`, `fi.alk.harness.runtime_repair`,
+  `fi.alk.harness.bundle_author_v2`): contract acceptance and runtime repair now reject native Node
+  `npx @langchain/langgraph-cli dev` / `dlx` commands and locked Node packages (or unlocked packages
+  declaring no dependencies or workspaces) invoking `langgraphjs dev` without `@langchain/langgraph-cli`,
+  refuse `interface.kind="callable"` on Node-only runtimes and JS-only `langgraph.json` repositories,
+  and raise `runtime_node_http_interface_required` before Python callback discovery at bundle compile
+  time. Bun, unlocked packages with dependencies or workspaces, nested npm binaries, mixed Python+Node
+  repositories, and existing runtime repair recovery paths are unchanged.
+
+- Refuse unbuildable native JavaScript lockfile and `packageManager` layouts early without repair loops
+  (`fi.alk.harness.bundle_author_v2`, `fi.alk.harness.agent_type_check`, `fi.alk.harness.failure_reasons`,
+  `fi.alk.harness.failure_file`, `fi.alk.harness.browser_environment`, `fi.alk.harness.authoring_entrypoint`,
+  `fi.alk.harness.hosted_chat_entrypoint`, `fi.alk.harness.cli`): shared the Bun and Node
+  `packageManager`/lockfile validation between the planner and preflight, emitting
+  `ReasonCode.JS_MANIFEST_INVALID` (`"js_manifest_invalid"`, `RepairOwner.SOURCE`, `user_actionable`)
+  consistently across validation and preflight lanes with the raw error code, relative manifest and
+  lockfile names, and concrete fix guidance only when planning the control agent, neither the Bun nor the
+  Node lane accepts the package, and the repository has no Compose file (standard names via
+  `_contained_compose_files`, including dot-folders, or any YAML mapping with a top-level `services`
+  mapping), Python file or manifest (`is_python_manifest`), or other `package.json` outside skipped
+  directories (keeping ancestors of the checked package unskipped), while keeping multi-service Compose
+  setups, multi-package/polyglot repos, and repairable JS mismatches repairable.
 
 - Connect-only chat endpoints are read as chat agents (`fi.alk.harness.understand`, `fi.alk.harness.tools`):
   a provider-source connect-only job on the `http` or `chat_endpoint` connector now saves its contract with

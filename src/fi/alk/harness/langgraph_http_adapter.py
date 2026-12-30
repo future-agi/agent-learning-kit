@@ -49,7 +49,12 @@ graph keeps of a thread would see it twice. So:
   leaving ``runtime.context`` as ``None``); other schemas (such as ``TypedDict`` or non-class
   annotations like ``Optional[dict]``) are called without ``context=`` as before; a dataclass or
   Pydantic schema with required fields that have no defaults fails the turn with LangGraph's own
-  validation error.
+  validation error;
+- a compiled LangGraph graph whose ``store`` is ``None`` receives an in-memory ``BaseStore``
+  (``langgraph.store.memory.InMemoryStore`` when installed), matching ``langgraph dev`` /
+  LangGraph Platform. The default store lives for the whole process, so memories written in one
+  conversation remain visible to later conversations in the same world; a store explicitly
+  compiled onto the graph is preserved.
 """
 
 from __future__ import annotations
@@ -508,19 +513,24 @@ def _reply_text(value: Any) -> str:
 
 
 def _load_graph() -> Any:
-    declaration = os.environ["ALK_LANGGRAPH_ENTRYPOINT"]
-    relative, attribute = declaration.rsplit(":", 1)
-    path = Path(relative)
-    if path.is_absolute() or ".." in path.parts or path.suffix != ".py":
-        raise ValueError("invalid LangGraph entrypoint path")
-    parts = path.with_suffix("").parts
-    if "src" in parts:
-        index = parts.index("src")
-        sys.path.insert(0, str(Path.cwd().joinpath(*parts[: index + 1])))
-        parts = parts[index + 1 :]
-    else:
-        sys.path.insert(0, str(Path.cwd()))
-    graph = getattr(importlib.import_module(".".join(parts)), attribute)
+    try:
+        graph = _PRELOADED_GRAPH  # noqa: F821
+    except NameError:
+        graph = None
+    if graph is None:
+        declaration = os.environ["ALK_LANGGRAPH_ENTRYPOINT"]
+        relative, attribute = declaration.rsplit(":", 1)
+        path = Path(relative)
+        if path.is_absolute() or ".." in path.parts or path.suffix != ".py":
+            raise ValueError("invalid LangGraph entrypoint path")
+        parts = path.with_suffix("").parts
+        if "src" in parts:
+            index = parts.index("src")
+            sys.path.insert(0, str(Path.cwd().joinpath(*parts[: index + 1])))
+            parts = parts[index + 1 :]
+        else:
+            sys.path.insert(0, str(Path.cwd()))
+        graph = getattr(importlib.import_module(".".join(parts)), attribute)
     if not callable(getattr(graph, "ainvoke", None)):
         raise TypeError("declared LangGraph object has no ainvoke method")
     compiled = _compiled_graph(graph)
@@ -532,7 +542,20 @@ def _load_graph() -> Any:
             "without one: the kit sends the whole conversation every turn, so a checkpointer "
             "would keep each turn and the graph would see the history twice"
         )
+    _attach_default_store(compiled)
     return graph
+
+
+def _attach_default_store(compiled: Any) -> None:
+    """Attach an ``InMemoryStore`` when a compiled LangGraph graph has no store,
+    matching ``langgraph dev`` / LangGraph Platform."""
+    if compiled is None or not hasattr(compiled, "store") or compiled.store is not None:
+        return
+    try:
+        from langgraph.store.memory import InMemoryStore
+    except ImportError:
+        return
+    compiled.store = InMemoryStore()
 
 
 def _compiled_graph(graph: Any) -> Any:

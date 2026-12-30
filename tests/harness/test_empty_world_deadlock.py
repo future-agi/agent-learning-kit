@@ -1024,3 +1024,116 @@ def test_shared_non_relational_stores_agree_across_contract_and_source_invariant
     assert asyncio.run(sdi.author_invariants(source, out, world)) == []
     review = json.loads((out / sdi.ARTIFACT).read_text(encoding="utf-8"))
     assert review["status"] == "not_applicable"
+
+
+@pytest.mark.parametrize("kind", ["none", "", "in_process", "filesystem", "postgres"])
+def test_a_structured_configuration_does_not_change_whether_a_store_holds_state(
+    kind: str,
+) -> None:
+    def holds_none(**store: object) -> bool:
+        return holds_no_business_state(
+            AgentContract.model_validate(
+                {
+                    "agent": "configuration-only",
+                    "modality": "chat",
+                    "conversational": True,
+                    "tools": [],
+                    "real_use_cases": ["Answer order status questions"],
+                    "data_store": {"kind": kind, **store},
+                }
+            )
+        )
+
+    named = holds_none(configuration={"source": "environment", "ref": "DATA_DIR"})
+
+    assert named == holds_none()
+    assert named == (kind != "postgres")
+
+
+def test_filesystem_store_with_variable_and_base_records_emits_one_line_build_note(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness import build as harness_build
+    from fi.alk.harness.world.tools import (
+        ignored_filesystem_base_data,
+        ignored_filesystem_base_data_note,
+    )
+
+    flagged = AgentContract.model_validate(
+        {
+            "agent": "fs-var-records",
+            "modality": "chat",
+            "conversational": True,
+            "tools": [],
+            "real_use_cases": ["Answer order status questions"],
+            "data_store": {"kind": "filesystem", "configured_by": "DATA_DIR"},
+            "base_environment": {
+                "orders": [{"id": "ORD-1", "status": "open"}],
+                "customers": [{"id": "CUST-1"}],
+                "empty_placeholder": {},
+            },
+        }
+    )
+    assert holds_no_business_state(flagged)
+    assert ignored_filesystem_base_data(flagged) == (
+        "DATA_DIR",
+        ("customers", "orders"),
+    )
+    expected_note = ignored_filesystem_base_data_note(flagged)
+    assert expected_note and "\n" not in expected_note
+
+    # Prose configured_by, empty base_environment placeholders, non-filesystem stores,
+    # and filesystem stores with a schema seam produce no ignored-base-data note.
+    prose_contract = _filesystem_history_contract()
+    empty_records_contract = AgentContract.model_validate(
+        {
+            "agent": "fs-var-empty",
+            "modality": "chat",
+            "conversational": True,
+            "tools": [],
+            "real_use_cases": ["Maintain chat history"],
+            "data_store": {"kind": "filesystem", "configured_by": "DATA_DIR"},
+            "base_environment": {"files": {"agent_state": {}, "agent_history": []}},
+        }
+    )
+    in_memory_contract = AgentContract.model_validate(
+        {
+            "agent": "mem-var-records",
+            "modality": "chat",
+            "conversational": True,
+            "tools": [],
+            "real_use_cases": ["Maintain session state"],
+            "data_store": {"kind": "in_memory", "configured_by": "STATE_VAR"},
+            "base_environment": {"orders": [{"id": "ORD-1"}]},
+        }
+    )
+    for other in (prose_contract, empty_records_contract, in_memory_contract):
+        assert ignored_filesystem_base_data(other) is None
+        assert ignored_filesystem_base_data_note(other) == ""
+
+    flagged_dir = tmp_path / "flagged"
+    flagged_dir.mkdir()
+    call, world = _open_chat_world(flagged_dir, flagged, deferred_runtime=True)
+    try:
+        saved = call("save_world", {})
+        assert not saved.get("is_error"), saved
+        assert world_saved(flagged_dir)
+        assert expected_note in saved["content"][0]["text"].splitlines()
+        assert read_manifest(flagged_dir)["notes"] == expected_note
+    finally:
+        world.close()
+
+    stage, _ = harness_build.open_stage(flagged, out=flagged_dir, deferred_runtime=True)
+    assert expected_note in stage.spec.system_prompt.splitlines()
+
+    prose_dir = tmp_path / "prose"
+    prose_dir.mkdir()
+    call_prose, world_prose = _open_chat_world(
+        prose_dir, prose_contract, deferred_runtime=True
+    )
+    try:
+        saved_prose = call_prose("save_world", {})
+        assert not saved_prose.get("is_error"), saved_prose
+        assert read_manifest(prose_dir)["notes"] == ""
+    finally:
+        world_prose.close()
