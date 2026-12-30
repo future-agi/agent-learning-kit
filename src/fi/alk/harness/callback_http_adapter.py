@@ -1112,7 +1112,7 @@ def _load_callback() -> Any:
                         )
                         if plan is None:
                             if (
-                                method_name in ("run_api", "run_api_async")
+                                method_name in HAYHOOKS_API_METHODS
                                 and unfillable_api is None
                             ):
                                 unfillable_api = (candidate, method_name)
