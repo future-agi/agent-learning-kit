@@ -268,6 +268,12 @@ stays open for corrections until you type `q`; add `--once` to run it unattended
 `--name` is just a label for the folder your artifacts go in. `--path` is where the agent's code
 lives — a path to another repo on your disk.
 
+`auto` runs scenario setup, ready and check code in a Linux user namespace. A Mac has none, and
+Ubuntu 24.04 blocks them by default; there the command stops before it calls a model. For an agent
+and scenarios you trust, set `ALK_HANDLER_ISOLATION=process` in your shell: that code then runs
+without a sandbox and can read your files and use the network. The setting also covers sealing
+your own environment with `--postgres-dsn`. A `.env` in the agent's folder cannot set it.
+
 Useful extras:
 
 - `run --only <name> [<name> ...]` runs a single scenario instead of all of them

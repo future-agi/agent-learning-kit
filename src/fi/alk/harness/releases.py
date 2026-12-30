@@ -4749,15 +4749,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.profile
                 else None
             )
-            sealed = seal_suite_release(
-                args.root,
-                name=args.name,
-                environment_root=args.environment,
-                origin=args.origin,
-                policy_profile=profile,
-                derived_from=args.derived_from,
-                postgres_dsn=args.postgres_dsn,
-            )
+            from .world.handler_host import trusted_local_run
+
+            with trusted_local_run():
+                sealed = seal_suite_release(
+                    args.root,
+                    name=args.name,
+                    environment_root=args.environment,
+                    origin=args.origin,
+                    policy_profile=profile,
+                    derived_from=args.derived_from,
+                    postgres_dsn=args.postgres_dsn,
+                )
             print(json.dumps({"digest": sealed.digest}))  # type: ignore[attr-defined]
         elif args.command == "verify":
             root = Path(args.root)

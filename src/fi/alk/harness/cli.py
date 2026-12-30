@@ -1016,9 +1016,9 @@ _LOG = logging.getLogger(__name__)
 _MANIFEST = RUNTIME_CONFIGURATION_NAMES_ENV
 
 
-# The kit's build identity and reporting destinations belong to the workspace.
+# The kit's build identity, reporting destinations and isolation belong to the workspace.
 _NEVER_FROM_REPOSITORY = frozenset({
-    "ALK_BUILD_ID", "FI_BASE_URL", "HARNESS_PLATFORM_URL",
+    "ALK_BUILD_ID", "ALK_HANDLER_ISOLATION", "FI_BASE_URL", "HARNESS_PLATFORM_URL",
     "HARNESS_OBSERVABILITY", "HARNESS_OBSERVABILITY_API_KEY",
     "HARNESS_OBSERVABILITY_SECRET_KEY", "HARNESS_OBSERVABILITY_URL",
     "HARNESS_OBSERVABILITY_PROJECT",
@@ -1304,6 +1304,23 @@ def _resume_index(
     return labels.index("scenarios")
 
 
+async def _run_own_agent(executor: Any, job: Any, **options: Any) -> Any:
+    """Run the job of a person who points this command at their own agent. A job somebody
+    submitted to a server goes to the executor directly and never gets this trust."""
+    from .world.handler_host import (
+        HandlerHostError,
+        require_isolation,
+        trusted_local_run,
+    )
+
+    with trusted_local_run():
+        try:
+            require_isolation()
+        except HandlerHostError as exc:
+            raise SystemExit(str(exc)) from exc
+        return await executor.run(job, **options)
+
+
 async def _auto(args: argparse.Namespace) -> int:
     """Take one source connection through every stage without operator messages.
 
@@ -1434,9 +1451,8 @@ async def _auto(args: argparse.Namespace) -> int:
             security=SandboxSecurityPolicy(allowed_egress_domains=egress_hosts),
             metadata=metadata,
         )
-        result = await HarnessExecutor(
-            runtime_provider=selected_runtime_provider
-        ).run(
+        result = await _run_own_agent(
+            HarnessExecutor(runtime_provider=selected_runtime_provider),
             certified_job,
             source=source,
             output=destination,
@@ -1510,7 +1526,8 @@ async def _auto(args: argparse.Namespace) -> int:
             }
             job.runtime = local_runtime_requirements()
             adjustments = getattr(args, "adjustments_path", None)
-            status = await HarnessExecutor().run(
+            status = await _run_own_agent(
+                HarnessExecutor(),
                 job,
                 source=source,
                 output=destination,
