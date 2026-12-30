@@ -17,7 +17,9 @@ from __future__ import annotations
 import ast
 import json
 import logging
+import re
 import sqlite3
+from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -220,12 +222,16 @@ def setup_writes(source: str, carried: Collection[str]) -> tuple[str, ...]:
     return tuple(sorted(found))
 
 
-def collections_used(source: str, collections: Collection[str]) -> tuple[str, ...]:
-    """The ``collections`` that setup or ready ``source`` depends on.
+def collections_used(source: str, collections: Collection[str], hosted: Collection[str] = ()) -> tuple[str, ...]:
+    """The ``collections``, none of them a ``hosted`` table, that setup or ready ``source`` cannot do without.
 
-    One counts when ``source`` looks it up in ``world.state()`` or writes it (`setup_writes`). When the state is
-    handed on or looked up by a computed key, one named by any string in ``source`` counts. Code that goes through
-    the whole state and looks up nothing by name depends on them all.
+    A scenario counted here is not repaired, so only what the code says outright counts: a collection it looks up by
+    name in ``world.state()``, or writes (`setup_writes`). When the source names a hosted table too, the failure may be
+    that table's, so a lookup that allows for a missing collection (``get``, ``in``) or may not run does not count.
+
+    A world with no hosted tables cannot answer ``world.state()`` at all. There, when the state is handed on or looked
+    up by a computed key, a collection named by any string in ``source`` counts, and code that goes through the whole
+    state and looks up nothing by name depends on them all.
     """
     if not collections or not source:
         return ()
@@ -234,56 +240,93 @@ def collections_used(source: str, collections: Collection[str]) -> tuple[str, ..
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return ()
 
+    def unwrapped(node: ast.AST | None) -> ast.AST | None:
+        """``world.state()`` in ``world.state() or {}``."""
+        return node.values[0] if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or) else node
+
     def is_state_call(node: ast.AST | None) -> bool:
         return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "state"
 
     bindings = [
-        node for node in nodes if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and is_state_call(node.value)
-    ]
-    aliases = {
-        target.id
-        for node in bindings
+        (target.id, unwrapped(node.value))
+        for node in nodes
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and is_state_call(unwrapped(node.value))
         for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
         if isinstance(target, ast.Name)
-    }
+    ]
+    bound = Counter(name for name, _ in bindings)
+    # A name that is also given another value, anywhere in the source, may hold that value where it is read.
+    assigned = Counter(
+        node.arg if isinstance(node, ast.arg) else node.id
+        for node in nodes
+        if isinstance(node, ast.arg) or (isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load))
+    )
+    aliases = {name for name, count in bound.items() if assigned[name] == count}
 
     def is_state(node: ast.AST | None) -> bool:
         return is_state_call(node) or (
             isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in aliases
         )
 
-    named: set[Any] = set()
-    followed: set[ast.AST | None] = {node.value for node in bindings}
+    # Code that need not run, or may fail and be caught: a lookup there is no proof the collection is needed.
+    branches: list[ast.AST] = []
+    for node in nodes:
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+            branches += node.values[1:]
+        elif isinstance(node, ast.IfExp):
+            branches += [node.body, node.orelse]
+        elif isinstance(node, ast.If):
+            branches += [*node.body, *node.orelse]
+        elif isinstance(node, ast.Try):
+            branches += node.body
+    skippable = {node for branch in branches for node in ast.walk(branch)}
+
+    required: set[Any] = set()
+    optional: set[Any] = set()
+    followed: set[ast.AST | None] = {value for name, value in bindings if name in aliases}
     iterated = False
     for node in nodes:
         state: ast.AST | None = None
         key: ast.AST | None = None
+        named = required
         if isinstance(node, ast.Subscript):
             state, key = node.value, node.slice
         elif isinstance(node, ast.Compare) and isinstance(node.ops[0], (ast.In, ast.NotIn)):
-            state, key = node.comparators[0], node.left
+            state, key, named = node.comparators[0], node.left, optional
         elif isinstance(node, (ast.For, ast.comprehension)):
             state = node.iter
+        elif is_state_call(node) and node.args:  # world.state("orders")
+            state, key = node, node.args[0]
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             if node.func.attr == "get" and node.args:
-                state, key = node.func.value, node.args[0]
+                state, key, named = node.func.value, node.args[0], optional
             elif node.func.attr in ("items", "keys", "values"):
                 state = node.func.value
-        if isinstance(state, ast.BoolOp):  # world.state() or {}
-            state = state.values[0]
+        state = unwrapped(state)
         if not is_state(state):
             continue
         if isinstance(key, ast.Constant):
-            named.add(key.value)
+            (optional if node in skippable else named).add(key.value)
             followed.add(state)
         elif key is None:
             iterated = True
             followed.add(state)
-    if iterated and not named:
+    strings = {node.value for node in nodes if isinstance(node, ast.Constant) and isinstance(node.value, str)}
+    used = required | optional
+    if hosted:
+        if _names_any(strings, hosted):
+            used = required - optional
+    elif iterated and not used:
         return tuple(sorted(collections))
-    if any(is_state(node) and node not in followed for node in nodes):
-        named |= {node.value for node in nodes if isinstance(node, ast.Constant)}
-    return tuple(sorted((named & set(collections)).union(setup_writes(source, collections))))
+    elif any(is_state(node) and node not in followed for node in nodes):
+        used |= strings
+    return tuple(sorted((used & set(collections)).union(setup_writes(source, collections))))
+
+
+def _names_any(strings: Iterable[str], tables: Iterable[str]) -> bool:
+    """Whether one of ``strings`` has one of ``tables`` in it as a word, as a lookup or a SQL query does."""
+    text = "\n".join(strings)
+    return any(re.search(rf"(?<!\w){re.escape(table)}(?!\w)", text, re.IGNORECASE) for table in tables)
 
 
 def not_carried_message(names: Sequence[str]) -> str:

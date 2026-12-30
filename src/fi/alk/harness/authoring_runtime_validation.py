@@ -2483,19 +2483,17 @@ async def _adopted_state_error(
     if not carried:
         return None
     try:
-        missing = carried.difference(await asyncio.to_thread(world._visible_tables))
+        hosted = frozenset(await asyncio.to_thread(world._visible_tables))
     except Exception:
         # Which collections are missing is then unknown, so the scenario's own failure is reported.
         logger.warning("could not list the hosted world's tables", exc_info=True)
         return None
-    used = {
-        name
-        for fn in (scenario.setup, scenario.ready)
-        for name in adopted_state.collections_used(getattr(fn, "_alk_source", ""), missing)
-    }
+    # Only the code that failed: what ready needs did not break setup, and a setup that ran had what it needs.
+    failed = scenario.setup if phase == "setup" else scenario.ready
+    used = adopted_state.collections_used(getattr(failed, "_alk_source", ""), carried - hosted, hosted)
     if not used:
         return None
-    message = f"{scenario.scenario_key}: {adopted_state.not_carried_message(sorted(used))} ({detail})"
+    message = f"{scenario.scenario_key}: {adopted_state.not_carried_message(used)} ({detail})"
     return RuntimeValidationError(
         "scenarios",
         message,
