@@ -424,7 +424,12 @@ def test_missing_chat_check_defaults_to_not_run():
 
 @pytest.mark.parametrize(
     "mode,modality,required",
-    [("repo", "chat", True), ("repo", "voice", False), ("external", "chat", False)],
+    [
+        ("repo", "chat", True),
+        ("repo", "voice", False),
+        ("external", "chat", False),
+        ("website", "chat", False),
+    ],
 )
 def test_chat_applicability_uses_bound_contract_and_provider_mode(
     tmp_path, mode, modality, required
@@ -436,9 +441,10 @@ def test_chat_applicability_uses_bound_contract_and_provider_mode(
     (tmp_path / "contract.json").write_text(json.dumps({"modality": modality}))
     job = SimpleNamespace(
         source=SimpleNamespace(
-            kind=SourceKind.PROVIDER
-            if mode == "external"
-            else SourceKind.LOCAL_REPOSITORY
+            kind={
+                "external": SourceKind.PROVIDER,
+                "website": SourceKind.WEBSITE,
+            }.get(mode, SourceKind.LOCAL_REPOSITORY)
         ),
         agent=SimpleNamespace(mode=ProviderExecutionMode.CONNECT_ONLY),
     )

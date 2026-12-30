@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import random
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -649,6 +650,74 @@ def test_replay_solution_preserves_final_url_for_pure_browser_steps(
     # Pure browser_* trajectory must stay on the final navigated URL rather than resetting to start_url
     assert world.browser_session is not None
     assert world.browser_session.current_url() == "http://portal.acme.test/orders/ORD-1"
+
+
+def test_replay_solution_waits_for_the_element_a_step_uses() -> None:
+    shown_after = iter([False, False, True])
+    actions: list[str] = []
+
+    class _LoadingPage:
+        def evaluate(self, _js: str, *, internal: bool = False) -> bool:
+            assert internal and not actions
+            return next(shown_after)
+
+    class _Executor:
+        def run_agent_action(self, tool: str, _arguments: dict[str, Any]) -> dict[str, Any]:
+            assert next(shown_after, None) is None
+            actions.append(tool)
+            return {"ok": True}
+
+    scenario = _make_scenario(
+        start_url="http://portal.acme.test/",
+        solution=[Step(tool="browser_click", arguments={"selector": "#approve"})],
+    )
+    errors = asyncio.run(
+        cua_certification._replay_solution(
+            scenario,
+            world=None,
+            executor=_Executor(),  # type: ignore[arg-type]
+            browser=_LoadingPage(),
+        )
+    )
+    assert errors == []
+    assert actions == ["browser_click"]
+
+
+def test_a_served_site_without_handlers_still_has_an_address_to_probe(tmp_path: Path) -> None:
+    """The direct-access probe of a captured site reads the address through the world."""
+    from fi.alk.harness.authoring_runtime_validation import (
+        _bind_certification_world_tools,
+    )
+    from fi.alk.harness.releases import SITE_CAPABILITY
+    from fi.alk.harness.world.handle import HostedWorld
+
+    store = SimpleNamespace(state=dict)
+    world = HostedWorld(store, 0, random.Random(0), {}, _validate_baseline=False)
+    runtime = SimpleNamespace(
+        endpoints={SITE_CAPABILITY: SimpleNamespace(address="http://localhost:15001")},
+        _site_key="secret-site-key",
+    )
+
+    def bind() -> None:
+        _bind_certification_world_tools(
+            world=world,
+            runtime=runtime,
+            contract=SimpleNamespace(tools=[]),
+            bundle=tmp_path / "bundle",
+            authoring=tmp_path,
+        )
+
+    bind()
+    assert cua_certification._discover_loopback_site_urls(world, None, None, None) == [
+        "http://localhost:15001/"
+    ]
+    assert cua_certification._extract_world_handler_names(world) == []
+
+    (tmp_path / "tools.json").write_text(
+        json.dumps([{"name": "add_to_cart", "description": "Add an item."}]), encoding="utf-8"
+    )
+    bind()
+    assert cua_certification._extract_world_handler_names(world) == ["add_to_cart"]
 
 
 def test_zero_action_covers_every_scenario_in_one_category(tmp_path: Path) -> None:

@@ -836,6 +836,21 @@ def executes(world: GeneratedWorld, tool: str) -> bool:
     return bool((getattr(world, "endpoint_for", {}) or {}).get(tool))
 
 
+def leave_surface_actions_unrun(world: Any, steps: Sequence[Any], world_root: Path) -> None:
+    """Mark the browser and desktop actions of `steps` as run elsewhere, so they are recorded unrun, not refused as
+    unknown tools: a proof's world has no screen open, and the build's certification plays them on the real one."""
+    actions = {
+        tool
+        for tool in (str(getattr(step, "tool", "") or "") for step in steps)
+        if tool.startswith(("browser_", "desktop_")) and tool not in (getattr(world, "handlers", None) or {})
+    }
+    if not actions:
+        return
+    needs = getattr(load_proof_contract(world_root), "environment_needs", None) or ()
+    unrun = {tool for tool in actions if tool.split("_", 1)[0] in needs}
+    world.runtime_tools = {*getattr(world, "runtime_tools", ()), *unrun}
+
+
 # How far apart a call and its row in the live log can be stamped and still be the same call.
 _SAME_CALL_SECONDS = 5.0
 
@@ -1113,7 +1128,9 @@ def _run_on_world(
         faults = _Faults(scenario, world_root, contract=contract, contract_loaded=contract_loaded)
         world.faulted = []
         world.recorded = []
-        for step in scenario.solution if steps is None else steps:
+        played = scenario.solution if steps is None else steps
+        leave_surface_actions_unrun(world, played, world_root)
+        for step in played:
             fault = faults.on(step)
             tool = str(getattr(step, "tool", "") or "")
             unrun = fault is None and tool in recordable and not executes(world, tool)
@@ -1135,7 +1152,6 @@ def _run_on_world(
             acting.act_on(step)
         world.actors_refused = acting.refused()
         answered = world.answered_by_record
-        played = scenario.solution if steps is None else steps
         assumed = [
             tool
             for tool in assumed_tools(world, [one for one in played if not any(one is it for it in answered)])

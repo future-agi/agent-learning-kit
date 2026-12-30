@@ -535,6 +535,7 @@ async def author_invariants(
     reuse_only: bool = False,
     allow_empty_on_reuse: bool = False,
     remote_surface: str | None = None,
+    website: bool = False,
 ) -> list[dict]:
     files = source_files(source, saved_folder(authoring))
     scenarios = {}
@@ -547,13 +548,18 @@ async def author_invariants(
     artifact = authoring / ARTIFACT
     unavailable = "Certify-only: no saved source-data invariant review to reuse"
     contract_path = authoring / "contract.json"
-    if remote_surface and not files:
+    if (remote_surface or website) and not files:
+        subject = (
+            "A website environment"
+            if website
+            else f"Remote cua_endpoint agent ({remote_surface})"
+        )
         return _record_not_applicable(
             artifact,
             contract_path,
             files,
             (
-                f"Remote cua_endpoint agent ({remote_surface}) has no source to review; "
+                f"{subject} has no source to review; "
                 "the generated world's business tables are written by the harness and "
                 "are not certified against source"
             ),

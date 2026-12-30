@@ -1185,6 +1185,12 @@ def remote_cua_surface(job: Any) -> Literal["browser", "desktop"] | None:
     )
 
 
+def is_website_job(job: Any) -> bool:
+    """Whether the job builds an environment from a website: it has no source and no agent of its own."""
+    kind = getattr(getattr(job, "source", None), "kind", None)
+    return str(getattr(kind, "value", kind)).strip().lower() == SourceKind.WEBSITE.value
+
+
 def surface_config(metadata: Mapping[str, Any] | None) -> SurfaceConfig:
     """Parse and validate all browser/desktop settings from job metadata."""
     if not isinstance(metadata, Mapping):
