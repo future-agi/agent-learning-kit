@@ -4,10 +4,19 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
-- Hayhooks wrappers keep the conversation (`fi.alk.harness.callback_http_adapter`,
-  `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.runtime_repair`): authoring suggests the class entrypoint,
-  and when a pinned `module:Class.run_api` belongs to a `BasePipelineWrapper` subclass whose chat method takes
-  `messages`, the callback adapter runs that chat method.
+- Preserve omitted router entry nodes and clean worker prompt concatenations
+  (`fi.alk.providers.agent`, `fi.alk.harness.prompt_text`, `fi.alk.harness.tools`,
+  `fi.alk.harness.contract`): when a multi-worker contract has multiple source workers with
+  declared edges, no spanning root, and no coordinator prompt or tools, `_worker_units` now
+  synthesizes a `main` router transitioning to the entry workers while keeping existing
+  `behaviour` and `setup_hash` identical for all other topologies. Dynamic prompt evaluation
+  (uniform `[Dynamic: ...]` call placeholders, `join()`, multiline concatenation parsing, and
+  shared budgeted binding resolution) applies only to worker prompts copied from source
+  (`worker.prompt_from`) whose text could not already be read by prior prompt cleaning; only
+  those prompts re-hash on the next read, while plain literals, triple-quoted strings,
+  parenthesised literals, plain text files, YAML values, reader-written
+  `worker.instructions`, and all main prompts keep identical saved text, behaviour text, and
+  `setup_hash`.
 - Callback adapter regression fixes and round follow-ups (`fi.alk.harness.callback_http_adapter`,
   `fi.alk.harness.call_runner`, `fi.alk.harness.subprocess_http_adapter`, `fi.alk.harness.world.tools`,
   `fi.alk.harness.build`, `fi.alk.harness.node_hook_programs`, `fi.alk.harness.process_runtime`,
@@ -186,6 +195,10 @@ All notable release changes for Agent Learning Kit are tracked here.
   `agent_brief.md`, and `task_tools` returns it as `agent_brief` for `format=openai`, `anthropic` and `mcp`,
   closed with the date and time of that episode's world. Absent when the environment has no brief; the `ors`
   shape is unchanged. Packaged environments get new digests and need a re-seal.
+- Hayhooks wrappers keep the conversation (`fi.alk.harness.callback_http_adapter`,
+  `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.runtime_repair`): authoring suggests the class entrypoint,
+  and when a pinned `module:Class.run_api` belongs to a `BasePipelineWrapper` subclass whose chat method takes
+  `messages`, the callback adapter runs that chat method.
 - A Hayhooks pipeline wrapper runs as a callable agent (`fi.alk.harness.callback_http_adapter`): `setup()` is
   called before the first turn of a `BasePipelineWrapper` subclass, `module:PipelineWrapper` finds the run method
   the class overrides, `run_chat_completion` gets its `model`, `messages` and `body`, and a streamed reply is read

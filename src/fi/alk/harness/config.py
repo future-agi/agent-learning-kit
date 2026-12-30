@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -435,11 +435,89 @@ def scrubbed_command(command: str) -> str:
     return f"env -i {assignments} bash -c {shlex.quote(command)}"
 
 
+def missing_read_hint(
+    arguments: Mapping[str, Any],
+    cwd: str | None,
+    hint_roots: Sequence[str] = (),
+    *,
+    read_root: str | tuple[str, ...] | None = None,
+) -> str:
+    """Return an actionable PreToolUse hint when a relative ``Read`` misses in ``cwd``
+    while sibling source roots exist (e.g. ``cwd=/work/authoring`` vs ``/work/source``).
+
+    Security invariants:
+    - Callers MUST run ``secret_refusal`` and ``source_refusal`` before calling this helper.
+    - Every candidate hint root is filtered against ``read_root`` (when set) via ``outside_root``.
+    - Candidate files are verified for realpath containment inside their root, checked with
+      ``secret_refusal`` on BOTH the candidate path and its resolved realpath (blocking symlink
+      aliases to secrets like ``config.py -> .env``), and checked with ``source_refusal``.
+    - ``~``-prefixed, absolute, or ``..``-containing paths are never hinted.
+    """
+    if not cwd:
+        return ""
+    file_path = str(arguments.get("file_path") or "").strip()
+    if (
+        not file_path
+        or os.path.isabs(file_path)
+        or file_path.startswith("~")
+        or ".." in Path(file_path).parts
+    ):
+        return ""
+    if os.path.exists(os.path.join(cwd, file_path)):
+        return ""
+    cwd_real = os.path.realpath(cwd)
+    raw_roots = (*hint_roots, *(read_roots(read_root) if read_root else ()))
+    other_roots: list[str] = []
+    seen_real: set[str] = {cwd_real}
+    cwd_path = Path(cwd)
+    for root_dir in raw_roots:
+        if not root_dir or not os.path.isdir(root_dir):
+            continue
+        root_real = os.path.realpath(root_dir)
+        if root_real in seen_real:
+            continue
+        if read_root and outside_root(root_dir, read_root, cwd_path):
+            continue
+        seen_real.add(root_real)
+        other_roots.append(root_dir)
+    if not other_roots:
+        return ""
+    for root_dir in other_roots:
+        candidate = os.path.join(root_dir, file_path)
+        real_root = os.path.realpath(root_dir)
+        real_candidate = os.path.realpath(candidate)
+        if not (
+            real_candidate == real_root
+            or real_candidate.startswith(real_root.rstrip(os.sep) + os.sep)
+        ):
+            continue
+        if not os.path.isfile(candidate):
+            continue
+        candidate_args = {**arguments, "file_path": candidate}
+        real_args = {**arguments, "file_path": real_candidate}
+        if secret_refusal("Read", candidate_args, cwd) or secret_refusal(
+            "Read", real_args, cwd
+        ):
+            continue
+        if read_root and source_refusal("Read", candidate_args, read_root, cwd):
+            continue
+        return (
+            f"File does not exist: '{file_path}' is not in {cwd}, but it exists at "
+            f"'{candidate}'. Call Read with file_path='{candidate}'."
+        )
+    listed = ", ".join(other_roots)
+    return (
+        f"File does not exist: '{file_path}' is not in {cwd}. Agent source files live "
+        f"under {listed}; pass an absolute path under one of those folders or use Glob there."
+    )
+
+
 def gate_hooks(
     granted: Iterable[str],
     workers: Mapping[str, Iterable[str]] | None = None,
     read_root: str | tuple[str, ...] | None = None,
     worker_roots: Mapping[str, str | tuple[str, ...] | None] | None = None,
+    read_hint_roots: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Deny anything a stage was not given, at the point the SDK actually asks.
 
@@ -501,6 +579,13 @@ def gate_hooks(
                         refusal = outside_refusal(root)
                     else:
                         refusal = source_refusal(name, arguments, root, cwd)
+                if not refusal and name == "Read":
+                    refusal = missing_read_hint(
+                        arguments,
+                        payload.get("cwd"),
+                        read_hint_roots,
+                        read_root=root,
+                    )
             except Exception:  # noqa: BLE001 - a check that cannot finish refuses
                 # A call that cannot be checked, for a path that cannot be expanded
                 # or resolved, is not made.

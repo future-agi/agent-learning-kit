@@ -574,3 +574,251 @@ def test_fixed_login_can_reuse_caller_without_relaxing_case_duplicates(tmp_path,
     )
     contract.runtime.interface.headers_template = {"Authorization": "Bearer fixed-api-key"}
     assert not _fixed_authenticated_caller(contract), "a shared API key does not identify a fixed caller"
+
+
+def test_missing_read_hint_guides_relative_source_reads_and_respects_security_boundaries(
+    tmp_path,
+):
+    """Bug #38: PreToolUse Read hint directs relative misses in /work/authoring to /work/source
+    without leaking secret files, symlink aliases/escapes, or files outside a worker's read_root."""
+    from fi.alk.harness.config import gate_hooks
+
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "contract.json").write_text("{}", encoding="utf-8")
+
+    source = tmp_path / "source"
+    sub = source / "examples" / "app"
+    (sub / "src").mkdir(parents=True)
+    (sub / "src" / "agent.py").write_text("print('agent')\n", encoding="utf-8")
+    (source / ".env").write_text("OPENAI_API_KEY=secret\n", encoding="utf-8")
+    (source / "alias.py").symlink_to(source / ".env")
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "leak.py").write_text("top_secret = 1\n", encoding="utf-8")
+    (source / "escape.py").symlink_to(outside / "leak.py")
+
+    hooks = gate_hooks(
+        granted=("Read", "Glob"),
+        workers={"confined": ("Read",)},
+        read_root=None,
+        worker_roots={"confined": str(authoring)},
+        read_hint_roots=(str(sub), str(source)),
+    )
+    refuse = hooks["PreToolUse"][0].hooks[0]
+
+    def call(file_path: str, *, agent_id: str = "", agent_type: str = "") -> dict:
+        payload: dict = {
+            "tool_name": "Read",
+            "tool_input": {"file_path": file_path},
+            "cwd": str(authoring),
+        }
+        if agent_id:
+            payload["agent_id"] = agent_id
+            payload["agent_type"] = agent_type
+        return asyncio.run(refuse(payload, "t1", None))
+
+    # 1. Existing file in cwd (/work/authoring) passes unobstructed.
+    assert call("contract.json") == {}
+
+    # 2. Relative path matching subfolder hits subfolder candidate first.
+    res_sub = call("src/agent.py")["hookSpecificOutput"]
+    assert res_sub["permissionDecision"] == "deny"
+    assert res_sub["permissionDecisionReason"].startswith("File does not exist:")
+    assert str(sub / "src" / "agent.py") in res_sub["permissionDecisionReason"]
+
+    # 3. Repo-relative path hits /work/source candidate.
+    res_repo = call("examples/app/src/agent.py")["hookSpecificOutput"]
+    assert res_repo["permissionDecision"] == "deny"
+    assert str(source / "examples" / "app" / "src" / "agent.py") in res_repo["permissionDecisionReason"]
+
+    # 4. Secret file (.env) triggers secret_refusal, NEVER existence hint.
+    res_env = call(".env")["hookSpecificOutput"]
+    assert res_env["permissionDecision"] == "deny"
+    assert "exists at" not in res_env["permissionDecisionReason"]
+
+    # 5. Symlink alias to secret (alias.py -> .env) must NOT hint the candidate!
+    res_alias = call("alias.py")["hookSpecificOutput"]
+    assert res_alias["permissionDecision"] == "deny"
+    assert "exists at" not in res_alias["permissionDecisionReason"]
+
+    # 6. Symlink escaping source root (escape.py -> outside/leak.py) must NOT hint the escape!
+    res_escape = call("escape.py")["hookSpecificOutput"]
+    assert res_escape["permissionDecision"] == "deny"
+    assert "exists at" not in res_escape["permissionDecisionReason"]
+
+    # 7. ~-prefixed path is skipped cleanly (not hinted).
+    assert call("~/something.py") == {}
+
+    # 8. Missing everywhere mentions allowed source roots.
+    res_missing = call("does_not_exist.py")["hookSpecificOutput"]
+    assert res_missing["permissionDecision"] == "deny"
+    assert res_missing["permissionDecisionReason"].startswith("File does not exist:")
+    assert str(source) in res_missing["permissionDecisionReason"]
+
+    # 9. Confined worker (worker_roots={"confined": authoring}) MUST NOT be hinted about /work/source!
+    res_worker = call("src/agent.py", agent_id="w1", agent_type="confined")
+    assert res_worker == {}
+
+    # 10. Session-level read_root tuple filters out hint roots outside read_root.
+    other_tree = tmp_path / "other_tree"
+    other_tree.mkdir()
+    (other_tree / "other.py").write_text("x = 1\n", encoding="utf-8")
+    scoped_hooks = gate_hooks(
+        granted=("Read",),
+        read_root=(str(authoring), str(sub)),
+        read_hint_roots=(str(other_tree), str(source), str(sub)),
+    )
+    scoped_refuse = scoped_hooks["PreToolUse"][0].hooks[0]
+    scoped_res = asyncio.run(
+        scoped_refuse(
+            {"tool_name": "Read", "tool_input": {"file_path": "other.py"}, "cwd": str(authoring)},
+            "t2",
+            None,
+        )
+    )["hookSpecificOutput"]
+    assert scoped_res["permissionDecision"] == "deny"
+    assert str(other_tree) not in scoped_res["permissionDecisionReason"]
+    assert str(sub) in scoped_res["permissionDecisionReason"]
+
+
+def test_apply_chat_policy_and_read_hint_roots_preserve_source_hints(tmp_path):
+    """Bug #38 (Opus P1-1): apply_chat_policy must preserve read_hint_roots across both enabled
+    and disabled stage branches so hosted chat builder sessions retain /work/source hints."""
+    from fi.alk.harness.backends import SessionSpec
+    from fi.alk.harness.builder import _read_hint_roots
+    from fi.alk.harness.chat_policy import (
+        EffectiveChatPolicy,
+        HarnessChatPolicy,
+        PolicyDocument,
+        StagePolicy,
+        apply_chat_policy,
+    )
+
+    source = tmp_path / "source"
+    sub = source / "examples" / "app"
+    sub.mkdir(parents=True)
+
+    assert _read_hint_roots(None) == ()
+    assert _read_hint_roots(source) == (str(source),)
+    assert _read_hint_roots(source, "examples/app") == (str(sub), str(source))
+    assert _read_hint_roots(source, "nonexistent") == (str(source),)
+
+    hints = (str(sub), str(source))
+    spec = SessionSpec(
+        system_prompt="build",
+        cwd=str(tmp_path),
+        model="gemini",
+        read_hint_roots=hints,
+    )
+    enabled_policy = EffectiveChatPolicy(
+        PolicyDocument(
+            schema_version=1,
+            harness_chat=HarnessChatPolicy(
+                enabled=True,
+                stages={"builder": StagePolicy(enabled=True)},
+            ),
+        ),
+        digest="enabled",
+    )
+    disabled_policy = EffectiveChatPolicy(
+        PolicyDocument(
+            schema_version=1,
+            harness_chat=HarnessChatPolicy(enabled=False),
+        ),
+        digest="disabled",
+    )
+
+    assert apply_chat_policy(spec, stage="builder", policy=enabled_policy).read_hint_roots == hints
+    assert apply_chat_policy(spec, stage="builder", policy=disabled_policy).read_hint_roots == hints
+
+
+def test_validation_stall_distinguishes_distinct_long_missing_reads_and_bounds_loops():
+    """Bug #38: distinct missing-file Read probes (including >77-char monorepo paths with identical
+    prefixes) must not falsely trip LIMIT=6, while same-path loops still trip at 6 and runaway
+    distinct misses still trip at MISSING_READ_LIMIT."""
+    from fi.alk.harness.session import Event
+    from fi.alk.harness.stalls import ValidationStall
+
+    prefix = "examples/integrations/llamaindex/agent/very/deep/nested/monorepo/directory/structure/"
+    assert len(prefix) > 80
+    missing_msg = "File does not exist. Note: your current working directory is /work/authoring."
+
+    # 1. 6 distinct >90-char missing paths with identical 80-char prefix do NOT stall.
+    revision = 0
+    watch = ValidationStall(lambda: revision)
+    for idx in range(ValidationStall.LIMIT):
+        full = f"{prefix}file_{idx}.py"
+        watch.observe(
+            Event(
+                "tool",
+                tool="Read",
+                detail={
+                    "call_id": f"c-{idx}",
+                    "target": full[:77] + "...",
+                    "arguments": {"file_path": full},
+                },
+            )
+        )
+        assert not watch.observe(
+            Event(
+                "result",
+                text=missing_msg,
+                detail={"call_id": f"c-{idx}", "is_error": True},
+            )
+        )
+
+    # 2. Progress resets missing_reads counter.
+    revision += 1
+    watch.observe(
+        Event(
+            "tool",
+            tool="Read",
+            detail={"call_id": "reset", "arguments": {"file_path": f"{prefix}after_progress.py"}},
+        )
+    )
+    assert not watch.observe(
+        Event("result", text=missing_msg, detail={"call_id": "reset", "is_error": True})
+    )
+    assert watch.missing_reads == 1
+
+    # 3. 18 distinct missing-file reads (including PreToolUse hint denials) without progress DO stall.
+    watch_cap = ValidationStall()
+    for idx in range(ValidationStall.MISSING_READ_LIMIT):
+        full = f"{prefix}probe_{idx}.py"
+        watch_cap.observe(
+            Event(
+                "tool",
+                tool="Read",
+                detail={"call_id": f"d-{idx}", "arguments": {"file_path": full}},
+            )
+        )
+        blocker = watch_cap.observe(
+            Event(
+                "result",
+                text=f"File does not exist: '{full}' is not in /work/authoring.",
+                detail={"call_id": f"d-{idx}", "is_error": True},
+            )
+        )
+        assert bool(blocker) == (idx == ValidationStall.MISSING_READ_LIMIT - 1)
+
+    # 4. 6 repeats of the SAME >90-char missing path STILL stall at LIMIT=6.
+    watch_same = ValidationStall()
+    same_path = f"{prefix}same_file.py"
+    for idx in range(ValidationStall.LIMIT):
+        watch_same.observe(
+            Event(
+                "tool",
+                tool="Read",
+                detail={
+                    "call_id": f"s-{idx}",
+                    "target": same_path[:77] + "...",
+                    "arguments": {"file_path": same_path},
+                },
+            )
+        )
+        blocker = watch_same.observe(
+            Event("result", text=missing_msg, detail={"call_id": f"s-{idx}", "is_error": True})
+        )
+        assert bool(blocker) == (idx == ValidationStall.LIMIT - 1)

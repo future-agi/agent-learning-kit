@@ -560,7 +560,10 @@ class PromptSource(BaseModel):
 
 
 class DeclaredWorker(BaseModel):
-    """An agent the app hands work to, as its source declares it.
+    """An agent or orchestration node the app delegates or routes work through, as its source declares it.
+
+    A node that only routes work between other nodes, with no model, prompt, or tools, is still a worker:
+    record it with empty ``tools`` and ``instructions``, and with ``transitions`` naming its downstream nodes.
 
     Declared is not observed: a run shows whether the worker actually took part, from the spans the app exports.
     ``name`` is the name the app gives the agent, because that is the name its spans carry.
@@ -583,7 +586,7 @@ class DeclaredWorker(BaseModel):
     prompt_from: list[PromptSource] = Field(default_factory=list)
     # Optional parent worker id (empty or "main" for a direct child of the coordinator).
     parent: str = ""
-    # Optional downstream worker ids this worker delegates or transfers control to.
+    # Optional downstream worker/node ids this worker delegates, routes, or transfers control to.
     transitions: list[str] = Field(default_factory=list)
 
     @model_serializer(mode="wrap")
@@ -635,6 +638,35 @@ class ModelSource(BaseModel):
         return data
 
 
+_VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+class StoreConfiguration(BaseModel):
+    """Where the agent's code takes its connection from, exactly. The platform reads this shape."""
+
+    source: Literal["environment", "file", "provider_field", "system_prompt"]
+    # The exact variable name for `environment`, the path for `file`.
+    ref: str = Field(min_length=1)
+    section: str | None = None
+
+
+def configured_variable(data_store: Any) -> str:
+    """The environment variable a data store's structured `configuration` names, "" when it names none."""
+    configuration = (
+        data_store.get("configuration")
+        if isinstance(data_store, collections.abc.Mapping)
+        else getattr(data_store, "configuration", None)
+    )
+    if isinstance(configuration, StoreConfiguration):
+        configuration = configuration.model_dump()
+    if not isinstance(configuration, collections.abc.Mapping):
+        return ""
+    ref = configuration.get("ref")
+    if configuration.get("source") != "environment" or not isinstance(ref, str):
+        return ""
+    return ref if _VARIABLE_NAME.fullmatch(ref) else ""
+
+
 class DataStore(BaseModel):
     """What the agent's tools read and write, and how to be there instead of it.
 
@@ -659,6 +691,8 @@ class DataStore(BaseModel):
     # connection string. Set it at launch and nothing else matters.
     configured_by: str = ""
     config_key: str = ""
+    # The same seam named exactly, for code to read: `configured_by` stays the prose for people.
+    configuration: StoreConfiguration | None = None
 
     # What the agent expects to find, whether it reads these from config or has them written into
     # its source. A hardcoded host is not an obstacle: a network alias makes that name resolve to
@@ -690,6 +724,14 @@ class DataStore(BaseModel):
     loader_module: str = ""
     # When the loader runs: "start" (once, as the agent starts) or "each_call"; empty when unknown.
     loads: str = ""
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_configuration(self, handler: Any) -> dict[str, Any]:
+        # A store read with no configuration writes the same bytes as before the field existed.
+        data = handler(self)
+        if data.get("configuration") is None:
+            data.pop("configuration", None)
+        return data
 
     def has_seam(self) -> bool:
         """Whether there is any way to point this agent at our store.
@@ -863,8 +905,13 @@ class LocalHttpAuth(BaseModel):
     server_environment: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
     template_variable: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 
+    @property
+    def kept_names(self) -> frozenset[str]:
+        """The two names this credential owns, which nothing else may set."""
+        return frozenset({self.server_environment, self.template_variable})
+
     def reject_collisions(self, names) -> None:
-        if {self.server_environment, self.template_variable} & set(names):
+        if self.kept_names & set(names):
             raise ValueError("runtime_local_auth_name_collision")
 
 
@@ -2571,6 +2618,7 @@ KEPT_AS_WRITTEN = (
     "ModelSource",
     "Reached",
     "DataStore",
+    "StoreConfiguration",
     "Runtime",
     "HttpObservation",
     "ObservationParameter",
@@ -2877,6 +2925,8 @@ def holds_no_business_state(contract: AgentContract) -> bool:
         else {}
     )
     kind = str(store.pop("kind", "")).strip().lower()
+    # Naming the seam exactly adds no state: the answer is the same with or without it.
+    store.pop("configuration", None)
     non_relational = kind in NON_RELATIONAL_STORES
     if kind and not non_relational:
         return False
