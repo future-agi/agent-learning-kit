@@ -220,6 +220,84 @@ def setup_writes(source: str, carried: Collection[str]) -> tuple[str, ...]:
     return tuple(sorted(found))
 
 
+def collections_used(source: str, collections: Collection[str]) -> tuple[str, ...]:
+    """The ``collections`` that setup or ready ``source`` depends on.
+
+    One counts when ``source`` looks it up in ``world.state()`` or writes it (`setup_writes`). When the state is
+    handed on or looked up by a computed key, one named by any string in ``source`` counts. Code that goes through
+    the whole state and looks up nothing by name depends on them all.
+    """
+    if not collections or not source:
+        return ()
+    try:
+        nodes = list(ast.walk(ast.parse(source)))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return ()
+
+    def is_state_call(node: ast.AST | None) -> bool:
+        return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "state"
+
+    bindings = [
+        node for node in nodes if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and is_state_call(node.value)
+    ]
+    aliases = {
+        target.id
+        for node in bindings
+        for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+        if isinstance(target, ast.Name)
+    }
+
+    def is_state(node: ast.AST | None) -> bool:
+        return is_state_call(node) or (
+            isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in aliases
+        )
+
+    named: set[Any] = set()
+    followed: set[ast.AST | None] = {node.value for node in bindings}
+    iterated = False
+    for node in nodes:
+        state: ast.AST | None = None
+        key: ast.AST | None = None
+        if isinstance(node, ast.Subscript):
+            state, key = node.value, node.slice
+        elif isinstance(node, ast.Compare) and isinstance(node.ops[0], (ast.In, ast.NotIn)):
+            state, key = node.comparators[0], node.left
+        elif isinstance(node, (ast.For, ast.comprehension)):
+            state = node.iter
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr == "get" and node.args:
+                state, key = node.func.value, node.args[0]
+            elif node.func.attr in ("items", "keys", "values"):
+                state = node.func.value
+        if isinstance(state, ast.BoolOp):  # world.state() or {}
+            state = state.values[0]
+        if not is_state(state):
+            continue
+        if isinstance(key, ast.Constant):
+            named.add(key.value)
+            followed.add(state)
+        elif key is None:
+            iterated = True
+            followed.add(state)
+    if iterated and not named:
+        return tuple(sorted(collections))
+    if any(is_state(node) and node not in followed for node in nodes):
+        named |= {node.value for node in nodes if isinstance(node, ast.Constant)}
+    return tuple(sorted((named & set(collections)).union(setup_writes(source, collections))))
+
+
+def not_carried_message(names: Sequence[str]) -> str:
+    """Why a scenario that depends on ``names`` cannot pass on a hosted world."""
+    listed = ", ".join(name[:40] for name in names[:10])
+    if len(names) > 10:
+        listed += f" and {len(names) - 10} more"
+    return (
+        f"{NOT_HOSTED}: the scenario uses {listed}, which the agent keeps in its own state and not in the world's "
+        "database. A hosted world holds only the database, so changing the scenario cannot fix this. Load that data "
+        "into database tables, or leave the scenario out."
+    )
+
+
 def is_call_only_check(source: str, *, entry: str = "check") -> bool:
     """Conservatively classify whether check ``source`` reads only tool calls and never world state.
 
