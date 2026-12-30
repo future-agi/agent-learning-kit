@@ -1026,6 +1026,30 @@ def test_shared_non_relational_stores_agree_across_contract_and_source_invariant
     assert review["status"] == "not_applicable"
 
 
+@pytest.mark.parametrize("kind", ["none", "", "in_process", "filesystem", "postgres"])
+def test_a_structured_configuration_does_not_change_whether_a_store_holds_state(
+    kind: str,
+) -> None:
+    def holds_none(**store: object) -> bool:
+        return holds_no_business_state(
+            AgentContract.model_validate(
+                {
+                    "agent": "configuration-only",
+                    "modality": "chat",
+                    "conversational": True,
+                    "tools": [],
+                    "real_use_cases": ["Answer order status questions"],
+                    "data_store": {"kind": kind, **store},
+                }
+            )
+        )
+
+    named = holds_none(configuration={"source": "environment", "ref": "DATA_DIR"})
+
+    assert named == holds_none()
+    assert named == (kind != "postgres")
+
+
 def test_filesystem_store_with_variable_and_base_records_emits_one_line_build_note(
     tmp_path: Path,
 ) -> None:
