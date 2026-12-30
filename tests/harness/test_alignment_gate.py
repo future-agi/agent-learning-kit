@@ -1283,9 +1283,47 @@ def test_v16_live_regression_fixes_notnull_subgoals_pan_dialogue_and_occlusion_p
     )
     conn.commit()
     conn.close()
+    # Also verify real SourceModel schema (table-level primary_key + column has_default) does NOT mark id/created_at required!
+    (ws / "seed").mkdir(parents=True, exist_ok=True)
+    (ws / "seed" / "source-model.json").write_text(
+        json.dumps(
+            {
+                "tables": [
+                    {
+                        "name": "purchase_orders",
+                        "primary_key": ["id"],
+                        "columns": [
+                            {"name": "id", "nullable": False, "identity": True},
+                            {"name": "po_number", "nullable": False},
+                            {"name": "vendor_name", "nullable": False},
+                            {"name": "vendor_gstin", "nullable": False},
+                            {"name": "approved_amount", "nullable": False},
+                            {"name": "status", "nullable": False, "has_default": True},
+                            {"name": "created_at", "nullable": False, "default_expression": "now()"},
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
     schema = mat_mod._discover_hybrid_world_schema(ws)
     req_cols = {t: set(m.get("required_columns") or ()) for t, m in schema.items()}
-    assert {"po_number", "vendor_name", "vendor_gstin", "approved_amount"} <= req_cols["purchase_orders"]
+    assert req_cols["purchase_orders"] == {"po_number", "vendor_name", "vendor_gstin", "approved_amount"}
+    assert mat_mod._classify_hybrid_invoice_intent(
+        name="Cancelled Stamp Hold",
+        key="cancelled-stamp-hold",
+        brief="Thermally faded invoice with CANCELLED stamp.",
+        tags=(),
+        use_case="AP holds",
+    ) == "cancelled_void"
+    assert mat_mod._classify_hybrid_invoice_intent(
+        name="Clean Matched Invoice",
+        key="clean-matched-invoice",
+        brief="Clean matched invoice.",
+        tags=(),
+        use_case="Flag cancelled or void invoices when stamped.",
+    ) == "clean_match"
 
     cand_row = [
         {
@@ -1310,7 +1348,7 @@ def test_v16_live_regression_fixes_notnull_subgoals_pan_dialogue_and_occlusion_p
         graded_gt=graded,
         scenario_key="cancelled-stamp-hold",
         po_number="PO/2025-26/9001",
-        intent="cancelled",
+        intent="cancelled_void",
         table_required_cols=req_cols,
     )
     assert len(cancelled_rows) == 1
@@ -1319,6 +1357,17 @@ def test_v16_live_regression_fixes_notnull_subgoals_pan_dialogue_and_occlusion_p
     assert c_cols["vendor_gstin"] != "27AABCU9603R1ZM"
     assert c_cols["vendor_name"] != "Acme Steel Pvt Ltd"
     assert c_cols["approved_amount"] != 150000.0
+
+    # V17-P1-3: invalid_gstin MUST NOT synthesize a 0.64x-0.79x mismatched PO amount!
+    inv_gstin_rows = mat_mod._sanitize_test_split_auto_hybrid_rows(
+        cand_row,
+        graded_gt=graded,
+        scenario_key="invalid-gstin-hold",
+        po_number="PO/2025-26/9001",
+        intent="invalid_gstin",
+        table_required_cols=req_cols,
+    )
+    assert inv_gstin_rows == []
 
     # Clean post intent where approved_amount is stripped for INV-2: MUST skip incomplete row (zero NOT NULL crash)!
     clean_rows = mat_mod._sanitize_test_split_auto_hybrid_rows(

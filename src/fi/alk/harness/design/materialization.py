@@ -1856,6 +1856,12 @@ def _discover_hybrid_world_schema(workspace: Path) -> dict[str, dict[str, Any]]:
                     continue
                 tname = str(tbl.get("name") or tbl.get("source_name") or "").strip()
                 raw_cols = tbl.get("columns") if isinstance(tbl.get("columns"), list) else []
+                raw_pk = tbl.get("primary_key")
+                pk_cols = {
+                    str(p).strip().lower()
+                    for p in (raw_pk if isinstance(raw_pk, list) else ())
+                    if str(p).strip()
+                }
                 cols = []
                 col_types = {}
                 req_cols: list[str] = []
@@ -1865,11 +1871,15 @@ def _discover_hybrid_world_schema(workspace: Path) -> dict[str, dict[str, Any]]:
                         cols.append(cn)
                         if c.get("logical_type") or c.get("native_type"):
                             col_types[cn] = str(c.get("logical_type") or c.get("native_type"))
-                        if (
-                            c.get("nullable") is False
-                            and c.get("default") is None
-                            and not c.get("primary_key")
-                        ):
+                        has_default = (
+                            c.get("has_default") is True
+                            or c.get("default") is not None
+                            or c.get("default_expression") is not None
+                            or bool(c.get("identity"))
+                            or bool(c.get("generated"))
+                        )
+                        is_pk = bool(c.get("primary_key")) or cn.lower() in pk_cols
+                        if c.get("nullable") is False and not has_default and not is_pk:
                             req_cols.append(cn)
                     elif isinstance(c, str) and c.strip():
                         cols.append(c.strip())
@@ -1957,6 +1967,13 @@ def _classify_hybrid_invoice_intent(
         spaced,
     ):
         return "po_mismatch"
+    primary_spaced = re.sub(
+        r"[_/-]+",
+        " ",
+        " ".join(p for p in (name, key, brief, " ".join(tags)) if p),
+    ).lower()
+    if re.search(r"\b(?:cancelled|canceled|void|voided)\b", primary_spaced):
+        return "cancelled_void"
     return "clean_match"
 
 
@@ -2265,7 +2282,7 @@ def _sanitize_test_split_auto_hybrid_rows(
                     intent=intent,
                     graded_gt=graded_gt,
                 )
-                if intent in ("po_mismatch", "po_underbilling", "cancelled", "void", "invalid_gstin")
+                if intent in ("po_mismatch", "po_underbilling", "cancelled_void")
                 and raw_gt_total is not None
                 else None
             )

@@ -7137,14 +7137,10 @@ def scenario_tools(
             discard_proofs(destination, {proof_key(one) for one in kept})
             kept.clear()
             return _ok(_EMPTIED)
-        key = next(
-            (one.scenario_key for one in kept if one.name == name or one.scenario_key == name),
-            "",
-        )
-        before = len(kept)
-        kept[:] = [one for one in kept if one.name != name and one.scenario_key != name]
-        if len(kept) == before:
+        if held is None:
             return _err(f"no scenario called {name!r}")
+        key = held.scenario_key
+        kept[:] = [one for one in kept if one is not held]
         discard_proofs(destination, {key})
         if not kept:
             return _ok(_EMPTIED)

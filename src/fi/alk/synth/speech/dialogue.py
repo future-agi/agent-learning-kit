@@ -1191,7 +1191,14 @@ def generate_dialogue_script(
     if (
         "spelled_pan" in cats
         or "spoken_email" in cats
-        or (brief and re.search(r"\b(?:pan|email|e-mail)\b", brief, re.IGNORECASE))
+        or (
+            brief
+            and re.search(
+                r"\b(?:pan|permanent\s+account\s+number|email|e-mail)\b",
+                brief,
+                re.IGNORECASE,
+            )
+        )
     ):
         eff_turns = max(eff_turns, 8)
     if eff_turns == 4:
