@@ -35,6 +35,14 @@ def test_a_result_shows_its_verdict_as_passed():
     assert "_passed" not in repr(result)
 
 
+@pytest.mark.parametrize("result", [
+    EvalResult("x", score=0.9), EvalResult("x", score=0.9, passed=False), EvalResult("x", error="stopped"),
+], ids=["derived", "given", "no verdict"])
+def test_a_result_can_be_built_again_from_its_saved_data(result):
+    assert EvalResult(**dataclasses.asdict(result)) == result
+    assert EvalResult(**vars(result)) == result
+
+
 def test_saved_data_follows_a_verdict_that_is_assigned_or_replaced():
     result = EvalResult("x", score=0.9)
     copied = dataclasses.replace(result, passed=False)
