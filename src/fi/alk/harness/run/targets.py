@@ -326,20 +326,12 @@ class RepositoryChatTarget:
                 scheme=scheme,
             )
             await asyncio.to_thread(self._wait_ready, base)
-            if self.interface.kind == "websocket":
-                from fi.simulate.agent.wrappers.websocket import WebSocketAgentWrapper
-
-                wrapper = WebSocketAgentWrapper
-            else:
-                from fi.simulate.agent.wrappers.http import HTTPAgentWrapper
-
-                wrapper = HTTPAgentWrapper
-            from ..chat_transport import create_chat_wrapper
+            from ..chat_transport import create_chat_wrapper, wrapper_type_for
 
             self._wrapper = create_chat_wrapper(
                 self.interface,
                 base,
-                wrapper_type=wrapper,
+                wrapper_type=wrapper_type_for(self.interface),
                 metadata={
                     "target": "submitted_repository_runtime",
                     "scenario": self.scenario_name,

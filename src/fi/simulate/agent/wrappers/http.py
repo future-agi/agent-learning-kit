@@ -7,6 +7,8 @@ import http.cookiejar
 import http.cookies
 import os
 import re
+import socket
+import ssl
 import sys
 import time
 import urllib.error
@@ -330,6 +332,7 @@ class HTTPAgentWrapper(AgentWrapper):
         failure_stage = None
         network_error = False
         timeout_error = False
+        connect_failed = False
         failure_rule_status_path_error = False
         response = AgentResponse(content="")
         self._response_text = ""
@@ -478,6 +481,9 @@ class HTTPAgentWrapper(AgentWrapper):
                     and isinstance(exc.reason, TimeoutError)
                 )
             )
+            # The connection never opened (refused, or the host did not resolve): nothing was
+            # exchanged with the agent.
+            connect_failed = not timeout_error and _never_connected(exc)
             if self.secret_values is not None:
                 filtered_secret_values = (
                     filter_diagnostic_redaction_values(
@@ -568,6 +574,7 @@ class HTTPAgentWrapper(AgentWrapper):
             "failure_stage": failure_stage,
             "network_error": network_error,
             "timeout_error": timeout_error,
+            "connect_failed": connect_failed and not status_code,
             "response_excerpt": sanitize_diagnostic(self._response_text, secrets)
             if error and stage != "tool_events"
             else "",
@@ -3128,6 +3135,27 @@ def _artifact_list(value: Any) -> list[SimulationArtifact]:
         elif isinstance(item, Mapping):
             artifacts.append(SimulationArtifact(**dict(item)))
     return artifacts
+
+
+def _never_connected(exc: BaseException) -> bool:
+    """Whether ``exc`` means the connection to the agent was never opened.
+
+    A failed TLS handshake or certificate check is not that: the agent's host answered.
+    """
+    cause: BaseException | None = exc
+    seen: set[int] = set()
+    while cause is not None and id(cause) not in seen:
+        if isinstance(cause, ssl.SSLError):
+            return False
+        seen.add(id(cause))
+        cause = cause.__cause__
+    if isinstance(exc, httpx.ConnectError):
+        return True
+    if isinstance(exc, urllib.error.URLError) and not isinstance(
+        exc, urllib.error.HTTPError
+    ):
+        exc = exc.reason if isinstance(exc.reason, BaseException) else exc
+    return isinstance(exc, (ConnectionRefusedError, socket.gaierror))
 
 
 def _event_list(value: Any) -> list[SimulationEvent]:
