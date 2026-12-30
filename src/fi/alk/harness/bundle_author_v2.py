@@ -43,6 +43,8 @@ from .actors import (
 from .bundle import BUNDLE_SCHEMA_VERSION, CapabilityProtocol
 from .call_runner import write_worker_limits
 from .callback_http_adapter import (
+    HAYHOOKS_API_METHODS,
+    HAYHOOKS_CHAT_METHODS,
     HAYHOOKS_RUN_METHODS,
     PROBE_PAYLOAD,
     is_stub_hayhooks_method,
@@ -5659,33 +5661,33 @@ def _is_type_checking_guard(test: ast.expr) -> bool:
     return False
 
 
-def _iter_callable_scope_stmts(stmts: Sequence[ast.stmt]) -> Iterator[ast.stmt]:
+def iter_callable_scope_stmts(stmts: Sequence[ast.stmt]) -> Iterator[ast.stmt]:
     """Yield module-scope statements descending into runtime control-flow blocks, never defs/classes."""
     try_star = getattr(ast, "TryStar", ())
     for stmt in stmts:
         yield stmt
         if isinstance(stmt, ast.If):
             if not _is_type_checking_guard(stmt.test):
-                yield from _iter_callable_scope_stmts(stmt.body)
-            yield from _iter_callable_scope_stmts(stmt.orelse)
+                yield from iter_callable_scope_stmts(stmt.body)
+            yield from iter_callable_scope_stmts(stmt.orelse)
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
-            yield from _iter_callable_scope_stmts(stmt.body)
+            yield from iter_callable_scope_stmts(stmt.body)
         elif isinstance(stmt, ast.Try) or (try_star and isinstance(stmt, try_star)):
-            yield from _iter_callable_scope_stmts(stmt.body)
+            yield from iter_callable_scope_stmts(stmt.body)
             for handler in stmt.handlers:
-                yield from _iter_callable_scope_stmts(handler.body)
-            yield from _iter_callable_scope_stmts(stmt.orelse)
-            yield from _iter_callable_scope_stmts(stmt.finalbody)
+                yield from iter_callable_scope_stmts(handler.body)
+            yield from iter_callable_scope_stmts(stmt.orelse)
+            yield from iter_callable_scope_stmts(stmt.finalbody)
 
 
-def _target_names(target: ast.expr) -> Iterator[str]:
+def assigned_names(target: ast.expr) -> Iterator[str]:
     if isinstance(target, ast.Name):
         yield target.id
     elif isinstance(target, (ast.Tuple, ast.List)):
         for elt in target.elts:
-            yield from _target_names(elt)
+            yield from assigned_names(elt)
     elif isinstance(target, ast.Starred):
-        yield from _target_names(target.value)
+        yield from assigned_names(target.value)
 
 
 def _callable_import_roots(run_folder: Path, root: Path) -> list[Path]:
@@ -5730,10 +5732,6 @@ def _callable_import_roots(run_folder: Path, root: Path) -> list[Path]:
     return roots
 
 
-_HAYHOOKS_API_METHODS = frozenset({"run_api", "run_api_async"})
-HAYHOOKS_CHAT_METHODS = frozenset({"run_chat_completion", "run_chat_completion_async"})
-
-
 def _dotted_ast_name(expr: ast.expr) -> str | None:
     if isinstance(expr, ast.Name):
         return expr.id
@@ -5753,7 +5751,7 @@ def _hayhooks_wrapper_mros(
     classes_by_name: dict[str, ast.ClassDef] = {}
     direct_stmts = set(tree.body)
 
-    for stmt in _iter_callable_scope_stmts(tree.body):
+    for stmt in iter_callable_scope_stmts(tree.body):
         is_direct = stmt in direct_stmts
         if isinstance(stmt, ast.Import):
             for alias in stmt.names:
@@ -5804,11 +5802,11 @@ def _hayhooks_wrapper_mros(
                 hayhooks_module_aliases.discard(stmt.name)
             elif isinstance(stmt, ast.Assign):
                 for target in stmt.targets:
-                    for name in _target_names(target):
+                    for name in assigned_names(target):
                         hayhooks_base_aliases.discard(name)
                         hayhooks_module_aliases.discard(name)
             elif isinstance(stmt, ast.AnnAssign):
-                for name in _target_names(stmt.target):
+                for name in assigned_names(stmt.target):
                     hayhooks_base_aliases.discard(name)
                     hayhooks_module_aliases.discard(name)
 
@@ -5865,11 +5863,11 @@ def _find_class_method(
             if isinstance(item, ast.Assign) and any(
                 name == method_name
                 for target in item.targets
-                for name in _target_names(target)
+                for name in assigned_names(target)
             ):
                 return None
             if isinstance(item, ast.AnnAssign) and any(
-                name == method_name for name in _target_names(item.target)
+                name == method_name for name in assigned_names(item.target)
             ):
                 return None
     return None
@@ -5890,11 +5888,11 @@ def _has_class_attr(mro: Sequence[ast.ClassDef | None], attr_name: str) -> bool:
             if isinstance(item, ast.Assign) and any(
                 name == attr_name
                 for target in item.targets
-                for name in _target_names(target)
+                for name in assigned_names(target)
             ):
                 return True
             if isinstance(item, ast.AnnAssign) and any(
-                name == attr_name for name in _target_names(item.target)
+                name == attr_name for name in assigned_names(item.target)
             ):
                 return True
     return False
@@ -5961,7 +5959,7 @@ def _hayhooks_loader_rank(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
     """Where ``fn`` falls in the order the callback adapter tries a wrapper's run methods."""
     tier = _hayhooks_method_tier(fn)
     if tier is None:
-        return 2 if fn.name in _HAYHOOKS_API_METHODS else 4
+        return 2 if fn.name in HAYHOOKS_API_METHODS else 4
     return {"message": 0, "guess": 1, "none": 3}[tier]
 
 
@@ -6025,7 +6023,7 @@ def hayhooks_class_candidates_from_tree(
             for name, fn in run_defs
             if name in HAYHOOKS_CHAT_METHODS and _is_fillable_hayhooks_chat_method(fn)
         ]
-        api_runs = [(name, fn) for name, fn in run_defs if name in _HAYHOOKS_API_METHODS]
+        api_runs = [(name, fn) for name, fn in run_defs if name in HAYHOOKS_API_METHODS]
         target_name, target_fn = (fillable_chats or run_defs)[0]
         target_is_chat = bool(fillable_chats)
         rivals = HAYHOOKS_RUN_METHODS
@@ -6143,7 +6141,7 @@ def verify_callable_entrypoint(
     target_name = attr_parts[0]
     found_non_class = False
     found_classes: list[ast.ClassDef] = []
-    for stmt in _iter_callable_scope_stmts(tree.body):
+    for stmt in iter_callable_scope_stmts(tree.body):
         if isinstance(stmt, ast.ImportFrom) and any(
             alias.name == "*" for alias in stmt.names
         ):
@@ -6164,11 +6162,11 @@ def verify_callable_entrypoint(
             if any(
                 name == target_name
                 for target in stmt.targets
-                for name in _target_names(target)
+                for name in assigned_names(target)
             ):
                 found_non_class = True
         elif isinstance(stmt, ast.AnnAssign):
-            if any(name == target_name for name in _target_names(stmt.target)):
+            if any(name == target_name for name in assigned_names(stmt.target)):
                 found_non_class = True
         elif isinstance(stmt, ast.Import):
             if any(
@@ -6207,11 +6205,11 @@ def verify_callable_entrypoint(
             if isinstance(item, ast.Assign) and any(
                 name == member_name
                 for target in item.targets
-                for name in _target_names(target)
+                for name in assigned_names(target)
             ):
                 return resolved_path, None
             if isinstance(item, ast.AnnAssign) and any(
-                name == member_name for name in _target_names(item.target)
+                name == member_name for name in assigned_names(item.target)
             ):
                 return resolved_path, None
     return (
