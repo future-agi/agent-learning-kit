@@ -1045,6 +1045,36 @@ def test_clickhouse_is_generated_when_contract_declares_it_without_compose(tmp_p
     ].startswith("http://voice_agent@")
 
 
+def test_a_managed_service_is_set_under_the_variable_the_configuration_names(tmp_path):
+    source = tmp_path / "agent"
+    source.mkdir()
+    (source / "Dockerfile").write_text("FROM python:3.12-slim\n")
+    contract = AgentContract(
+        agent="analytics-voice-agent",
+        tools=[ToolSpec(name="chart", args=["metric"])],
+        real_use_cases=["answer a spoken analytics question"],
+        dependencies=[
+            Dependency(name="analytics", kind="datastore", engine="clickhouse")
+        ],
+        data_store=DataStore(
+            kind="clickhouse",
+            configured_by="CLICKHOUSE_URL is legacy; the app reads ANALYTICS_DSN",
+            configuration={"source": "environment", "ref": "ANALYTICS_DSN"},
+            database="voice_analytics",
+            user="voice_agent",
+        ),
+        runtime=Runtime(dockerfile="Dockerfile"),
+    )
+
+    target = _managed_compose(source, tmp_path / "session", contract)
+    assert target is not None
+    environment = json.loads(target.read_text())["services"]["agent-runtime"][
+        "environment"
+    ]
+    assert environment["ANALYTICS_DSN"].startswith("http://voice_agent@")
+    assert "CLICKHOUSE_URL" not in environment
+
+
 def test_missing_custom_tool_service_is_never_generated(tmp_path):
     """Infrastructure can be supplied; absent customer behavior cannot be invented."""
     source = tmp_path / "agent"

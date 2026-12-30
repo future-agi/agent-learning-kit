@@ -61,7 +61,13 @@ from .source_schema.ddl import (
     safe_schema_name,
 )
 from .source_schema.postgres import _logical_scalar
-from .world_roles import SPLIT_DATABASE_SETTINGS, WORLD_DATABASE_PARTS
+from .world_roles import (
+    KIT_SWITCHES,
+    SPLIT_DATABASE_NAMES,
+    SPLIT_DATABASE_SETTINGS,
+    WORLD_DATABASE_PARTS,
+    database_variable_kept,
+)
 from .browser_environment import remote_cua_surface
 from .bundle_v2 import (
     BUNDLE_V2_MANIFEST,
@@ -105,9 +111,12 @@ from .contract import (
     RuntimeConfigFile,
     RuntimeToolService,
     ToolEntry,
+    configured_variable,
     dependency_needs_connection_seam,
     runtime_public_environment,
 )
+from .source_tool_evidence import contract_search_bases, module_attribute_writes, python_module_never_binds
+from .tool_binding import Binding, tool_bindings
 from .framework_servers import (
     NODE_CALLABLE_REFUSAL,
     adk_cli_chat_problem,
@@ -7199,6 +7208,7 @@ def run_bound_script_as_module(
 
 
 DOOR_UNREACHED_SCRIPT = "the agent is started as a script, so the world's door cannot reach the tools it defines"
+DOOR_UNREACHED_FACTORY = "it is created inside a function, so the world's door cannot reach it"
 DOOR_SCRIPT_LAUNCHER = "in_process_door_bootstrap"
 
 
@@ -8037,11 +8047,61 @@ def _start_refusal(
     return f"compose can't tell how {program} starts the agent"
 
 
+def _entry_key(entry: Mapping[str, Any]) -> tuple[str, str, str]:
+    return (str(entry.get("tool") or ""), str(entry.get("module") or ""), str(entry.get("callable") or ""))
+
+
+def _carried_factory_unreached(
+    sealed: Mapping[str, Any],
+    tool_entrypoints: list[dict[str, Any]] | None,
+) -> set[str]:
+    """Sealed factory-created tools that still name the same module and callable on reseal."""
+    prior = {
+        _entry_key(entry)
+        for entry in sealed.get("tool_entrypoints") or []
+        if isinstance(entry, Mapping) and entry.get("door_unreached") == DOOR_UNREACHED_FACTORY
+    }
+    return {
+        str(entry["tool"])
+        for entry in tool_entrypoints or []
+        if isinstance(entry, Mapping) and _entry_key(entry) in prior
+    }
+
+
+def factory_unreached_tools(contract_body: Mapping[str, Any], source: Path | None) -> list[str]:
+    """The tools the source proves are only ever made inside a function, so no import of their module gives the door
+    the object the agent calls. A tool is named only when its module provably never binds the callable's name when it
+    runs: where it may, the door may find that binding by attribute and hold it, whatever a same-named nested ``def``
+    suggests, and the tool is left unmarked as before. The mark is a build-time estimate that errs towards no mark.
+    Empty with no source."""
+    if source is None or not source.is_dir():
+        return []
+    contract = AgentContract.model_validate(contract_body)
+    factory = {
+        name for name, verdict in tool_bindings(contract, source).items() if verdict.code is Binding.FACTORY_CREATED
+    }
+    if not factory:
+        return []
+    bases = contract_search_bases(contract, source)
+    written = module_attribute_writes(source)
+    may_be_held = {
+        entry.tool
+        for entry in contract.tool_entrypoints
+        if entry.tool in factory
+        and not python_module_never_binds(
+            source, bases, entry.module, entry.callable.strip().partition(".")[0], written
+        )
+    }
+    return sorted(factory - may_be_held)
+
+
 def door_unreached_tools(
     processes: Sequence[Any],
     control_service: str,
     tool_entrypoints: list[dict[str, Any]] | None,
     language: str,
+    *,
+    factory: Iterable[str] = (),
 ) -> dict[str, str]:
     """The in-process tools the world's door is bound to but cannot reach, by tool name, with why. Empty when the
     bundle has no door."""
@@ -8050,17 +8110,22 @@ def door_unreached_tools(
     ):
         return {}
     bound = in_process_door_bindings(tool_entrypoints, language)
-    shared = dict.fromkeys(
-        sorted(tools_sharing_a_callable(in_process_callables(tool_entrypoints, language))), DOOR_UNREACHED_SHARED
-    )
+    bound_names = {item["name"] for item in bound}
+    unreached = {
+        **dict.fromkeys(sorted(set(factory) & bound_names), DOOR_UNREACHED_FACTORY),
+        **dict.fromkeys(
+            sorted(tools_sharing_a_callable(in_process_callables(tool_entrypoints, language))),
+            DOOR_UNREACHED_SHARED,
+        ),
+    }
     for process in processes:
         if isinstance(process, SourceProcess) and process.name == control_service:
             scripts = _modules_started_as_scripts(process.run_command, bound)
             return {
-                **shared,
+                **unreached,
                 **{item["name"]: DOOR_UNREACHED_SCRIPT for item in bound if item["module"] in scripts},
             }
-    return shared
+    return unreached
 
 
 def with_door_unreached(
@@ -8781,15 +8846,9 @@ def _agent_scope(
         raise BundleAuthorError(str(exc)) from exc
 
 
-_WORLD_DATABASE, _KIT_SWITCHES = (
-    "{{WORLD_DATABASE_URL}}",
-    {"OPENAI_AGENTS_DISABLE_TRACING", "READ_ACTIONS"},
-)
+_WORLD_DATABASE, _KIT_SWITCHES = ("{{WORLD_DATABASE_URL}}", KIT_SWITCHES)
 _WORLD_DATABASE_PART_TOKENS: tuple[str, str, str, str, str] = tuple(
     f"{{{{{part}}}}}" for part in WORLD_DATABASE_PARTS
-)
-_SPLIT_DATABASE_NAMES: frozenset[str] = frozenset(
-    name for family in SPLIT_DATABASE_SETTINGS for name in family
 )
 
 
@@ -8802,17 +8861,15 @@ def _reading_is_postgres(data_store: Any) -> bool:
 def _reading_database_variable(data_store: Any, kept: set[str]) -> str:
     """The variable the reading names for the agent's own Postgres, "" where there is none or it is not ours to set."""
     store = data_store if isinstance(data_store, dict) else {}
-    name = store.get("configured_by")
+    # The structured configuration names the variable exactly; configured_by counts only as a bare name.
+    name = configured_variable(store) or store.get("configured_by")
     if not _reading_is_postgres(store):
         return ""
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
         return ""
-    if name in _SPLIT_DATABASE_NAMES:
+    if name in SPLIT_DATABASE_NAMES:
         return ""
-    if (
-        controller_name_reserved(name)
-        or name in CONTROLLER_CONNECTION_NAMES | kept | _KIT_SWITCHES
-    ):
+    if database_variable_kept(name, kept):
         logger.warning(
             "plan: %s is not set to the environment's database: the name is kept for another use",
             name,
@@ -8851,9 +8908,9 @@ def _split_database_families(
 def _named_split_families(
     data_store: Any, families: tuple[tuple[str, str, str, str, str], ...]
 ) -> tuple[tuple[str, str, str, str, str], ...]:
-    """Split families explicitly named by the reading's configured_by or password_from."""
+    """Split families explicitly named by the reading's configuration, configured_by or password_from."""
     store = data_store if isinstance(data_store, dict) else {}
-    tokens: set[str] = set()
+    tokens: set[str] = {configured_variable(store)}
     for field in ("configured_by", "password_from"):
         raw = store.get(field)
         if isinstance(raw, str):
@@ -9311,11 +9368,7 @@ def resolve_environment_plan(
             )
         except ValueError as exc:
             raise BundleAuthorError(str(exc)) from exc
-    kept_database_names = (
-        {local_auth.server_environment, local_auth.template_variable}
-        if local_auth
-        else set()
-    )
+    kept_database_names = set(local_auth.kept_names) if local_auth else set()
     database = _reading_database_variable(data_store, kept_database_names)
     provider_connect_only = (
         job.source.kind is SourceKind.PROVIDER
@@ -11999,6 +12052,9 @@ def _author_bundle_v2_impl(
         authoring=authoring_root,
     )
     if contract_body:
+        # Only a plan with the door has anything to mark: the source is not read for a build without one.
+        has_door = any(process.name == WORLD_DOOR_PROCESS for process in plan.processes)
+        factory_tools = factory_unreached_tools(contract_body, source_root) if has_door else []
         contract_body = with_door_unreached(
             contract_body,
             door_unreached_tools(
@@ -12009,6 +12065,7 @@ def _author_bundle_v2_impl(
                     (runtime if isinstance(runtime, dict) else {}).get("language")
                     or "python"
                 ),
+                factory=factory_tools,
             ),
         )
     provided_environment = {
@@ -12863,7 +12920,11 @@ def _carry_contract(
     body = with_door_unreached(
         body,
         door_unreached_tools(
-            door_bound, control_service, body.get("tool_entrypoints"), language
+            door_bound,
+            control_service,
+            body.get("tool_entrypoints"),
+            language,
+            factory=_carried_factory_unreached(sealed, body.get("tool_entrypoints")),
         ),
     )
     sealed_path.write_text(

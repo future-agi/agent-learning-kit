@@ -4,11 +4,19 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
-- Chat endpoint runs (`fi.alk.harness.http_chat_call_runner`): a failed HTTP or SSE call reports the endpoint's
-  status and answer, with its saved key redacted, instead of `<diagnostic omitted: credential context unavailable>`.
-- Retell chat runs (`fi.alk.harness.retell_chat_call_runner`): a finished chat reports the cost Retell billed for it.
-- LiveKit voice runs (`fi.simulate.simulation.engines.livekit`): the caller's background sound stops before the room is
-  deleted, so a passing call no longer waits five seconds and logs a cleanup error.
+- Preserve omitted router entry nodes and clean worker prompt concatenations
+  (`fi.alk.providers.agent`, `fi.alk.harness.prompt_text`, `fi.alk.harness.tools`,
+  `fi.alk.harness.contract`): when a multi-worker contract has multiple source workers with
+  declared edges, no spanning root, and no coordinator prompt or tools, `_worker_units` now
+  synthesizes a `main` router transitioning to the entry workers while keeping existing
+  `behaviour` and `setup_hash` identical for all other topologies. Dynamic prompt evaluation
+  (uniform `[Dynamic: ...]` call placeholders, `join()`, multiline concatenation parsing, and
+  shared budgeted binding resolution) applies only to worker prompts copied from source
+  (`worker.prompt_from`) whose text could not already be read by prior prompt cleaning; only
+  those prompts re-hash on the next read, while plain literals, triple-quoted strings,
+  parenthesised literals, plain text files, YAML values, reader-written
+  `worker.instructions`, and all main prompts keep identical saved text, behaviour text, and
+  `setup_hash`.
 - Callback adapter regression fixes and round follow-ups (`fi.alk.harness.callback_http_adapter`,
   `fi.alk.harness.call_runner`, `fi.alk.harness.subprocess_http_adapter`, `fi.alk.harness.world.tools`,
   `fi.alk.harness.build`, `fi.alk.harness.node_hook_programs`, `fi.alk.harness.process_runtime`,
@@ -117,6 +125,11 @@ All notable release changes for Agent Learning Kit are tracked here.
   `make_rollout_func` carries `alk_truncated`, one entry per row (`"max_completion_length"`,
   `"max_tool_calling_iterations"` or `None`), kept on `GRPOTrainer.last_rollout` and passed to reward
   functions; one warning per batch for each kind of cut-off. Grading is unchanged.
+- Chat endpoint runs (`fi.alk.harness.http_chat_call_runner`): a failed HTTP or SSE call reports the endpoint's
+  status and answer, with its saved key redacted, instead of `<diagnostic omitted: credential context unavailable>`.
+- Retell chat runs (`fi.alk.harness.retell_chat_call_runner`): a finished chat reports the cost Retell billed for it.
+- LiveKit voice runs (`fi.simulate.simulation.engines.livekit`): the caller's background sound stops before the room is
+  deleted, so a passing call no longer waits five seconds and logs a cleanup error.
 - Node tool-trace ESM hook and TypeScript runner repair (`fi.alk.harness.process_runtime`,
   `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.runtime_repair`, `fi.alk.harness.static_env_runtime`):
   the Node ESM tool-trace loader now lives in `tool_trace_node_esm.mjs` and shares `familyForSpecifier` with
