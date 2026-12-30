@@ -902,8 +902,13 @@ class LocalHttpAuth(BaseModel):
     server_environment: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
     template_variable: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 
+    @property
+    def kept_names(self) -> frozenset[str]:
+        """The two names this credential owns, which nothing else may set."""
+        return frozenset({self.server_environment, self.template_variable})
+
     def reject_collisions(self, names) -> None:
-        if {self.server_environment, self.template_variable} & set(names):
+        if self.kept_names & set(names):
             raise ValueError("runtime_local_auth_name_collision")
 
 

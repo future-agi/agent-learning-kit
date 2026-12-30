@@ -9310,11 +9310,7 @@ def resolve_environment_plan(
             )
         except ValueError as exc:
             raise BundleAuthorError(str(exc)) from exc
-    kept_database_names = (
-        {local_auth.server_environment, local_auth.template_variable}
-        if local_auth
-        else set()
-    )
+    kept_database_names = set(local_auth.kept_names) if local_auth else set()
     database = _reading_database_variable(data_store, kept_database_names)
     provider_connect_only = (
         job.source.kind is SourceKind.PROVIDER

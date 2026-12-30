@@ -1034,6 +1034,62 @@ def test_every_lane_refuses_a_kept_or_split_name_the_configuration_gives(
     assert ref not in lanes["names"]
 
 
+_LOGIN = {"server_environment": "SERVER_KEY", "template_variable": "CALLER_KEY"}
+
+
+@pytest.mark.parametrize("ref", sorted(_LOGIN.values()))
+# APP_DSN is a bare name that is not the managed lane's default, so a fallback to it would show.
+@pytest.mark.parametrize("configured_by", ["", "APP_DSN"])
+def test_every_lane_refuses_a_local_login_name_the_configuration_gives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ref: str, configured_by: str
+) -> None:
+    monkeypatch.delenv("ALK_RUNTIME_CONFIGURATION_NAMES", raising=False)
+    store = _named("environment", ref, configured_by=configured_by)
+    interface = {
+        **authoring._NATIVE_HTTP_RUNTIME["interface"],
+        "local_auth": _LOGIN,
+        "headers_template": {"Authorization": "Bearer {{CALLER_KEY}}"},
+    }
+    runtime = _native_runtime(interface=interface)
+    source = _native_source(tmp_path)
+    contract = AgentContract(
+        agent="lanes",
+        tools=[ToolSpec(name="look_up", args=["order"])],
+        real_use_cases=["answer an order question"],
+        data_store=DataStore.model_validate(store),
+        runtime=Runtime.model_validate(runtime),
+    )
+    managed_source = tmp_path / "managed-source"
+    managed_source.mkdir()
+    (managed_source / "Dockerfile").write_text("FROM python:3.12-slim\n", encoding="utf-8")
+    managed = provision._managed_compose(
+        managed_source,
+        tmp_path / "managed-session",
+        contract.model_copy(
+            update={"runtime": Runtime(dockerfile="Dockerfile", interface=contract.runtime.interface)}
+        ),
+    )
+    assert managed is not None
+    environment = json.loads(managed.read_text(encoding="utf-8"))["services"]["agent-runtime"][
+        "environment"
+    ]
+    files = contract.model_copy(
+        update={
+            "tools": [],
+            "data_store": DataStore.model_validate({**store, "kind": "filesystem"}),
+            "base_environment": {"orders": [{"id": "ORD-1"}]},
+        }
+    )
+    note = ignored_filesystem_base_data(files)
+
+    # The build sets nothing for the login's name, exactly as with no store at all.
+    assert _body(_plan(source, runtime, data_store=store)) == _body(_plan(source, runtime))
+    assert ref not in live._declared_env_vars({"data_store": store, "runtime": runtime})
+    assert not environment.get(ref, "").startswith("postgresql://")
+    assert ref not in provision._contract_runtime_configuration_names(contract)
+    assert (note[0] if note else "") != ref
+
+
 @pytest.mark.parametrize(
     "store",
     [

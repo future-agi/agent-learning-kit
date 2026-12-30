@@ -56,6 +56,7 @@ from ..world_door import PINNED_SEARCH_PATH
 from ..world_roles import (
     PG_CATALOG_PLANTS,
     configuration_variable,
+    local_auth_names,
     seed_escalation_queries,
 )
 from .postgres import inspect_postgres
@@ -304,7 +305,11 @@ def _declared_env_vars(contract: Mapping[str, Any] | None) -> list[str]:
     if isinstance(data_store, Mapping):
         for key in ("configured_by", "password_from"):
             val = str(data_store.get(key) or "").strip()
-            named = configuration_variable(data_store) if key == "configured_by" else None
+            named = (
+                configuration_variable(data_store, local_auth_names(contract))
+                if key == "configured_by"
+                else None
+            )
             if named is not None:
                 val = named
             if _ENV_NAME_RE.fullmatch(val):
