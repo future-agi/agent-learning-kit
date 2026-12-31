@@ -257,9 +257,30 @@ def _delay(answer: dict[str, Any]) -> float:
         return 0.0
 
 
+def _exc_sqlstate(exc: BaseException) -> str:
+    """5-char PostgreSQL SQLSTATE from a driver exception, never message text."""
+    diag = getattr(exc, "diag", None)
+    for raw in (
+        getattr(exc, "sqlstate", None),
+        getattr(exc, "pgcode", None),
+        getattr(diag, "sqlstate", None) if diag is not None else None,
+        exc.args[0].get("C") if exc.args and isinstance(exc.args[0], dict) else None,
+    ):
+        if isinstance(raw, str) and len(raw.strip()) == 5:
+            return raw.strip().upper()
+    return ""
+
+
+def _end_error_payload(call_id: str, exc: BaseException) -> dict[str, Any]:
+    payload: dict[str, Any] = {"id": call_id, "ok": False, "error": repr(exc)}
+    if code := _exc_sqlstate(exc):
+        payload["sqlstate"] = code
+    return payload
+
+
 def _report_in_background(call_id: str, exc: BaseException) -> None:
     threading.Thread(
-        target=_post, args=("/end", {"id": call_id, "ok": False, "error": repr(exc)}), daemon=True
+        target=_post, args=("/end", _end_error_payload(call_id, exc)), daemon=True
     ).start()
 
 
@@ -416,7 +437,7 @@ def door(tool: str) -> Any:
                     result = await function(*args, **kwargs)
                 except Exception as exc:
                     if call_id:
-                        await asyncio.to_thread(_post, "/end", {"id": call_id, "ok": False, "error": repr(exc)})
+                        await asyncio.to_thread(_post, "/end", _end_error_payload(call_id, exc))
                     raise
                 except BaseException as exc:
                     # Cancelled (or interrupted): told without awaiting, or the door waits out the call for minutes.
@@ -446,7 +467,7 @@ def door(tool: str) -> Any:
                 result = function(*args, **kwargs)
             except BaseException as exc:
                 if call_id:
-                    _post("/end", {"id": call_id, "ok": False, "error": repr(exc)})
+                    _post("/end", _end_error_payload(call_id, exc))
                 raise
             if call_id:
                 answer = _post("/end", {"id": call_id, "ok": True, "result": result})

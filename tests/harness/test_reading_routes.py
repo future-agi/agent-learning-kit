@@ -907,3 +907,45 @@ def test_a_declared_livekit_agent_name_alone_is_not_the_hook():
     named = Process(environment={"LIVEKIT_AGENT_NAME": "x"})
     assert not bundle_author_v2._observed_by_frameworks([named])
     assert bound([one()], watch_unreachable=not bundle_author_v2._observed_by_frameworks([named]))
+
+
+def test_source_tool_trace_bindings_omits_tools_sharing_a_callable():
+    entries = [
+        {"tool": "describe_schema", "mode": "import", "module": "agent.graph", "callable": "make_db_tools"},
+        {"tool": "run_sql", "mode": "import", "module": "agent.graph", "callable": "make_db_tools"},
+        {"tool": "slack_post_message", "mode": "import", "module": "agent.slack", "callable": "post_message"},
+    ]
+    assert bound(entries) == [
+        {"name": "slack_post_message", "module": "agent.slack", "callable": "post_message"},
+    ]
+
+    unreachable_shared = [
+        {"tool": "describe_schema", "mode": "unreachable", "module": "agent.graph", "callable": "make_db_tools"},
+        {"tool": "run_sql", "mode": "unreachable", "module": "agent.graph", "callable": "make_db_tools"},
+        {"tool": "slack_post_message", "mode": "unreachable", "module": "agent.slack", "callable": "post_message"},
+    ]
+    assert bound(unreachable_shared) == [
+        {
+            "name": "slack_post_message",
+            "module": "agent.slack",
+            "callable": "post_message",
+            "qualname": "post_message",
+        },
+    ]
+
+
+def test_source_tool_trace_environment_omits_tools_sharing_a_callable(tmp_path):
+    runtime = bundle_author_v2.Runtime(language="python", execution="native", command=["python", "agent.py"])
+    entries = [
+        {"tool": "describe_schema", "mode": "import", "module": "agent.graph", "callable": "make_db_tools"},
+        {"tool": "run_sql", "mode": "import", "module": "agent.graph", "callable": "make_db_tools"},
+        {"tool": "slack_post_message", "mode": "construct", "module": "agent.slack", "callable": "post_message"},
+    ]
+    env = bundle_author_v2._source_tool_trace_environment(tmp_path, runtime, entries)
+    assert json.loads(env["ALK_TOOL_TRACE_BINDINGS"]) == [
+        {"name": "slack_post_message", "module": "agent.slack", "callable": "post_message"},
+    ]
+
+    only_shared = entries[:2]
+    env_only_shared = bundle_author_v2._source_tool_trace_environment(tmp_path, runtime, only_shared)
+    assert "ALK_TOOL_TRACE_BINDINGS" not in env_only_shared

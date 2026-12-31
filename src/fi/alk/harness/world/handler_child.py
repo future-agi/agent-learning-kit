@@ -983,6 +983,7 @@ def answered(calls: Sequence[Any], name: str, **arguments: Any) -> list[Any]:
         call
         for call in calls
         if call.name == name
+        and not getattr(call, "db_error", False)
         and (getattr(call, "ok", False) is True or getattr(call, "refusal_code", "") == "world_rule")
         and _with(call, arguments)
     ]
@@ -995,6 +996,7 @@ def succeeded(calls: Sequence[Any], name: str, **arguments: Any) -> list[Any]:
         call
         for call in calls
         if call.name == name
+        and not getattr(call, "db_error", False)
         and getattr(call, "ok", False) is True
         and not getattr(call, "refused", False)
         and _with(call, arguments)
