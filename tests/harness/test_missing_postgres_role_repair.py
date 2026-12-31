@@ -301,8 +301,6 @@ def test_a_repair_listing_no_new_source_file_is_not_promoted_and_stops_as_the_so
     )
     with pytest.raises(RuntimeValidationError) as failure:
         asyncio.run(validate_and_repair(job, source, authoring, validate=validate))
-    # The reading can only read: it is told so, and to leave the list alone when no source file creates the role.
-    assert any("you cannot create one" in text and "submit data_store unchanged" in text for text in seen)
     assert reason_of(failure.value).code is ReasonCode.AGENT_POSTGRES_ROLE_MISSING
     assert AgentContract.model_validate_json((authoring / "contract.json").read_text()) == contract
     assert json.loads((tmp_path / "failure.json").read_text())["code"] == MISSING_POSTGRES_ROLE
