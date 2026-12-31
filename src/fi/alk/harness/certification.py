@@ -231,6 +231,9 @@ def requires_chat_ingress(job, bundle_dir: Path) -> bool:
         and job.agent.mode is ProviderExecutionMode.CONNECT_ONLY
     ):
         return False
+    if job.source.kind is SourceKind.WEBSITE:
+        # The environment of a website has no agent of its own to answer a chat turn.
+        return False
     try:
         contract = AgentContract.model_validate_json(
             (bundle_dir / "contract.json").read_text(encoding="utf-8")

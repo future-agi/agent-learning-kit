@@ -822,6 +822,35 @@ def test_remote_cua_ignores_json_runtime_language(tmp_path):
     assert plan.control_service is None
 
 
+def test_website_job_is_packaged_without_an_agent_process(tmp_path):
+    """A website has no source: an empty folder is not a repository without an agent.py."""
+    from fi.alk.harness.bundle_v2 import WEBSITE_PACKAGING
+
+    source = tmp_path / "source"
+    source.mkdir()
+    website = HarnessJob.model_validate(
+        {
+            "job_id": "job-website",
+            "run_id": "run-website",
+            "execution": "hosted",
+            "source": {
+                "kind": "website",
+                "website": {"url": "https://shop.example.com/", "authorization_attested": True},
+            },
+            "agent": {"connector": "auto"},
+            "scenario_count": 1,
+            "runtime": {"isolation": "dedicated_vm"},
+        }
+    )
+    plan = resolve_environment_plan(source, website, contract_modality="chat")
+    assert plan.packaging == WEBSITE_PACKAGING
+    assert plan.control_service is None
+    assert [process.name for process in plan.processes] == ["world-db"]
+
+    with pytest.raises(BundleAuthorError, match="component_ambiguous"):
+        resolve_environment_plan(source, _job(connector="auto"), contract_modality="chat")
+
+
 def test_non_connect_only_provider_and_repo_still_reject_json_runtime_language(
     tmp_path,
 ):

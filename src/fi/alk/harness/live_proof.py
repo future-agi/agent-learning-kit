@@ -42,6 +42,7 @@ from .prove import (
     excused_by_assumed_steps,
     executes,
     inconclusive_on_assumed,
+    leave_surface_actions_unrun,
     play_reference_step,
     recordable_tools,
     record_unrun_step,
@@ -190,6 +191,8 @@ def _play(
     )
     if acting is not None and with_solution:
         acting.act_on(None)
+    if authoring is not None:
+        leave_surface_actions_unrun(world, steps, authoring)
     refused = []
     for step in steps:
         tool = str(step.tool)

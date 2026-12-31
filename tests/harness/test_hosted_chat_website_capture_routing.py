@@ -4,20 +4,41 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Awaitable, Callable, Iterator
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from starlette.testclient import TestClient
+from test_cli_website_source import _materialized_blueprint
 
-from fi.alk.harness import browser_environment
+from fi.alk.harness import browser_environment, cli
 from fi.alk.harness import hosted_chat_entrypoint as hce
+from fi.alk.harness.bindings import BoundResult
+from fi.alk.harness.cua_certification import CertificationCheckResult
 from fi.alk.harness.failure_file import FAILURE_FILE
 from fi.alk.harness.hosted_chat_entrypoint import HostedChatRuntime
 from fi.alk.harness.job import SourceKind
+from fi.alk.harness.releases import ORIGINAL_HOST_HEADER, SITE_KEY_HEADER
+from fi.alk.harness.session import Stage
+from fi.alk.harness.site_server import build_app
 from fi.alk.harness.url_gym import pipeline as url_gym_pipeline
-from fi.alk.harness.url_gym.blueprint import CaptureFailureCode, CaptureFailureError
+from fi.alk.harness.url_gym.blueprint import (
+    CaptureFailureCode,
+    CaptureFailureError,
+    MutationProbe,
+)
+from fi.alk.harness.url_gym.clone_integrity import (
+    CloneIntegrityContext,
+    check_clone_integrity,
+)
+from fi.alk.harness.url_gym.replay_archive import ReplayArchive
+from fi.alk.harness.world.snapshot import read_manifest, restore
+from fi.alk.harness.world.snapshot import saved as world_saved
+from fi.alk.harness.world.tools import WORLD_SERVER
 
 
 def _make_runtime(tmp_path: Path, job: dict) -> HostedChatRuntime:
@@ -236,3 +257,255 @@ def test_run_website_capture_failure_writes_failure_file_emits_message_and_stops
     assert call_args.args[0] == "assistant_message"
     assert call_args.kwargs["stage"] == "capturing_site"
     assert call_args.kwargs["payload"]["error"] == "website_capture_failed"
+
+
+class _ServedWorld:
+    """The builder's saved world behind the interface the site server calls."""
+
+    database_url = ""
+
+    def __init__(self, world: Any) -> None:
+        self.built = world
+        self.handlers = world.handlers
+
+    def call(self, tool: str, arguments: dict[str, Any]) -> BoundResult:
+        call = self.built.call(tool, arguments)
+        return BoundResult("ok" if call.ok else "fault", "", call.result, call.error)
+
+    def close(self) -> None:
+        self.built.close()
+
+
+def _clone_integrity(workspace: Path) -> CertificationCheckResult:
+    job = json.loads((workspace / "job.json").read_text(encoding="utf-8"))
+    metadata = job["metadata"]["url_gym"]
+    return check_clone_integrity(
+        CloneIntegrityContext(
+            bundle_root=workspace,
+            track=metadata["track"],
+            metadata=metadata,
+            reference_renders=[
+                {
+                    "url": "https://docs.example.com/start",
+                    "console_errors": [],
+                    "page_errors": [],
+                    "csp_violations": [],
+                    "api_requests": 1,
+                    "reference_dhash": "0f0f0f0f0f0f0f0f",
+                    "actual_dhash": "0f0f0f0f0f0f0f0f",
+                    "reference_ax_tree": [{"role": "heading", "name": "Docs"}],
+                    "actual_ax_tree": [{"role": "heading", "name": "Docs"}],
+                }
+            ],
+        )
+    )
+
+
+async def _capture_site_with_one_write(_website, destination: Path, _job, **_kwargs):
+    capture_dir = destination / "url-gym-capture"
+    write = MutationProbe(
+        method="POST",
+        url="https://docs.example.com/api/cart",
+        origin="https://docs.example.com",
+        path="/api/cart",
+    )
+    return _materialized_blueprint(capture_dir, mutations=(write,)), capture_dir
+
+
+_CART_ITEMS_READ = {"method": "GET", "path_template": "/api/cart/items", "tool": "add_to_cart"}
+_CART_WRITE = {
+    "method": "POST",
+    "path_template": "/api/cart",
+    "tool": "add_to_cart",
+    "args": {"sku": {"kind": "json", "ref": "sku"}},
+    "status_ok": 201,
+}
+
+
+async def _call(stage: Stage, tool: str, /, **arguments: Any) -> dict[str, Any]:
+    tools = {one.name: one.handler for one in stage.spec.servers[WORLD_SERVER].tools}
+    return await tools[tool](arguments)
+
+
+async def _use(stage: Stage, tool: str, /, **arguments: Any) -> None:
+    reply = await _call(stage, tool, **arguments)
+    assert not reply.get("is_error"), reply
+
+
+async def _build_all_but_the_write_route(stage: Stage) -> None:
+    use = partial(_use, stage)
+    await use(
+        "create_schema",
+        sql="CREATE TABLE cart_items (id INTEGER PRIMARY KEY, sku TEXT NOT NULL)",
+    )
+    await use(
+        "write_site_handler",
+        name="add_to_cart",
+        parameters={"sku": {"type": "string"}},
+        code=(
+            "def handle(args, db):\n"
+            "    last = db.one('SELECT max(id) AS id FROM cart_items')\n"
+            "    db.execute('INSERT INTO cart_items (id, sku) VALUES (?, ?)',"
+            " ((last['id'] or 0) + 1, args['sku']))\n"
+            "    return {'sku': args['sku']}\n"
+        ),
+    )
+    await use(
+        "write_simulator_prompt",
+        prompt="You are {{ persona }}. Your task: {{ instruction }}. " + "Stay in character. " * 20,
+    )
+    await use(
+        "add_world_check",
+        name="cart_starts_empty",
+        code=(
+            "def check(world):\n"
+            "    return 'cart_items is missing' if 'cart_items' not in world.state() else None\n"
+        ),
+    )
+    await use(
+        "add_sub_goal",
+        name="item_added",
+        what="The requested item is in the cart.",
+        check=(
+            "def check(world, calls):\n"
+            "    return None if world.state().get('cart_items') else 'the cart is empty'\n"
+        ),
+    )
+    await use("save_site")
+
+
+async def _expect_save_world_asks_for_the_write_route(stage: Stage, workspace: Path) -> None:
+    refused = await _call(stage, "save_world")
+    assert refused.get("is_error"), refused
+    message = refused["content"][0]["text"]
+    assert "POST /api/cart" in message
+    assert "save_route_aliases" in message
+    assert not world_saved(workspace)
+    unfinished = _clone_integrity(workspace)
+    assert unfinished.evidence["failed_sub_checks"] == ["route_aliases_and_overlay"]
+
+
+async def _build_with_a_script(stage: Stage, workspace: Path) -> None:
+    """The tool calls the opened stage asks its model for, in order."""
+    assert "URL-to-Gym Hybrid Overlay World" in stage.spec.system_prompt
+    assert "Existing external provider runtime" not in stage.spec.system_prompt
+    await _build_all_but_the_write_route(stage)
+    await _expect_save_world_asks_for_the_write_route(stage, workspace)
+
+    await _use(stage, "save_route_aliases", routes=[_CART_ITEMS_READ])
+    await _use(stage, "save_site")
+    await _expect_save_world_asks_for_the_write_route(stage, workspace)
+
+    await _use(stage, "save_route_aliases", routes=[_CART_WRITE])
+    await _use(stage, "save_site")
+    finished = _clone_integrity(workspace)
+    assert finished.passed, finished.to_dict()
+    await _use(stage, "save_world")
+
+
+async def _stop_without_a_write_route(stage: Stage, workspace: Path) -> None:
+    await _build_all_but_the_write_route(stage)
+    await _expect_save_world_asks_for_the_write_route(stage, workspace)
+
+
+def _build_in_conversation(runtime: HostedChatRuntime) -> None:
+    outcome = asyncio.run(runtime._run_website_capture())
+    stage = runtime._open_for_building(outcome["contract"])
+    asyncio.run(_build_with_a_script(stage, runtime.workspace))
+
+
+def _run_unattended(
+    runtime: HostedChatRuntime, script: Callable[[Stage, Path], Awaitable[None]]
+) -> int:
+    async def converse(stage, _opening, **_kwargs):
+        await script(stage, runtime.workspace)
+
+    args = SimpleNamespace(
+        path=None,
+        out=str(runtime.workspace),
+        name="docs-site",
+        kind="website",
+        count=1,
+        model=None,
+        authoring_only=True,
+        job=runtime._website_job_spec(),
+        runtime_readiness=None,
+    )
+    with (
+        patch.object(cli, "_converse", side_effect=converse),
+        patch.object(cli, "_scenarios", new=AsyncMock(return_value=0)),
+        patch.object(cli, "load_written", return_value=[object()]),
+    ):
+        return asyncio.run(cli._auto(args))
+
+
+def _build_unattended(runtime: HostedChatRuntime) -> None:
+    assert _run_unattended(runtime, _build_with_a_script) == 0
+
+
+@pytest.fixture
+def one_write_runtime(tmp_path: Path) -> Iterator[HostedChatRuntime]:
+    """A website job whose capture finds one ``POST``; only the remote browser is replaced."""
+    runtime = _make_runtime(tmp_path, _website_job("https://docs.example.com/start"))
+    runtime._hosted_prompt = lambda: ""
+    with patch.object(
+        url_gym_pipeline, "capture_website", side_effect=_capture_site_with_one_write
+    ):
+        yield runtime
+
+
+def test_unattended_build_fails_when_the_builder_adds_no_write_route(
+    one_write_runtime: HostedChatRuntime,
+) -> None:
+    assert _run_unattended(one_write_runtime, _stop_without_a_write_route) == 1
+    assert not world_saved(one_write_runtime.workspace)
+
+
+def test_hybrid_site_without_writes_is_saved_without_a_write_route(
+    one_write_runtime: HostedChatRuntime,
+) -> None:
+    contract = asyncio.run(one_write_runtime._run_website_capture())["contract"]
+    contract.base_environment["url_gym"]["mutation_endpoints"] = []
+    stage = one_write_runtime._open_for_building(contract)
+
+    async def build() -> None:
+        await _build_all_but_the_write_route(stage)
+        await _use(stage, "save_world")
+
+    asyncio.run(build())
+    assert world_saved(one_write_runtime.workspace)
+
+
+@pytest.mark.parametrize("build", [_build_in_conversation, _build_unattended])
+def test_site_with_one_write_is_built_by_adding_a_write_overlay(
+    one_write_runtime: HostedChatRuntime, build: Callable[[HostedChatRuntime], None]
+) -> None:
+    """Every step from capture to serving is real except the remote browser and the model."""
+    runtime = one_write_runtime
+    build(runtime)
+
+    # Scenario authoring drops every reference solution of an external runtime.
+    assert read_manifest(runtime.workspace)["external_runtime"] is False
+    world = restore(runtime.workspace)
+    misses: list[dict[str, Any]] = []
+    with ReplayArchive.open(runtime.workspace / "replay") as archive:
+        app = build_app(
+            _ServedWorld(world),  # type: ignore[arg-type]
+            site_dir=runtime.workspace / "site",
+            site_key="site-key",
+            on_direct_access=lambda *_: None,
+            replay=archive,
+            replay_cursors={},
+            on_replay_miss=misses.append,
+        )
+        headers = {SITE_KEY_HEADER: "site-key", ORIGINAL_HOST_HEADER: "docs.example.com"}
+        with TestClient(app) as client:
+            page = client.get("/start", headers=headers)
+            added = client.post("/api/cart", headers=headers, json={"sku": "SKU-1"})
+            cart = world.state()["cart_items"]
+
+    assert page.status_code == 200
+    assert "Docs" in page.text
+    assert (added.status_code, added.json()) == (201, {"sku": "SKU-1"})
+    assert [row["sku"] for row in cart] == ["SKU-1"]
+    assert misses == []

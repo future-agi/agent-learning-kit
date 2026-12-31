@@ -30,12 +30,20 @@ from .session import Stage
 from .world.snapshot import saved as world_saved
 from .world.tools import (
     WORLD_SERVER,
+    _is_replay_site,
     _requires_simulated_site,
+    _website_track,
     ignored_filesystem_base_data_note,
     world_tools,
 )
 
 SKILL = "build-environment"
+
+# A site handler is written and tried on SQLite, which numbers rows by itself, and runs on PostgreSQL.
+_OWN_ROW_IDS = (
+    "A handler gives every row it inserts its own key, for example the highest id plus one: the "
+    "database the finished environment runs on does not number rows by itself."
+)
 
 
 def uses_native_runtime(contract: AgentContract, source_root: str) -> bool:
@@ -381,7 +389,7 @@ def open_stage(
             "observable conversation and provider tool events. The real calls, not a local "
             "stand-in, exercise the provider tools."
         )
-    elif deferred_runtime:
+    elif deferred_runtime and not _website_track(contract):
         environment_note = (
             "\n\n## Runtime deferred to hosted execution\n\n"
             "The submitted repository processes and declared services will be built, started "
@@ -410,7 +418,17 @@ def open_stage(
             for site in contract.surface.sites
         )
     )
-    if has_simulated_site:
+    if _is_replay_site(contract):
+        environment_note += (
+            "\n\n## URL-to-Gym Replay World\n\n"
+            "This environment serves the captured site from `replay/` as it is, and the site is "
+            "already built. It has no backend, so keep the world empty: do not create tables, "
+            "seed records or write site handlers. Do not call scaffold_site, write_site_file or "
+            "build_site_bundle, because they replace the captured site. Use `inspect_blueprint` "
+            "(`summary`, `states`, `flows`) to see the captured pages, write the simulator prompt "
+            "and the sub-goals, then call `save_site` and `save_world`."
+        )
+    elif has_simulated_site and _website_track(contract) != "hybrid":
         environment_note += (
             "\n\nThis browser agent targets a simulated site declared in contract.surface.sites. "
             "Create realistic domain database tables with create_schema and seed varied baseline "
@@ -424,11 +442,22 @@ def open_stage(
             'body and returns {"ok": true, "result": <handler_dict>} (always unwrap data.result, '
             "never use GET /api/<tool>). Call save_site before save_world."
         )
+    if _website_track(contract) == "clone":
+        environment_note += (
+            "\n\n## URL-to-Gym Clone World\n\n"
+            "This environment is a rebuilt copy of a captured website. Read the captured pages with "
+            "`inspect_blueprint` (`summary`, `states`, `flows`, `endpoints`, `mutations`) and write "
+            "each captured route as its own page with write_site_file (`/products` is "
+            "`products/index.html`), with the headings, links, buttons and layout of the capture: the "
+            "finished environment is compared with the captured pages. " + _OWN_ROW_IDS
+        )
     if _is_hybrid_overlay_world(contract, destination):
         environment_note += (
             "\n\n## URL-to-Gym Hybrid Overlay World\n\n"
             "This environment serves the captured site from `replay/` with a Postgres-backed "
-            "write overlay for mutating routes and read-after-write GET routes. Follow these steps:\n"
+            "write overlay for mutating routes and read-after-write GET routes. The site is already "
+            "built: do not call scaffold_site, write_site_file or build_site_bundle, because they "
+            "replace the captured site. Follow these steps:\n"
             "1. Use `inspect_blueprint` (`summary`, `endpoints`, `mutations`, `exchanges`, `flows`) "
             "to inspect captured mutation endpoints, `overlay_reads`, and exact captured JSON "
             "response shapes without guessing.\n"
@@ -437,7 +466,9 @@ def open_stage(
             "and prices match the replayed UI.\n"
             "3. Call `write_site_handler` for every mutation endpoint AND every `overlay_reads` "
             "GET endpoint (so read-after-write reflects Postgres state instead of stale replay), "
-            'returning the exact captured JSON response key shape (`response="tool_result"`).\n'
+            'returning the exact captured JSON response key shape (`response="tool_result"`). '
+            + _OWN_ROW_IDS
+            + "\n"
             "4. Call `save_route_aliases` to bind each overlay route to its handler in "
             "`replay/manifest.json` `write_overlay` (excluding CSRF/session headers from `args`), "
             "then call `save_site` and `save_world`.\n"
@@ -541,6 +572,13 @@ def opening(
             "Do not seed a shadow database or replay provider tools here. Add shared judged "
             "conversation/tool-observation sub-goals, write the simulator prompt, check the "
             "empty world, and save it."
+        )
+    if deferred_runtime and _website_track(contract):
+        return (
+            f"Build the {_website_track(contract)} environment of the captured website for "
+            f"{contract.agent!r}.\n\n"
+            "Follow the URL-to-Gym steps in your instructions. Write the simulator prompt, the "
+            "shared sub-goals and any world checks, then call save_site, check_world and save_world."
         )
     if deferred_runtime:
         return (

@@ -634,11 +634,6 @@ async def run_website_capture_pipeline(
             else UrlGymTrack(str(decision.track))
         )
 
-        # P1-14: Wave 4 must fail loud on hybrid without a write overlay rather than
-        # silently compiling plain replay while telling the agent to mutate non-existent endpoints.
-        if track is UrlGymTrack.HYBRID and not write_overlay:
-            raise ValueError("url_gym_mode_infeasible:hybrid_overlay_unavailable")
-
         if contract_synthesizer is not None:
             contract = await _await_if_needed(contract_synthesizer(blueprint, decision))
         else:
@@ -679,7 +674,8 @@ async def run_website_capture_pipeline(
                 root_provenance_path.unlink(missing_ok=True)
                 raise
 
-    # 3. compiling_replay (when REPLAY or HYBRID with write_overlay)
+    # 3. compiling_replay (when REPLAY or HYBRID). A hybrid world may start with an empty write
+    # overlay: the world builder fills it, and clone_integrity fails the bundle until it does.
     compile_result: Any = None
     if needs_replay_compile:
         emit(
@@ -825,18 +821,17 @@ async def run_website_capture_pipeline(
         meta.pop("remote_browser", None)
         if meta.get("browser_egress_policy") not in (None, "strict"):
             meta.pop("browser_egress_policy", None)
-        if needs_replay_compile:
-            simulated_sites = _extract_attr_or_key(
-                compile_result, "simulated_sites"
-            ) or [canonical_host]
-            site_host_aliases = (
-                _extract_attr_or_key(compile_result, "site_host_aliases")
-                or default_aliases
-            )
-            meta["simulated_sites"] = list(simulated_sites)
-            meta["site_host_aliases"] = {
-                str(k): str(v) for k, v in dict(site_host_aliases).items()
-            }
+        # A clone has no compile result: its captured addresses open the site the builder makes.
+        simulated_sites = _extract_attr_or_key(compile_result, "simulated_sites") or [
+            canonical_host
+        ]
+        site_host_aliases = (
+            _extract_attr_or_key(compile_result, "site_host_aliases") or default_aliases
+        )
+        meta["simulated_sites"] = list(simulated_sites)
+        meta["site_host_aliases"] = {
+            str(k): str(v) for k, v in dict(site_host_aliases).items()
+        }
         if hasattr(job, "model_dump_json"):
             (destination / "job.json").write_text(
                 job.model_dump_json(indent=2) + "\n", encoding="utf-8"

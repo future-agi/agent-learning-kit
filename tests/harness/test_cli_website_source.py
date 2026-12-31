@@ -442,7 +442,7 @@ def test_auto_website_branch_runs_real_classify_synth_compile_and_redacts_url(
 
     async def fake_build(stage_args):
         ran_stages.append("environment")
-        assert stage_args.external_runtime is True
+        assert stage_args.external_runtime is False
         assert stage_args.skip_source_provision is True
         return 0
 
@@ -768,9 +768,12 @@ def test_pipeline_wires_provider_secret_scan_into_compile_and_leaves_no_provenan
     assert leaked_provider_key not in json.dumps(emitted)
 
 
-def test_website_pipeline_fails_loud_on_hybrid_without_write_overlay(tmp_path: Path):
+@pytest.mark.parametrize("mode", ["auto", "hybrid"])
+def test_website_pipeline_compiles_hybrid_site_with_empty_write_overlay(
+    tmp_path: Path, mode: str
+):
     emitted: list[tuple[str, str, dict]] = []
-    job = _hosted_website_job(website_overrides={"mode": "auto"})
+    job = _hosted_website_job(website_overrides={"mode": mode})
 
     def emit(event_type: str, stage: str, **payload):
         emitted.append((event_type, stage, payload))
@@ -791,26 +794,27 @@ def test_website_pipeline_fails_loud_on_hybrid_without_write_overlay(tmp_path: P
         )
         return bp, capture_dir
 
-    out_dir = tmp_path / "hybrid-fail-out"
-    with pytest.raises(ValueError, match="url_gym_mode_infeasible:hybrid_overlay_unavailable"):
-        asyncio.run(
-            pipeline.run_website_capture_pipeline(
-                job,
-                out_dir,
-                emit=emit,
-                explorer=hybrid_explorer,
-            )
+    result = asyncio.run(
+        pipeline.run_website_capture_pipeline(
+            job, tmp_path, emit=emit, explorer=hybrid_explorer
         )
+    )
 
     assert [(ev, st) for ev, st, _ in emitted] == [
         ("harness.stage.started", "capturing_site"),
         ("harness.stage.completed", "capturing_site"),
         ("harness.stage.started", "classifying_site"),
-        ("harness.stage.failed", "classifying_site"),
+        ("harness.stage.completed", "classifying_site"),
+        ("harness.stage.started", "compiling_replay"),
+        ("harness.stage.completed", "compiling_replay"),
     ]
-    assert emitted[-1][2]["code"] == "url_gym_mode_infeasible"
-    assert not (out_dir / URL_GYM_PROVENANCE_FILENAME).exists()
-    assert not (out_dir / "generic-harness" / URL_GYM_PROVENANCE_FILENAME).exists()
+    assert result["provenance"]["track"] == "hybrid"
+    assert result["provenance"]["mutation_endpoints"] == ["POST /api/cart"]
+    assert job.metadata["simulated_sites"][0]["host"] == "docs-example.test"
+    manifest = json.loads(
+        (tmp_path / "replay" / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["write_overlay"] == []
 
 
 def test_website_pipeline_clone_track_skips_compiling_replay(tmp_path: Path):
