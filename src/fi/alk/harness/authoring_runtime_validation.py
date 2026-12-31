@@ -1071,6 +1071,7 @@ def _needs_runtime_plan_repair(diagnostics) -> bool:
         "generated_runtime_plan_invalid",
         "chat_ingress_configuration_invalid",
         "chat_ingress_timeout",
+        "local_companion_service_unavailable",
         "process_dependency_timeout",
         "tool_endpoint_unreachable",
     }
@@ -6342,6 +6343,7 @@ async def _validate_and_repair(
                                     allow_failure_rule_repair=diagnostics_allow_failure_rule_repair(
                                         _active_repair_diagnostics
                                     ),
+                                    diagnostics=_active_repair_diagnostics,
                                 )
                             except ContractCredentialRefused as refused:
                                 # A failed repair, as a rejected world patch is: the field is

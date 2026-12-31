@@ -836,3 +836,51 @@ def test_replies_does_not_duplicate_stop_reason_already_in_result_errors(tmp_pat
     done = [item for item in replies if isinstance(item, StageDone)][-1]
     assert done.outcome == READ_LOOP
     assert done.errors.count(stop_reason) == 1
+
+
+def test_subagent_reread_lockout_blocks_read_only_tools_but_allows_submission_and_clears(
+    tmp_path: Path,
+) -> None:
+    f1 = _make_file(tmp_path / "a.py", 100)
+    f2 = _make_file(tmp_path / "b.py", 100)
+    d = _Driver(tmp_path)
+
+    # Initial read succeeds; then REREADS_BEFORE_STOP redundant reads trigger lockout for w1.
+    assert _decision(d.read(f1, offset=1, limit=20, agent="w1")) is None
+    for _ in range(REREADS_BEFORE_STOP):
+        res = d.read(f1, offset=1, limit=20, agent="w1")
+        assert _decision(res) == "deny"
+        assert "continue_" not in res
+        assert "report your findings to the parent" in _reason(res)
+
+    assert "w1" in d.session._rereads.stopped_agents
+    assert d.session._rereads.stopped == ""
+
+    # Even fresh files, Grep, and Glob are now locked out for w1 (without stopping parent).
+    fresh_read = d.read(f2, offset=1, limit=20, agent="w1")
+    assert _decision(fresh_read) == "deny"
+    assert "continue_" not in fresh_read
+    for tool_name in ("Grep", "Glob"):
+        res = d._run_pre(
+            {"tool_name": tool_name, "tool_input": {}, "agent_id": "w1"}, d._next_id()
+        )
+        assert _decision(res) == "deny"
+        assert "continue_" not in res
+
+    # Submission tools remain allowed so the worker can finish and report back.
+    submit_res = d._run_pre(
+        {"tool_name": "mcp__scenarios__submit_scenario", "tool_input": {}, "agent_id": "w1"},
+        d._next_id(),
+    )
+    assert _decision(submit_res) is None
+
+    # Parent and another sub-agent remain completely unaffected.
+    assert _decision(d.read(f2, offset=1, limit=20)) is None
+    assert _decision(d.read(f2, offset=1, limit=20, agent="w2")) is None
+
+    # Both on_compact() and on_user_turn() clear stopped_agents.
+    d.compact()
+    assert not d.session._rereads.stopped_agents
+    d.session._rereads.stopped_agents.add("w1")
+    d.session._rereads.on_user_turn()
+    assert not d.session._rereads.stopped_agents

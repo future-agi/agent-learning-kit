@@ -36,6 +36,112 @@ PROVIDER_CREDENTIALS_MISSING = re.compile(
     re.IGNORECASE,
 )
 
+# Proxy error wording that indicates an external upstream failed through ALK's loopback egress proxy.
+_PROXY_ERROR_RE = re.compile(
+    r"(?:"
+    r"proxyerror"
+    r"|proxyconnect"
+    r"|clienthttpproxyerror"
+    r"|clientproxyconnectionerror"
+    r"|tunnel\s+connection\s+failed"
+    r"|cannot\s+connect\s+to\s+proxy"
+    r"|from\s+proxy"
+    r"|proxy\s+error"
+    r"|http_proxy"
+    r"|https_proxy"
+    r")",
+    re.IGNORECASE,
+)
+
+_LOOPBACK_HOST_CORE = (
+    r"(?:localhost"
+    r"|127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)"
+    r"|0\.0\.0\.0"
+    r"|host\.docker\.internal"
+    r"|\[::1\]"
+    r"|(?<![0-9a-f:])::1(?!:[0-9a-f]*[a-f])"
+    r")"
+)
+_LOOPBACK_TARGET_PATTERN = (
+    r"(?P<scheme>https?://)?"
+    r"(?<![a-z0-9_.-])"
+    + _LOOPBACK_HOST_CORE
+    + r"(?:"
+    r":(?P<colon_port>\d{1,5})(?=$|[/\s'\"\],)>?&#])"
+    r"|['\"]?\s*,\s*port\s+(?P<pg_port>\d{1,5})\b"
+    r"|['\"]?\s*,\s*(?P<tuple_port>\d{1,5})\s*\)"
+    r"|(?=$|[/\s'\"\],)>?&#])"
+    r")"
+)
+_LOCAL_CONN_ERROR_CORE = (
+    r"(?:"
+    r"failed\s+to\s+connect"
+    r"|unable\s+to\s+connect"
+    r"|cannot\s+connect"
+    r"|could\s+not\s+connect"
+    r"|error\s+connecting"
+    r"|connection\s+refused"
+    r"|connection\s+reset"
+    r"|connecterror"
+    r"|connectionerror"
+    r"|econnrefused"
+    r"|econnreset"
+    r"|all\s+connection\s+attempts\s+failed"
+    r"|connect\s+call\s+failed"
+    r")"
+)
+_LOCAL_COMPANION_CONN_RE = (
+    re.compile(
+        _LOCAL_CONN_ERROR_CORE + r"[^\n]{0,120}?" + _LOOPBACK_TARGET_PATTERN,
+        re.IGNORECASE,
+    ),
+    re.compile(
+        _LOOPBACK_TARGET_PATTERN + r"[^\n]{0,80}?" + _LOCAL_CONN_ERROR_CORE,
+        re.IGNORECASE,
+    ),
+)
+
+
+def _extracted_loopback_port(match: re.Match[str]) -> int | None:
+    raw = (
+        match.group("colon_port")
+        or match.group("pg_port")
+        or match.group("tuple_port")
+    )
+    if raw is not None:
+        port = int(raw)
+        return port if 0 < port <= 65535 else None
+    scheme = (match.group("scheme") or "").casefold()
+    if scheme == "http://":
+        return 80
+    if scheme == "https://":
+        return 443
+    return None
+
+
+def is_local_companion_connection_error(
+    text: str, *, excluded_ports: Iterable[int] = ()
+) -> bool:
+    """Return True when ``text`` reports a connection failure to an unmanaged loopback companion.
+
+    Excludes proxy failure wording and any loopback port owned by the harness (egress proxy,
+    provisioned database/broker, world door, mock API, or the agent itself) so real external
+    outages and harness service races remain retryable ``external_service_unavailable``.
+    """
+    if not text or _PROXY_ERROR_RE.search(text):
+        return False
+    excluded = frozenset(port for port in excluded_ports if isinstance(port, int) and port > 0)
+    for pattern in _LOCAL_COMPANION_CONN_RE:
+        for match in pattern.finditer(text):
+            port = _extracted_loopback_port(match)
+            if port is not None:
+                if port in excluded:
+                    continue
+                return True
+            if not excluded:
+                return True
+    return False
+
 
 class RepairOwner(str, Enum):
     """Subsystem allowed to act on a diagnostic."""
@@ -270,6 +376,12 @@ _POLICIES = MappingProxyType(
             owner=RepairOwner.INFRASTRUCTURE,
             retryable=True,
             repair_strategy="retry_chat_ingress_request",
+        ),
+        "local_companion_service_unavailable": DiagnosticPolicy(
+            domain=FailureDomain.INFRASTRUCTURE,
+            owner=RepairOwner.INFRASTRUCTURE,
+            retryable=True,
+            repair_strategy="retry_or_repair_local_companion_service",
         ),
         "chat_ingress_failed": DiagnosticPolicy(
             domain=FailureDomain.AGENT,
