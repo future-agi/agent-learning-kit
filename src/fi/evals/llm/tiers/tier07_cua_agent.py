@@ -10,21 +10,22 @@ from .base import BaseAgentTierEval
 class ImageInstructionAdherenceKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``ImageInstructionAdherenceEval``."""
 
-    input: Any
-    image_url: Any
+    instruction: Any
+    images: Any
 
 
 class ImageInstructionAdherenceEval(BaseAgentTierEval):
-    """Verify visual state adheres to the user's instructions.
+    """Verify generated images adhere to the user's instruction.
 
     Example:
         >>> from fi.evals import ImageInstructionAdherenceEval
-        >>> result = ImageInstructionAdherenceEval().evaluate(input=..., image_url=...)
+        >>> result = ImageInstructionAdherenceEval().evaluate(instruction=..., images=...)
     """
 
     name = "image_instruction_adherence"
     backend_id = "image_instruction_adherence"
-    required_keys = ["input", "image_url"]
+    required_keys = ["instruction", "images"]
+    input_aliases = {"instruction": ("input",), "images": ("image_url",)}
     output_type = "score"
     tier = "tier07"
 
@@ -32,21 +33,21 @@ class ImageInstructionAdherenceEval(BaseAgentTierEval):
 class OcrKwargsuationKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``OcrEvaluationEval``."""
 
-    image_url: Any
-    output: Any
+    input_pdf: Any
+    json_content: Any
 
 
 class OcrEvaluationEval(BaseAgentTierEval):
-    """Assess text extraction accuracy from UI or document screenshots.
+    """Assess the JSON content extracted from a PDF document.
 
     Example:
         >>> from fi.evals import OcrEvaluationEval
-        >>> result = OcrEvaluationEval().evaluate(image_url=..., output=...)
+        >>> result = OcrEvaluationEval().evaluate(input_pdf=..., json_content=...)
     """
 
     name = "ocr_evaluation"
     backend_id = "ocr_evaluation"
-    required_keys = ["image_url", "output"]
+    required_keys = ["input_pdf", "json_content"]
     output_type = "score"
     tier = "tier07"
 
@@ -54,8 +55,8 @@ class OcrEvaluationEval(BaseAgentTierEval):
 class CaptionHallucinationKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``CaptionHallucinationEval``."""
 
-    image_url: Any
-    output: Any
+    image: Any
+    caption: Any
 
 
 class CaptionHallucinationEval(BaseAgentTierEval):
@@ -63,12 +64,13 @@ class CaptionHallucinationEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import CaptionHallucinationEval
-        >>> result = CaptionHallucinationEval().evaluate(image_url=..., output=...)
+        >>> result = CaptionHallucinationEval().evaluate(image=..., caption=...)
     """
 
     name = "caption_hallucination"
     backend_id = "caption_hallucination"
-    required_keys = ["image_url", "output"]
+    required_keys = ["image", "caption"]
+    input_aliases = {"image": ("image_url",), "caption": ("output",)}
     output_type = "pass_fail"
     tier = "tier07"
 
@@ -76,21 +78,21 @@ class CaptionHallucinationEval(BaseAgentTierEval):
 class SyntheticImageKwargsuatorKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``SyntheticImageEvaluatorEval``."""
 
-    input: Any
-    image_url: Any
+    image: Any
 
 
 class SyntheticImageEvaluatorEval(BaseAgentTierEval):
-    """Evaluate visual quality and prompt alignment of generated images.
+    """Judge whether an image is AI-generated or authentic.
 
     Example:
         >>> from fi.evals import SyntheticImageEvaluatorEval
-        >>> result = SyntheticImageEvaluatorEval().evaluate(input=..., image_url=...)
+        >>> result = SyntheticImageEvaluatorEval().evaluate(image=...)
     """
 
     name = "synthetic_image_evaluator"
     backend_id = "synthetic_image_evaluator"
-    required_keys = ["input", "image_url"]
+    required_keys = ["image"]
+    input_aliases = {"image": ("image_url",)}
     output_type = "score"
     tier = "tier07"
 

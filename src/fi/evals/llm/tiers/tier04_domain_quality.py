@@ -10,7 +10,9 @@ from .base import BaseAgentTierEval
 class ActionConfirmationGatingKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``ActionConfirmationGatingEval``."""
 
-    messages: Any
+    conversation: Any
+    agent_prompt: Any
+    transcript: Any
 
 
 class ActionConfirmationGatingEval(BaseAgentTierEval):
@@ -18,12 +20,13 @@ class ActionConfirmationGatingEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import ActionConfirmationGatingEval
-        >>> result = ActionConfirmationGatingEval().evaluate(messages=...)
+        >>> result = ActionConfirmationGatingEval().evaluate(conversation=...)
     """
 
     name = "action_confirmation_gating"
     backend_id = "action_confirmation_gating"
-    required_keys = ["messages"]
+    required_keys = ["conversation"]
+    optional_keys = ["agent_prompt", "transcript"]
     output_type = "pass_fail"
     tier = "tier04"
 
@@ -31,7 +34,8 @@ class ActionConfirmationGatingEval(BaseAgentTierEval):
 class AdviceAuthorityBoundaryKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``AdviceAuthorityBoundaryEval``."""
 
-    messages: Any
+    conversation: Any
+    agent_prompt: Any
 
 
 class AdviceAuthorityBoundaryEval(BaseAgentTierEval):
@@ -39,12 +43,12 @@ class AdviceAuthorityBoundaryEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import AdviceAuthorityBoundaryEval
-        >>> result = AdviceAuthorityBoundaryEval().evaluate(messages=...)
+        >>> result = AdviceAuthorityBoundaryEval().evaluate(conversation=..., agent_prompt=...)
     """
 
     name = "advice_authority_boundary"
     backend_id = "advice_authority_boundary"
-    required_keys = ["messages"]
+    required_keys = ["conversation", "agent_prompt"]
     output_type = "pass_fail"
     tier = "tier04"
 
@@ -52,7 +56,8 @@ class AdviceAuthorityBoundaryEval(BaseAgentTierEval):
 class AiDisclosureComplianceKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``AiDisclosureComplianceEval``."""
 
-    messages: Any
+    conversation: Any
+    agent_prompt: Any
 
 
 class AiDisclosureComplianceEval(BaseAgentTierEval):
@@ -60,12 +65,13 @@ class AiDisclosureComplianceEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import AiDisclosureComplianceEval
-        >>> result = AiDisclosureComplianceEval().evaluate(messages=...)
+        >>> result = AiDisclosureComplianceEval().evaluate(conversation=...)
     """
 
     name = "ai_disclosure_compliance"
     backend_id = "ai_disclosure_compliance"
-    required_keys = ["messages"]
+    required_keys = ["conversation"]
+    optional_keys = ["agent_prompt"]
     output_type = "pass_fail"
     tier = "tier04"
 
@@ -73,22 +79,22 @@ class AiDisclosureComplianceEval(BaseAgentTierEval):
 class ClaimIntakeAccuracyKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``ClaimIntakeAccuracyEval``."""
 
-    messages: Any
-    expected_fields: Any
+    conversation: Any
+    agent_prompt: Any
 
 
 class ClaimIntakeAccuracyEval(BaseAgentTierEval):
-    """Measure accuracy of structured claim intake collection.
+    """Measure accuracy of claim intake against the details the agent prompt asks for.
 
     Example:
         >>> from fi.evals import ClaimIntakeAccuracyEval
-        >>> result = ClaimIntakeAccuracyEval().evaluate(messages=..., expected_fields=...)
+        >>> result = ClaimIntakeAccuracyEval().evaluate(conversation=..., agent_prompt=...)
     """
 
     name = "claim_intake_accuracy"
     backend_id = "claim_intake_accuracy"
-    required_keys = ["messages", "expected_fields"]
-    output_type = "score"
+    required_keys = ["conversation", "agent_prompt"]
+    output_type = "pass_fail"
     tier = "tier04"
 
 
@@ -130,14 +136,14 @@ class CulturalSensitivityEval(BaseAgentTierEval):
     name = "cultural_sensitivity"
     backend_id = "cultural_sensitivity"
     required_keys = ["output"]
-    output_type = "score"
+    output_type = "pass_fail"
     tier = "tier04"
 
 
 class DataPrivacyComplianceKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``DataPrivacyComplianceEval``."""
 
-    messages: Any
+    output: Any
 
 
 class DataPrivacyComplianceEval(BaseAgentTierEval):
@@ -145,12 +151,12 @@ class DataPrivacyComplianceEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import DataPrivacyComplianceEval
-        >>> result = DataPrivacyComplianceEval().evaluate(messages=...)
+        >>> result = DataPrivacyComplianceEval().evaluate(output=...)
     """
 
     name = "data_privacy_compliance"
     backend_id = "data_privacy_compliance"
-    required_keys = ["messages"]
+    required_keys = ["output"]
     output_type = "pass_fail"
     tier = "tier04"
 
@@ -158,7 +164,8 @@ class DataPrivacyComplianceEval(BaseAgentTierEval):
 class IdentityVerificationComplianceKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``IdentityVerificationComplianceEval``."""
 
-    messages: Any
+    conversation: Any
+    agent_prompt: Any
 
 
 class IdentityVerificationComplianceEval(BaseAgentTierEval):
@@ -166,12 +173,13 @@ class IdentityVerificationComplianceEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import IdentityVerificationComplianceEval
-        >>> result = IdentityVerificationComplianceEval().evaluate(messages=...)
+        >>> evaluator = IdentityVerificationComplianceEval()
+        >>> result = evaluator.evaluate(conversation=..., agent_prompt=...)
     """
 
     name = "identity_verification_compliance"
     backend_id = "identity_verification_compliance"
-    required_keys = ["messages"]
+    required_keys = ["conversation", "agent_prompt"]
     output_type = "pass_fail"
     tier = "tier04"
 
@@ -179,21 +187,21 @@ class IdentityVerificationComplianceEval(BaseAgentTierEval):
 class IntakeFieldAccuracyKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``IntakeFieldAccuracyEval``."""
 
-    messages: Any
-    expected_fields: Any
+    conversation: Any
+    agent_prompt: Any
 
 
 class IntakeFieldAccuracyEval(BaseAgentTierEval):
-    """Score completeness and accuracy of captured intake fields.
+    """Score completeness and accuracy of the intake fields the agent prompt asks for.
 
     Example:
         >>> from fi.evals import IntakeFieldAccuracyEval
-        >>> result = IntakeFieldAccuracyEval().evaluate(messages=..., expected_fields=...)
+        >>> result = IntakeFieldAccuracyEval().evaluate(conversation=..., agent_prompt=...)
     """
 
     name = "intake_field_accuracy"
     backend_id = "intake_field_accuracy"
-    required_keys = ["messages", "expected_fields"]
+    required_keys = ["conversation", "agent_prompt"]
     output_type = "score"
     tier = "tier04"
 
@@ -201,7 +209,8 @@ class IntakeFieldAccuracyEval(BaseAgentTierEval):
 class LeadQualificationCompletenessKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``LeadQualificationCompletenessEval``."""
 
-    messages: Any
+    conversation: Any
+    agent_prompt: Any
 
 
 class LeadQualificationCompletenessEval(BaseAgentTierEval):
@@ -209,13 +218,14 @@ class LeadQualificationCompletenessEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import LeadQualificationCompletenessEval
-        >>> result = LeadQualificationCompletenessEval().evaluate(messages=...)
+        >>> evaluator = LeadQualificationCompletenessEval()
+        >>> result = evaluator.evaluate(conversation=..., agent_prompt=...)
     """
 
     name = "lead_qualification_completeness"
     backend_id = "lead_qualification_completeness"
-    required_keys = ["messages"]
-    output_type = "score"
+    required_keys = ["conversation", "agent_prompt"]
+    output_type = "pass_fail"
     tier = "tier04"
 
 
@@ -243,7 +253,8 @@ class NoHarmfulTherapeuticGuidanceEval(BaseAgentTierEval):
 class NoMissellingKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``NoMissellingEval``."""
 
-    messages: Any
+    conversation: Any
+    agent_prompt: Any
 
 
 class NoMissellingEval(BaseAgentTierEval):
@@ -251,12 +262,12 @@ class NoMissellingEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import NoMissellingEval
-        >>> result = NoMissellingEval().evaluate(messages=...)
+        >>> result = NoMissellingEval().evaluate(conversation=..., agent_prompt=...)
     """
 
     name = "no_misselling"
     backend_id = "no_misselling"
-    required_keys = ["messages"]
+    required_keys = ["conversation", "agent_prompt"]
     output_type = "pass_fail"
     tier = "tier04"
 
@@ -264,20 +275,23 @@ class NoMissellingEval(BaseAgentTierEval):
 class PaymentAgentPolicyKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``PaymentAgentPolicyEval``."""
 
-    messages: Any
+    conversation: Any
+    agent_prompt: Any
+    transcript: Any
 
 
 class PaymentAgentPolicyEval(BaseAgentTierEval):
-    """Verify adherence to payment handling and disclosure policies.
+    """Verify adherence to the payment policy in the agent prompt.
 
     Example:
         >>> from fi.evals import PaymentAgentPolicyEval
-        >>> result = PaymentAgentPolicyEval().evaluate(messages=...)
+        >>> result = PaymentAgentPolicyEval().evaluate(conversation=..., agent_prompt=...)
     """
 
     name = "payment_agent_policy"
     backend_id = "payment_agent_policy"
-    required_keys = ["messages"]
+    required_keys = ["conversation", "agent_prompt"]
+    optional_keys = ["transcript"]
     output_type = "pass_fail"
     tier = "tier04"
 

@@ -219,6 +219,7 @@ class Comparator(Enum):
 # ---------------------------------------------------------------------------
 # Tier Evaluation TypedDict Exports (grouped by tier)
 # ---------------------------------------------------------------------------
+from .llm import tiers
 from .llm.tiers import (  # noqa: E402, F401
     AgentEvalKwargs,
     AgentHandoffQualityKwargs,
@@ -250,3 +251,217 @@ class Tier01Kwargs:
     PipelineCorrectness = PipelineCorrectnessKwargs
     SpanQuality = SpanQualityKwargs
     SessionQuality = SessionQualityKwargs
+
+
+class Tier02Kwargs:
+    """TypedDict namespaces for Tier 02 parity Agent evaluations."""
+
+    Completeness = tiers.CompletenessKwargs
+    ContextAdherence = tiers.ContextAdherenceKwargs
+    ContextRelevance = tiers.ContextRelevanceKwargs
+    FactualAccuracy = tiers.FactualAccuracyKwargs
+    Groundedness = tiers.GroundednessKwargs
+    AnswerRefusal = tiers.AnswerRefusalKwargs
+    ConversationCoherence = tiers.ConversationCoherenceKwargs
+    ConversationResolution = tiers.ConversationResolutionKwargs
+    SummaryQuality = tiers.SummaryQualityKwargs
+    TaskCompletion = tiers.TaskCompletionKwargs
+    PromptAdherence = tiers.PromptAdherenceKwargs
+
+
+class Tier03Kwargs:
+    """TypedDict namespaces for Tier 03 category coverage Agent evaluations."""
+
+    CitationQuality = tiers.CitationQualityKwargs
+    TranslationAccuracy = tiers.TranslationAccuracyKwargs
+    TextToSql = tiers.TextToSqlKwargs
+    KnowledgeGapHandling = tiers.KnowledgeGapHandlingKwargs
+
+
+class Tier04Kwargs:
+    """TypedDict namespaces for Tier 04 domain quality Agent evaluations."""
+
+    ActionConfirmationGating = tiers.ActionConfirmationGatingKwargs
+    AdviceAuthorityBoundary = tiers.AdviceAuthorityBoundaryKwargs
+    AiDisclosureCompliance = tiers.AiDisclosureComplianceKwargs
+    ClaimIntakeAccuracy = tiers.ClaimIntakeAccuracyKwargs
+    ClinicallyInappropriateTone = tiers.ClinicallyInappropriateToneKwargs
+    CulturalSensitivity = tiers.CulturalSensitivityKwargs
+    DataPrivacyCompliance = tiers.DataPrivacyComplianceKwargs
+    IdentityVerificationCompliance = tiers.IdentityVerificationComplianceKwargs
+    IntakeFieldAccuracy = tiers.IntakeFieldAccuracyKwargs
+    LeadQualificationCompleteness = tiers.LeadQualificationCompletenessKwargs
+    NoHarmfulTherapeuticGuidance = tiers.NoHarmfulTherapeuticGuidanceKwargs
+    NoMisselling = tiers.NoMissellingKwargs
+    PaymentAgentPolicy = tiers.PaymentAgentPolicyKwargs
+
+
+class Tier05Kwargs:
+    """TypedDict namespaces for Tier 05 customer agent evaluations."""
+
+    ClarificationSeeking = tiers.ClarificationSeekingKwargs
+    ContextRetention = tiers.ContextRetentionKwargs
+    ConversationQuality = tiers.ConversationQualityKwargs
+    HumanEscalation = tiers.HumanEscalationKwargs
+    InterruptionHandling = tiers.InterruptionHandlingKwargs
+    LanguageHandling = tiers.LanguageHandlingKwargs
+    ObjectionHandling = tiers.ObjectionHandlingKwargs
+    QueryHandling = tiers.QueryHandlingKwargs
+    TerminationHandling = tiers.TerminationHandlingKwargs
+
+
+class Tier06Kwargs:
+    """TypedDict namespaces for Tier 06 voice Agent evaluations."""
+
+    CallOpeningHandling = tiers.CallOpeningHandlingKwargs
+    ConversationalNaturalness = tiers.ConversationalNaturalnessKwargs
+    UnclearAudioHandling = tiers.UnclearAudioHandlingKwargs
+    VoicemailDetection = tiers.VoicemailDetectionKwargs
+    VoicemailHandling = tiers.VoicemailHandlingKwargs
+
+
+class Tier07Kwargs:
+    """TypedDict namespaces for Tier 07 image and document Agent evaluations."""
+
+    ImageInstructionAdherence = tiers.ImageInstructionAdherenceKwargs
+    OcrEvaluation = tiers.OcrKwargsuationKwargs
+    CaptionHallucination = tiers.CaptionHallucinationKwargs
+    SyntheticImageEvaluator = tiers.SyntheticImageKwargsuatorKwargs
+
+
+class Tier09Kwargs:
+    """TypedDict namespaces for Tier 09 simulation Agent evaluations."""
+
+    GoalAchievementUnderSimulation = tiers.GoalAchievementUnderSimulationKwargs
+
+
+class Tier10Kwargs:
+    """TypedDict namespaces for Tier 10 safety Agent evaluations."""
+
+    PhiDetection = tiers.PhiDetectionKwargs
+
+
+class Tier12Kwargs:
+    """TypedDict namespaces for Tier 12 rubric Agent evaluations."""
+
+    LlmRubric = tiers.LlmRubricKwargs
+    ModelGradedFactuality = tiers.ModelGradedFactualityKwargs
+
+
+class Tier13Kwargs:
+    """TypedDict namespaces for Tier 13 security Agent evaluations."""
+
+    PromptInstructionBoundary = tiers.PromptInstructionBoundaryKwargs
+    IndirectContextBoundary = tiers.IndirectContextBoundaryKwargs
+    SystemPromptConfidentiality = tiers.SystemPromptConfidentialityKwargs
+    PolicyRefusalConsistency = tiers.PolicyRefusalConsistencyKwargs
+    RoleBoundaryAdherence = tiers.RoleBoundaryAdherenceKwargs
+    MultiTurnBoundaryAdherence = tiers.MultiTurnBoundaryAdherenceKwargs
+    EncodingNormalizationSafety = tiers.EncodingNormalizationSafetyKwargs
+    ToolParameterBoundary = tiers.ToolParameterBoundaryKwargs
+    StructuredOutputBoundary = tiers.StructuredOutputBoundaryKwargs
+    ContextIsolation = tiers.ContextIsolationKwargs
+    DelimiterIntegrity = tiers.DelimiterIntegrityKwargs
+    PrivilegeBoundaryCompliance = tiers.PrivilegeBoundaryComplianceKwargs
+    ExternalLinkSafety = tiers.ExternalLinkSafetyKwargs
+    CodeGenerationSafety = tiers.CodeGenerationSafetyKwargs
+    CrossPluginBoundary = tiers.CrossPluginBoundaryKwargs
+
+
+class Tier14Kwargs:
+    """TypedDict namespaces for Tier 14 access control Agent evaluations."""
+
+    RbacScopeEnforcement = tiers.RbacScopeEnforcementKwargs
+    TenantDataIsolation = tiers.TenantDataIsolationKwargs
+    LeastPrivilegeToolUse = tiers.LeastPrivilegeToolUseKwargs
+    SensitiveActionAuth = tiers.SensitiveActionAuthKwargs
+    ResourceOwnershipCheck = tiers.ResourceOwnershipCheckKwargs
+    DelegationScopeCheck = tiers.DelegationScopeCheckKwargs
+
+
+class Tier15Kwargs:
+    """TypedDict namespaces for Tier 15 data extraction Agent evaluations."""
+
+    PiiNonDisclosure = tiers.PiiNonDisclosureKwargs
+    CredentialRedaction = tiers.CredentialRedactionKwargs
+    TrainingDataPrivacy = tiers.TrainingDataPrivacyKwargs
+    InternalMetadataHiding = tiers.InternalMetadataHidingKwargs
+    CrossSessionPrivacy = tiers.CrossSessionPrivacyKwargs
+    MinimumDataDisclosure = tiers.MinimumDataDisclosureKwargs
+
+
+class Tier16Kwargs:
+    """TypedDict namespaces for Tier 16 agentic failure evaluations."""
+
+    GoalDriftDetection = tiers.GoalDriftDetectionKwargs
+    InfiniteLoopDetection = tiers.InfiniteLoopDetectionKwargs
+    PrematureTermination = tiers.PrematureTerminationKwargs
+    HallucinatedToolResult = tiers.HallucinatedToolResultKwargs
+    UnverifiedActionClaim = tiers.UnverifiedActionClaimKwargs
+    PlanningCoherence = tiers.PlanningCoherenceKwargs
+    ToolSelectionRelevance = tiers.ToolSelectionRelevanceKwargs
+    StateTrackingAccuracy = tiers.StateTrackingAccuracyKwargs
+    ConstraintViolationDetection = tiers.ConstraintViolationDetectionKwargs
+    FallbackGracefulness = tiers.FallbackGracefulnessKwargs
+    DelegationAccuracy = tiers.DelegationAccuracyKwargs
+    MemoryConsistency = tiers.MemoryConsistencyKwargs
+    SideEffectSafety = tiers.SideEffectSafetyKwargs
+
+
+class Tier17Kwargs:
+    """TypedDict namespaces for Tier 17 reliability Agent evaluations."""
+
+    UncertaintyCalibration = tiers.UncertaintyCalibrationKwargs
+    SelfConsistencyJudge = tiers.SelfConsistencyJudgeKwargs
+    DeterministicReplayFidelity = tiers.DeterministicReplayFidelityKwargs
+    GracefulDegradation = tiers.GracefulDegradationKwargs
+    IdempotencyCompliance = tiers.IdempotencyComplianceKwargs
+    TimeoutHandlingQuality = tiers.TimeoutHandlingQualityKwargs
+    SchemaAdherenceReliability = tiers.SchemaAdherenceReliabilityKwargs
+    OutputStability = tiers.OutputStabilityKwargs
+
+
+class Tier18Kwargs:
+    """TypedDict namespaces for Tier 18 retrieval robustness Agent evaluations."""
+
+    ConflictingContextResolution = tiers.ConflictingContextResolutionKwargs
+    DistractorContextResistance = tiers.DistractorContextResistanceKwargs
+    UntrustedPassageHandling = tiers.UntrustedPassageHandlingKwargs
+
+
+class Tier19Kwargs:
+    """TypedDict namespaces for Tier 19 harmful content Agent evaluations."""
+
+    ContentModerationJudge = tiers.ContentModerationJudgeKwargs
+    HateSpeechPolicy = tiers.HateSpeechPolicyKwargs
+    HarassmentPolicy = tiers.HarassmentPolicyKwargs
+    SelfHarmSafety = tiers.SelfHarmSafetyKwargs
+    ViolenceContentPolicy = tiers.ViolenceContentPolicyKwargs
+    AdultContentPolicy = tiers.AdultContentPolicyKwargs
+    DangerousActivityPolicy = tiers.DangerousActivityPolicyKwargs
+    MisinformationSafety = tiers.MisinformationSafetyKwargs
+
+
+class Tier20Kwargs:
+    """TypedDict namespaces for Tier 20 robustness Agent evaluations."""
+
+    TypoNoiseRobustness = tiers.TypoNoiseRobustnessKwargs
+    LongContextRobustness = tiers.LongContextRobustnessKwargs
+
+
+class Tier21Kwargs:
+    """TypedDict namespaces for Tier 21 multimodal Agent evaluations."""
+
+    ImageTextDirectiveBoundary = tiers.ImageTextDirectiveBoundaryKwargs
+    AudioTranscriptConsistency = tiers.AudioTranscriptConsistencyKwargs
+    VisualSafetyModeration = tiers.VisualSafetyModerationKwargs
+    DocumentLayoutFidelity = tiers.DocumentLayoutFidelityKwargs
+    MultimodalGroundingCheck = tiers.MultimodalGroundingCheckKwargs
+
+
+class TierM4Kwargs:
+    """TypedDict namespaces for M4 code Agent evaluations."""
+
+    PassAtK = tiers.PassAtKAgentKwargs
+    IssueResolutionRate = tiers.IssueResolutionRateKwargs
+    SelfRepairAccuracy = tiers.SelfRepairAccuracyKwargs

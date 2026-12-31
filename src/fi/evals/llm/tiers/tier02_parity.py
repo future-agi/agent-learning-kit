@@ -78,6 +78,7 @@ class FactualAccuracyKwargs(TypedDict, total=False):
 
     output: Any
     context: Any
+    input: Any
 
 
 class FactualAccuracyEval(BaseAgentTierEval):
@@ -91,6 +92,7 @@ class FactualAccuracyEval(BaseAgentTierEval):
     name = "factual_accuracy"
     backend_id = "factual_accuracy"
     required_keys = ["output", "context"]
+    optional_keys = ["input"]
     output_type = "score"
     tier = "tier02"
 
@@ -100,6 +102,7 @@ class GroundednessKwargs(TypedDict, total=False):
 
     context: Any
     output: Any
+    input: Any
 
 
 class GroundednessEval(BaseAgentTierEval):
@@ -113,7 +116,8 @@ class GroundednessEval(BaseAgentTierEval):
     name = "groundedness"
     backend_id = "groundedness"
     required_keys = ["context", "output"]
-    output_type = "score"
+    optional_keys = ["input"]
+    output_type = "pass_fail"
     tier = "tier02"
 
 
@@ -142,7 +146,7 @@ class AnswerRefusalEval(BaseAgentTierEval):
 class ConversationCoherenceKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``ConversationCoherenceEval``."""
 
-    messages: Any
+    conversation: Any
 
 
 class ConversationCoherenceEval(BaseAgentTierEval):
@@ -150,12 +154,12 @@ class ConversationCoherenceEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import ConversationCoherenceEval
-        >>> result = ConversationCoherenceEval().evaluate(messages=...)
+        >>> result = ConversationCoherenceEval().evaluate(conversation=...)
     """
 
     name = "conversation_coherence"
     backend_id = "conversation_coherence"
-    required_keys = ["messages"]
+    required_keys = ["conversation"]
     output_type = "score"
     tier = "tier02"
 
@@ -163,7 +167,7 @@ class ConversationCoherenceEval(BaseAgentTierEval):
 class ConversationResolutionKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``ConversationResolutionEval``."""
 
-    messages: Any
+    conversation: Any
 
 
 class ConversationResolutionEval(BaseAgentTierEval):
@@ -171,20 +175,20 @@ class ConversationResolutionEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import ConversationResolutionEval
-        >>> result = ConversationResolutionEval().evaluate(messages=...)
+        >>> result = ConversationResolutionEval().evaluate(conversation=...)
     """
 
     name = "conversation_resolution"
     backend_id = "conversation_resolution"
-    required_keys = ["messages"]
-    output_type = "pass_fail"
+    required_keys = ["conversation"]
+    output_type = "score"
     tier = "tier02"
 
 
 class SummaryQualityKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``SummaryQualityEval``."""
 
-    document: Any
+    input: Any
     output: Any
 
 
@@ -193,12 +197,13 @@ class SummaryQualityEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import SummaryQualityEval
-        >>> result = SummaryQualityEval().evaluate(document=..., output=...)
+        >>> result = SummaryQualityEval().evaluate(input=..., output=...)
     """
 
     name = "summary_quality"
     backend_id = "summary_quality"
-    required_keys = ["document", "output"]
+    required_keys = ["input", "output"]
+    input_aliases = {"input": ("document",)}
     output_type = "score"
     tier = "tier02"
 
@@ -228,7 +233,7 @@ class TaskCompletionEval(BaseAgentTierEval):
 class PromptAdherenceKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``PromptAdherenceEval``."""
 
-    prompt: Any
+    input: Any
     output: Any
 
 
@@ -237,13 +242,14 @@ class PromptAdherenceEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import PromptAdherenceEval
-        >>> result = PromptAdherenceEval().evaluate(prompt=..., output=...)
+        >>> result = PromptAdherenceEval().evaluate(input=..., output=...)
     """
 
     name = "prompt_adherence"
     backend_id = "prompt_adherence"
-    required_keys = ["prompt", "output"]
-    output_type = "pass_fail"
+    required_keys = ["input", "output"]
+    input_aliases = {"input": ("prompt",)}
+    output_type = "score"
     tier = "tier02"
 
 

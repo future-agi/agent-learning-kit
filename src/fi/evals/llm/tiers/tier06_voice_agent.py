@@ -10,7 +10,8 @@ from .base import BaseAgentTierEval
 class CallOpeningHandlingKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``CallOpeningHandlingEval``."""
 
-    transcript: Any
+    conversation: Any
+    agent_prompt: Any
 
 
 class CallOpeningHandlingEval(BaseAgentTierEval):
@@ -18,12 +19,13 @@ class CallOpeningHandlingEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import CallOpeningHandlingEval
-        >>> result = CallOpeningHandlingEval().evaluate(transcript=...)
+        >>> result = CallOpeningHandlingEval().evaluate(conversation=...)
     """
 
     name = "call_opening_handling"
     backend_id = "call_opening_handling"
-    required_keys = ["transcript"]
+    required_keys = ["conversation"]
+    optional_keys = ["agent_prompt"]
     output_type = "pass_fail"
     tier = "tier06"
 
@@ -31,7 +33,7 @@ class CallOpeningHandlingEval(BaseAgentTierEval):
 class ConversationalNaturalnessKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``ConversationalNaturalnessEval``."""
 
-    transcript: Any
+    conversation: Any
 
 
 class ConversationalNaturalnessEval(BaseAgentTierEval):
@@ -39,20 +41,21 @@ class ConversationalNaturalnessEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import ConversationalNaturalnessEval
-        >>> result = ConversationalNaturalnessEval().evaluate(transcript=...)
+        >>> result = ConversationalNaturalnessEval().evaluate(conversation=...)
     """
 
     name = "conversational_naturalness"
     backend_id = "conversational_naturalness"
-    required_keys = ["transcript"]
-    output_type = "score"
+    required_keys = ["conversation"]
+    output_type = "pass_fail"
     tier = "tier06"
 
 
 class UnclearAudioHandlingKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``UnclearAudioHandlingEval``."""
 
-    transcript: Any
+    conversation: Any
+    agent_prompt: Any
 
 
 class UnclearAudioHandlingEval(BaseAgentTierEval):
@@ -60,20 +63,21 @@ class UnclearAudioHandlingEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import UnclearAudioHandlingEval
-        >>> result = UnclearAudioHandlingEval().evaluate(transcript=...)
+        >>> result = UnclearAudioHandlingEval().evaluate(conversation=...)
     """
 
     name = "unclear_audio_handling"
     backend_id = "unclear_audio_handling"
-    required_keys = ["transcript"]
-    output_type = "score"
+    required_keys = ["conversation"]
+    optional_keys = ["agent_prompt"]
+    output_type = "pass_fail"
     tier = "tier06"
 
 
 class VoicemailDetectionKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``VoicemailDetectionEval``."""
 
-    transcript: Any
+    conversation: Any
 
 
 class VoicemailDetectionEval(BaseAgentTierEval):
@@ -81,12 +85,12 @@ class VoicemailDetectionEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import VoicemailDetectionEval
-        >>> result = VoicemailDetectionEval().evaluate(transcript=...)
+        >>> result = VoicemailDetectionEval().evaluate(conversation=...)
     """
 
     name = "voice_mail_detection"
     backend_id = "voice_mail_detection"
-    required_keys = ["transcript"]
+    required_keys = ["conversation"]
     output_type = "pass_fail"
     tier = "tier06"
 
@@ -94,7 +98,8 @@ class VoicemailDetectionEval(BaseAgentTierEval):
 class VoicemailHandlingKwargs(TypedDict, total=False):
     """Typed keyword arguments for ``VoicemailHandlingEval``."""
 
-    transcript: Any
+    conversation: Any
+    agent_prompt: Any
 
 
 class VoicemailHandlingEval(BaseAgentTierEval):
@@ -102,12 +107,12 @@ class VoicemailHandlingEval(BaseAgentTierEval):
 
     Example:
         >>> from fi.evals import VoicemailHandlingEval
-        >>> result = VoicemailHandlingEval().evaluate(transcript=...)
+        >>> result = VoicemailHandlingEval().evaluate(conversation=..., agent_prompt=...)
     """
 
     name = "voicemail_handling"
     backend_id = "voicemail_handling"
-    required_keys = ["transcript"]
+    required_keys = ["conversation", "agent_prompt"]
     output_type = "pass_fail"
     tier = "tier06"
 
