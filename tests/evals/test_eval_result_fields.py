@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import gc
+import inspect
 import pickle
 
 import pytest
 
 from fi.evals import EvalResult, evaluate
+from fi.evals.core import result as result_module
 
 FIELDS = [
     "eval_name", "score", "passed", "reason", "latency_ms", "status", "error", "metadata", "usage",
@@ -54,20 +57,45 @@ def test_saved_data_follows_a_verdict_that_is_assigned_or_replaced():
     assert copied != EvalResult("x", score=0.9)
 
 
-@pytest.mark.parametrize("changes", [
-    {}, {"eval_name": "y"}, {"eval_name": "y", "score": 0.8}, {"metadata": {"a": 1}, "score": 0.8},
-], ids=lambda changes: "+".join(changes) or "nothing")
-def test_replace_tells_a_given_verdict_from_a_copied_one(changes):
-    derived = EvalResult("x", score=0.9)
-    explicit = EvalResult("x", score=0.9, passed=True)
+@pytest.mark.parametrize("result, passed", [
+    (EvalResult("x", score=0.9), True), (EvalResult("x", score=0.9, passed=False), False),
+], ids=["derived", "given"])
+def test_replace_hands_the_verdict_on_unless_passed_is_none(result, passed):
+    rescored = dataclasses.replace(result, score=0.2)
+    assert (rescored.passed, rescored.explicit_passed) == (passed, passed)
 
-    assert dataclasses.replace(derived, **changes).explicit_passed is None
-    assert dataclasses.replace(explicit, **changes).explicit_passed is True
-    for verdict in (True, False):
-        # The verdict counts as given wherever it stands among the changes.
-        for given in ({**changes, "passed": verdict}, {"passed": verdict, **changes}):
-            assert dataclasses.replace(derived, **given).explicit_passed is verdict
-            assert dataclasses.replace(explicit, **given).passed is verdict
+    derived = dataclasses.replace(result, score=0.2, passed=None)
+    assert (derived.passed, derived.explicit_passed) == (False, None)
+
+
+def test_the_constructor_and_the_schema_show_the_fields():
+    pydantic = pytest.importorskip("pydantic")
+
+    assert list(inspect.signature(EvalResult).parameters) == FIELDS
+    # Everything else here is refused by some readers, for example an InitVar.
+    assert list(EvalResult.__dataclass_fields__) == FIELDS
+    for mode in ("validation", "serialization"):
+        assert list(pydantic.TypeAdapter(EvalResult).json_schema(mode=mode)["properties"]) == FIELDS
+
+
+def test_a_failed_result_stays_failed_when_a_library_reads_its_saved_data():
+    saved = dataclasses.asdict(EvalResult("x", score=0.2))
+    # What dacite does: every declared name in order, with its default when it was not saved.
+    values = {f.name: saved.get(f.name, f.default) for f in EvalResult.__dataclass_fields__.values()}
+
+    assert EvalResult(**values).passed is False
+    assert EvalResult(**values) == EvalResult("x", score=0.2)
+
+
+@pytest.mark.parametrize("library", ["dacite", "msgspec"])
+def test_libraries_read_and_write_the_result(library):
+    module = pytest.importorskip(library)
+    result = EvalResult("x", score=0.2)
+    saved = dataclasses.asdict(result)
+
+    read = module.from_dict(EvalResult, saved) if library == "dacite" else module.convert(saved, EvalResult)
+    assert read == result
+    assert read.passed is False
 
 
 @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
@@ -119,11 +147,75 @@ def test_a_class_built_on_the_result_keeps_its_own_post_init():
             self.score = percent / 100
             super().__post_init__()
 
+    class Noting:
+        def __post_init__(self):
+            super().__post_init__()
+            self.note = f"{self.eval_name}: {self.passed}"
+
+    class Mixed(Noting, EvalResult):
+        pass
+
     assert Noted("x", score=0.9).note == "x: True"
-    copied = dataclasses.replace(Noted("x", score=0.9), score=0.2)
-    assert (copied.passed, copied.explicit_passed, copied.note) == (False, None, "x: False")
-    assert dataclasses.replace(Noted("x", score=0.9, passed=True), score=0.2).passed is True
+    assert dataclasses.replace(Noted("x", score=0.9), score=0.2, passed=None).note == "x: False"
     assert Scaled("x", percent=20).note == "x: False"
+    assert Mixed("x", score=0.2).note == "x: False"
+
+
+@dataclasses.dataclass(slots=True)
+class Slotted(EvalResult):
+    team: str = ""
+    size: dataclasses.InitVar[int] = 0
+
+    def __post_init__(self, size):
+        super(Slotted, self).__post_init__()
+        self.team += "!" * size
+
+
+class PlainSlot(EvalResult):
+    __slots__ = ("team",)
+
+    def __init__(self, eval_name, score, team):
+        super().__init__(eval_name, score)
+        self.team = team
+
+
+class OwnState(EvalResult):
+    team = "none"
+
+    def __setstate__(self, state):
+        self.__dict__.update(state, team="read")
+
+
+@pytest.mark.parametrize("make, team", [
+    (lambda: Slotted("x", 0.2, team="a", size=1), "a!"),
+    (lambda: PlainSlot("x", 0.2, "a"), "a"),
+    (lambda: OwnState("x", 0.2), "read"),
+], ids=["slots=True", "__slots__", "__setstate__"])
+def test_a_class_built_on_the_result_is_copied_by_its_own_rules(make, team):
+    result = make()
+    again = [pickle.loads(pickle.dumps(result, protocol)) for protocol in range(2, pickle.HIGHEST_PROTOCOL + 1)]
+
+    for copied in (*again, copy.copy(result), copy.deepcopy(result)):
+        assert (copied.eval_name, copied.passed, copied.team) == ("x", False, team)
+
+
+@pytest.mark.parametrize("base", [Exception, dict])
+def test_a_result_can_share_a_class_with_a_builtin_type(base):
+    class Joined(EvalResult, base):
+        pass
+
+    assert Joined("x", score=0.2).passed is False
+    assert Joined("x", score=0.2).explicit_passed is None
+
+
+def test_a_result_that_is_gone_leaves_no_mark_behind():
+    results = [EvalResult("x", score=0.9) for _ in range(100)]
+    ids = {id(result) for result in results}
+    assert ids <= set(result_module._BY_CUTOFF)
+
+    del results
+    gc.collect()
+    assert not ids & set(result_module._BY_CUTOFF)
 
 
 def test_match_reads_the_fields_in_constructor_order():

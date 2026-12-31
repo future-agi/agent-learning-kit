@@ -5,27 +5,22 @@ EvalResult is the ONE result type returned by evaluate() and all engines.
 BatchResult wraps multiple EvalResults when running several evals at once.
 """
 
-from dataclasses import InitVar, dataclass, field
+import copyreg
+from dataclasses import dataclass, field
 from typing import Any, Dict, Iterator, List, Optional
+from weakref import WeakValueDictionary
 
 from ..llm.usage import aggregate_usage
 
-
-class _VerdictSource:
-    """Marks for where a verdict came from. As slots they stay out of vars() and asdict()."""
-
-    __slots__ = ("_by_cutoff", "_copied_verdict")
+# Results whose verdict the score cutoff made, by id(). The mark is kept here because
+# an attribute or a slot of the result would show in saved data and limit its subclasses.
+_BY_CUTOFF: "WeakValueDictionary[int, EvalResult]" = WeakValueDictionary()
 
 
 @dataclass
-class EvalResult(_VerdictSource):
+class EvalResult:
     """The unified result type returned by evaluate() and all engines."""
 
-    # Not a field of the result: replace() reads it here and hands it to the copy.
-    # It has to stand before ``passed``, see __new__.
-    _explicit_passed: InitVar[Optional[bool]] = field(
-        default=property(lambda self: self.explicit_passed), kw_only=True
-    )
     eval_name: str
     score: Optional[float] = None
     passed: Optional[bool] = None
@@ -36,31 +31,9 @@ class EvalResult(_VerdictSource):
     metadata: Dict[str, Any] = field(default_factory=dict)
     usage: Optional[Dict[str, Any]] = None
 
-    def __new__(cls, *args: Any, **kwargs: Any) -> "EvalResult":
-        self = super().__new__(cls)
-        # replace() names the changed fields first and then the others in field order.
-        # A ``passed`` after ``_explicit_passed`` is therefore the old verdict, not a new one.
-        names = list(kwargs)
-        self._copied_verdict = ()
-        if "_explicit_passed" in names and "passed" in names[names.index("_explicit_passed"):]:
-            self._copied_verdict = (kwargs["_explicit_passed"],)
-        return self
-
-    def __init_subclass__(cls, **kwargs: Any) -> None:
-        super().__init_subclass__(**kwargs)
-        own = cls.__dict__.get("__post_init__")
-        if own is not None:
-            # dataclass hands ``_explicit_passed`` to __post_init__ as the first argument.
-            # A class built on the result does not have to know about it.
-            def __post_init__(self: Any, *init_vars: Any) -> None:
-                own(self, *init_vars[1:])
-
-            cls.__post_init__ = __post_init__
-
-    def __post_init__(self, _explicit_passed: Any = None) -> None:
-        if self._copied_verdict:
-            self.passed = self._copied_verdict[0]
-        # Auto-derive passed from score if not explicitly set
+    def __post_init__(self) -> None:
+        # Auto-derive passed from score if not explicitly set. dataclasses.replace()
+        # sets the verdict of the original, unless it is called with passed=None.
         if self.passed is None and self.score is not None:
             self.passed = self.score >= 0.5
             self._by_cutoff = True
@@ -70,15 +43,21 @@ class EvalResult(_VerdictSource):
             self._by_cutoff = False
         super().__setattr__(name, value)
 
-    def __getstate__(self) -> tuple:
-        # Pickle protocols 0 and 1 refuse slots without this method.
-        return self.__dict__, {"_by_cutoff": getattr(self, "_by_cutoff", False)}
+    @property
+    def _by_cutoff(self) -> bool:
+        return _BY_CUTOFF.get(id(self)) is self
+
+    @_by_cutoff.setter
+    def _by_cutoff(self, value: bool) -> None:
+        if value:
+            _BY_CUTOFF[id(self)] = self
+        else:
+            _BY_CUTOFF.pop(id(self), None)
 
     @property
     def explicit_passed(self) -> Optional[bool]:
         """Verdict supplied by the evaluator, before the default score cutoff."""
-        # The mark is missing on a result that an older version saved with pickle.
-        return None if getattr(self, "_by_cutoff", False) else self.passed
+        return None if self._by_cutoff else self.passed
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize result to a dictionary, preserving usage when present."""
@@ -95,6 +74,19 @@ class EvalResult(_VerdictSource):
         if self.usage is not None:
             data["usage"] = dict(self.usage)
         return data
+
+
+def _reduce_result(result: EvalResult) -> tuple:
+    """Let pickle and copy carry the cutoff mark next to the fields."""
+    make, args, state, *items = result.__reduce_ex__(2)
+    if result._by_cutoff:
+        state = (state, {"_by_cutoff": True})
+    return (make, args, state, *items)
+
+
+# Not a method of the result: a subclass keeps the default protocol, and libraries such
+# as jsonpickle, which look for one on the class, keep writing the plain fields.
+copyreg.pickle(EvalResult, _reduce_result)
 
 
 @dataclass
