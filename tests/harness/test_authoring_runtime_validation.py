@@ -61,6 +61,7 @@ from fi.alk.harness.source_model import (
     SourceModel,
     SourceTable,
 )
+from fi.alk.harness.world.errors import WorldUnavailable, WorldUsageError
 from fi.alk.harness.world_ir import (
     WorldIR,
     WorldRow,
@@ -6606,3 +6607,510 @@ def test_check_setups_preserves_bounded_simulator_failure_and_diagnostics_across
     assert len(err.failure.message) <= 2000
     assert err.failure.details.get("scenario_keys") == ["case_alpha", "case_beta"]
     assert any(d.code == "ready_condition_invalid" for d in err.diagnostics)
+
+
+class _HostedTables:
+    """A world that holds only database tables, with the hosted world's errors."""
+
+    def __init__(self, tables):
+        self._tables = tables
+
+    def _visible_tables(self):
+        return sorted(self._tables)
+
+    def read_only(self):
+        return self
+
+    def state(self):
+        if not self._tables:
+            raise WorldUnavailable("this world's public schema holds no tables to observe")
+        return {name: list(rows) for name, rows in self._tables.items()}
+
+    def put(self, collection, record, *, key=""):
+        if collection not in self._tables:
+            raise WorldUsageError(f"{collection!r} is not a table in this world")
+        self._tables[collection].append(record)
+
+
+READY_CUSTOMERS = (
+    "def ready(world):\n"
+    "    customers = world.state().get('customers', {})\n"
+    "    return None if 'C-1' in customers else 'C-1 is missing'\n"
+)
+READY_TICKETS = (
+    "def ready(world):\n"
+    "    return None if world.state()['tickets'] else 'no open ticket'\n"
+)
+CUSTOMERS = {"customers": {"C-1": {"name": "Ada"}}}
+
+
+@pytest.fixture
+def validate_scenarios(tmp_path, monkeypatch):
+    """Run `validate_and_repair` over real scenario code; return its error, or None, and the repair requests."""
+    from unittest.mock import AsyncMock
+
+    from fi.alk.harness import (
+        authoring_runtime_validation as module,
+        bundle_author_v2,
+        hosted_entrypoint,
+        process_preflight,
+        scenario_tools,
+    )
+    from fi.alk.harness.scenario import Scenario
+
+    authoring = tmp_path / "authoring"
+    source = tmp_path / "source"
+    authoring.mkdir()
+    source.mkdir()
+    secrets = tmp_path / "execution-secrets.json"
+    secrets.write_text("{}")
+    provider = SimpleNamespace(
+        provision=AsyncMock(return_value=[SimpleNamespace(endpoints={}, world_index=0)]),
+        reset=AsyncMock(),
+        close=AsyncMock(),
+    )
+    monkeypatch.setattr(process_preflight, "preflight_bundle", lambda *args, **kwargs: None)
+    monkeypatch.setattr(module, "_runtime_provider", lambda *args, **kwargs: provider)
+    monkeypatch.setattr(module, "play_this_attempt", AsyncMock())
+    monkeypatch.setenv("ALK_HELD_CASE_ROUNDS", "0")  # no live proof here, so every case would go back to its writer
+
+    def run(scenarios, *, state=None, sqlite_tables=(), hosted=None, world=None, generic=True, repaired=()):
+        """Each item of ``repaired`` is what one repair turn writes: a scenario's setup and ready by key. A turn past
+        the last one fails."""
+        scenarios = dict(scenarios)
+        turns = iter(repaired)
+        if state is not None:
+            (authoring / "state.json").write_text(json.dumps(state))
+        with sqlite3.connect(authoring / "world.sqlite") as connection:
+            for table in sqlite_tables:
+                connection.execute(f"CREATE TABLE {table} (id TEXT)")
+
+        def compile_bundle(*, output, **kwargs):
+            for key, (setup, ready) in scenarios.items():
+                folder = output / "scenarios" / key
+                (folder / "checks").mkdir(parents=True)
+                (folder / "scenario.json").write_text(
+                    json.dumps({"scenario_key": key, "sub_goals": ["works"], "instruction": "test"})
+                )
+                (folder / "setup.py").write_text(setup)
+                (folder / "ready.py").write_text(ready)
+                (folder / "checks" / "works.py").write_text("def check(world, calls):\n    return True\n")
+            (output / "contract.json").write_text('{"modality":"chat","tools":[]}')
+            return SimpleNamespace(
+                runtime=BundleRuntimeV2(kind=RuntimeKindV2.PROCESS, evidence_seam=EvidenceSeam.HTTP_TOOL)
+            )
+
+        async def create(*args, **kwargs):
+            return world or _HostedTables({name: list(rows) for name, rows in (hosted or {}).items()})
+
+        monkeypatch.setattr(bundle_author_v2, "author_bundle_v2", compile_bundle)
+        monkeypatch.setattr(
+            hosted_entrypoint, "ProcessWorldFactory", lambda *args: SimpleNamespace(create=create)
+        )
+        validated = SimpleNamespace(
+            job_id="validation-adopted-state",
+            agent=SimpleNamespace(secret_refs={}),
+            scenario_count=len(scenarios),
+            seed=0,
+            runtime=SimpleNamespace(cpu_units=1, memory_mb=4096),
+            metadata={},
+        )
+        repairs = []
+
+        async def validate(_job, source, authoring):
+            return await validate_once(
+                validated, source, authoring, secrets_path=secrets, local_runtime=True, skip_invariants=True
+            )
+
+        async def repair(phase, guidance):
+            assert phase == "scenarios"
+            repairs.append(guidance)
+            turn = next(turns, None)
+            if turn is None:
+                return 1
+            scenarios.update(turn)
+            (authoring / "suite.json").write_text(json.dumps(scenarios))
+            return 0
+
+        def suite(_authoring):
+            return [
+                Scenario(name=key, scenario_key=key, sub_goals=["works"], setup_code=setup, ready_code=ready)
+                for key, (setup, ready) in scenarios.items()
+            ]
+
+        monkeypatch.setattr(scenario_tools, "load_scenarios", suite)
+        monkeypatch.setattr(scenario_tools, "write_scenarios", lambda *_args: None)
+        job = SimpleNamespace(metadata={"generic_harness_v1": generic}, scenario_count=len(scenarios))
+        try:
+            asyncio.run(validate_and_repair(job, source, authoring, validate=validate, repair=repair))
+        except (RuntimeValidationError, ValueError) as error:  # a rejected repair is a ValueError
+            return error, repairs
+        return None, repairs
+
+    return run
+
+
+@pytest.mark.parametrize("generic", [True, False])
+@pytest.mark.parametrize(
+    ("setup", "ready", "hosted", "cause"),
+    [
+        pytest.param(
+            "", READY_CUSTOMERS, {"tickets": []}, "(ready precondition did not hold)", id="ready-is-false"
+        ),
+        pytest.param(
+            "",
+            "def ready(world):\n    return None if world.state()['customers']['C-1'] else 'missing'\n",
+            {"tickets": []},
+            "(ready: ready_broken: ",
+            id="ready-raises",
+        ),
+        pytest.param(
+            "def setup(world):\n    world.put('customers', {'name': 'Bo'}, key='C-2')\n",
+            "",
+            {"tickets": []},
+            "(setup: world_usage: ",
+            id="setup-raises",
+        ),
+        pytest.param("", READY_CUSTOMERS, {}, "(ready: world_unavailable: ", id="no-tables-at-all"),
+        pytest.param(
+            "",
+            "def ready(world):\n"
+            "    s = world.state() or {}\n"
+            "    return None if s['customers']['C-1'] and s['tickets'] else 'missing'\n",
+            {"tickets": []},
+            "(ready: ready_broken: ",
+            id="ready-needs-a-table-too",
+        ),
+        pytest.param(
+            "",
+            "def ready(world):\n"
+            "    s = world.state()\n"
+            "    s = s['customers']\n"
+            "    return None if 'C-1' in s else 'missing'\n",
+            {},
+            "(ready: world_unavailable: ",
+            id="no-tables-and-the-name-is-used-again",
+        ),
+    ],
+)
+def test_a_scenario_that_still_needs_the_agents_own_state_after_repair_stops_the_build(
+    validate_scenarios, generic, setup, ready, hosted, cause
+):
+    rewritten = [{"refund": tuple(code and f"{code}# try {turn}\n" for code in (setup, ready))} for turn in (1, 2)]
+    error, repairs = validate_scenarios(
+        {"refund": (setup, ready)}, state=CUSTOMERS, hosted=hosted, generic=generic, repaired=rewritten
+    )
+
+    why = "refund: adopted_state_not_hosted: the scenario uses customers, which the agent keeps in its own state"
+    assert [why in guidance and cause in guidance for guidance in repairs] == [True, True]
+    assert why in str(error) and cause in str(error)
+    assert error.failure.code == "adopted_state_not_hosted"
+    assert error.failure.domain.value == "environment"
+    assert error.failure.retryable is False
+
+
+NEEDS_NOTHING = ("", "def ready(world):\n    return None\n")
+
+
+@pytest.mark.parametrize("generic", [True, False])
+@pytest.mark.parametrize(
+    "repaired",
+    [
+        pytest.param([{"refund": NEEDS_NOTHING}], id="first-turn"),
+        pytest.param(
+            [
+                {"refund": ("", "def ready(world):\n    return None if world.state()['customers'] else 'none'\n")},
+                {"refund": NEEDS_NOTHING},
+            ],
+            id="second-turn",
+        ),
+    ],
+)
+def test_a_repair_that_takes_the_agents_own_state_out_of_ready_lets_the_build_finish(
+    validate_scenarios, generic, repaired
+):
+    error, repairs = validate_scenarios(
+        {"refund": ("", READY_CUSTOMERS)}, state=CUSTOMERS, generic=generic, repaired=repaired
+    )
+
+    assert error is None
+    assert len(repairs) == len(repaired)
+
+
+@pytest.mark.parametrize(
+    ("turn", "rejected"),
+    [
+        pytest.param({}, "scenario_repair_no_material_change", id="nothing-changed"),
+        pytest.param({"other": NEEDS_NOTHING}, "scenario_repair_count_mismatch", id="a-scenario-too-many"),
+    ],
+)
+def test_a_repair_that_is_rejected_each_time_ends_the_build_with_the_rejection(
+    validate_scenarios, capsys, turn, rejected
+):
+    """Not with a `RuntimeValidationError`: that ends the build for good, and a second attempt can still finish it."""
+    error, repairs = validate_scenarios({"refund": ("", READY_CUSTOMERS)}, state=CUSTOMERS, repaired=[turn] * 3)
+
+    assert len(repairs) == 3
+    assert "adopted_state_not_hosted: the scenario uses customers" in repairs[0]
+    assert "adopted_state_not_hosted: the scenario uses customers" in capsys.readouterr().out
+    assert type(error) is ValueError
+    assert str(error) == rejected
+
+
+@pytest.mark.parametrize(
+    ("ready", "world"),
+    [
+        pytest.param(
+            READY_CUSTOMERS,
+            {"state": CUSTOMERS, "sqlite_tables": ("customers",), "hosted": {"customers": []}},
+            id="the-world-database-holds-it",
+        ),
+        pytest.param(
+            READY_CUSTOMERS,
+            {"state": CUSTOMERS, "hosted": {"customers": []}},
+            id="only-the-hosted-database-holds-it",
+        ),
+        pytest.param(READY_TICKETS, {"hosted": {"tickets": []}}, id="no-frozen-state"),
+        pytest.param(READY_TICKETS, {"state": CUSTOMERS, "hosted": {"tickets": []}}, id="unrelated-collection"),
+    ],
+)
+def test_any_other_ready_failure_still_goes_to_repair(validate_scenarios, ready, world):
+    error, repairs = validate_scenarios({"refund": ("", ready)}, **world)
+
+    assert len(repairs) == 1
+    assert "adopted_state_not_hosted" not in repairs[0]
+    assert error.failure.code == "ready_not_ready"
+
+
+_OPEN_TICKET = "[t for t in s['tickets'] if t['customer'] == 'C-1']"
+
+
+@pytest.mark.parametrize("generic", [True, False])
+@pytest.mark.parametrize(
+    ("setup", "ready"),
+    [
+        pytest.param("", f"    s = world.state() or {{}}\n    return bool({_OPEN_TICKET})\n", id="a-field-has-the-name"),
+        pytest.param(
+            "",
+            "    for name, rows in world.state().items():\n"
+            "        if name == 'tickets' and any(t['customer'] == 'C-1' for t in rows):\n"
+            "            return None\n"
+            "    return 'no ticket'\n",
+            id="a-walk-that-picks-a-table",
+        ),
+        pytest.param(
+            "",
+            "    return any(t['customer'] == 'C-1' for rows in world.state().values() for t in rows)\n",
+            id="a-walk-over-everything",
+        ),
+        pytest.param(
+            "",
+            "    s = world.state()\n    s = s['tickets'][-1]\n    return s['status'] == 'open'\n",
+            id="the-name-is-used-again",
+        ),
+        pytest.param(
+            "",
+            "    def last(s, name):\n"
+            "        return s[name][-1]\n"
+            "    return last(world.state(), 'tickets')['status'] == 'open'\n",
+            id="the-state-goes-to-a-helper",
+        ),
+        pytest.param(
+            "",
+            "    def rows(s):\n"
+            "        return [row for held in s.values() for row in held]\n"
+            "    return any(t['customer'] == 'C-1' for t in rows(world.state()))\n",
+            id="a-helper-walks-over-everything",
+        ),
+        pytest.param(
+            "",
+            f"    s = world.state()\n    most = s.get('status', {{}}).get('most', 5)\n    return 0 < len({_OPEN_TICKET}) < most\n",
+            id="a-lookup-with-a-default",
+        ),
+        pytest.param(
+            "",
+            f"    s = world.state()\n    most = s['status']['most'] if 'status' in s else 5\n    return 0 < len({_OPEN_TICKET}) < most\n",
+            id="a-lookup-behind-a-guard",
+        ),
+        pytest.param(
+            "",
+            f"    s = world.state()\n    return bool({_OPEN_TICKET} or s['customer']['C-1'])\n",
+            id="a-lookup-that-is-one-of-two-ways",
+        ),
+        pytest.param(
+            "",
+            "    s = world.state()\n"
+            "    try:\n"
+            "        rows = s['tickets']\n"
+            "    except KeyError:\n"
+            "        rows = s['customer']\n"
+            "    return any(t['customer'] == 'C-1' for t in rows)\n",
+            id="a-lookup-that-is-the-fallback",
+        ),
+        pytest.param(
+            "",
+            "    most = world.state().get('status', {}).get('most', 5)\n"
+            "    return bool(world.query(f'SELECT * FROM tickets LIMIT {most}'))\n",
+            id="the-table-is-read-with-sql",
+        ),
+        pytest.param(
+            "def setup(world):\n    world.state().get('status')\n",
+            f"    s = world.state()\n    return bool({_OPEN_TICKET})\n",
+            id="only-setup-looks-it-up",
+        ),
+    ],
+)
+def test_a_ready_that_waits_for_a_hosted_row_is_repaired(validate_scenarios, generic, setup, ready):
+    tickets = [{"customer": "C-9", "status": "closed"}]
+    ready = "def ready(world):\n" + ready
+    adds_the_row = "def setup(world):\n    world.put('tickets', {'customer': 'C-1', 'status': 'open'})\n"
+
+    class World(_HostedTables):
+        def query(self, _sql):
+            return [ticket for ticket in tickets if ticket["status"] == "open"]
+
+    error, repairs = validate_scenarios(
+        {"refund": (setup, ready)},
+        state={"customer": {"C-1": {"name": "Ada"}}, "status": {"most": 5}},
+        world=World({"tickets": tickets}),
+        generic=generic,
+        repaired=[{"refund": (adds_the_row, ready)}],
+    )
+
+    assert error is None
+    assert len(repairs) == 1
+    assert "adopted_state_not_hosted" not in repairs[0]
+
+
+def test_a_ready_failure_goes_to_repair_when_the_hosted_tables_cannot_be_listed(validate_scenarios):
+    class Unreachable(_HostedTables):
+        def _visible_tables(self):
+            raise ConnectionError("database is gone")
+
+    error, repairs = validate_scenarios(
+        {"refund": ("", READY_CUSTOMERS)}, state=CUSTOMERS, world=Unreachable({"tickets": []})
+    )
+
+    assert len(repairs) == 1
+    assert error.failure.code == "ready_not_ready"
+
+
+def test_the_tables_of_a_real_hosted_world_are_not_reported_as_missing(tmp_path):
+    import random
+
+    from fi.alk.harness.authoring_runtime_validation import _adopted_state_error
+    from fi.alk.harness.scenario_source import _compile_entry
+    from fi.alk.harness.world.handle import HostedWorld
+
+    (tmp_path / "state.json").write_text(json.dumps(CUSTOMERS))
+    scenario = SimpleNamespace(
+        scenario_key="refund",
+        setup=_compile_entry("", label="setup", entry="setup", defer_execution=True),
+        ready=_compile_entry(READY_CUSTOMERS, label="ready", entry="ready", defer_execution=True),
+    )
+
+    def error_with(table, code="ready_not_ready"):
+        store = SimpleNamespace(query=lambda _sql, _params=(): [{"tablename": table}])
+        world = HostedWorld(store, 0, random.Random(0), {table: 0})
+        return asyncio.run(
+            _adopted_state_error(world, tmp_path, scenario, phase="ready", code=code, detail="not held")
+        )
+
+    assert error_with("tickets").failure.code == "adopted_state_not_hosted"
+    assert error_with("customers") is None
+    assert error_with("tickets", code="ready_timeout") is None
+
+
+def test_a_world_whose_scenarios_hold_is_not_stopped_for_its_frozen_state(validate_scenarios):
+    error, repairs = validate_scenarios(
+        {"refund": ("", READY_TICKETS)}, state=CUSTOMERS, hosted={"tickets": [{"id": "T-1"}]}
+    )
+
+    assert error is None
+    assert repairs == []
+
+
+@pytest.mark.parametrize("generic", [True, False])
+@pytest.mark.parametrize(
+    ("repaired", "code"),
+    [
+        pytest.param([], "adopted_state_not_hosted", id="neither"),
+        pytest.param([{"b_refund": NEEDS_NOTHING}], "ready_not_ready", id="the-one-on-agent-state"),
+        pytest.param([{"a_ticket": NEEDS_NOTHING}], "adopted_state_not_hosted", id="the-one-on-a-table"),
+        pytest.param([{"a_ticket": NEEDS_NOTHING}, {"b_refund": NEEDS_NOTHING}], None, id="both-one-by-one"),
+    ],
+)
+def test_scenarios_that_fail_together_are_repaired_together(validate_scenarios, generic, repaired, code):
+    error, repairs = validate_scenarios(
+        {"a_ticket": ("", READY_TICKETS), "b_refund": ("", READY_CUSTOMERS)},
+        state=CUSTOMERS,
+        hosted={"tickets": []},
+        generic=generic,
+        repaired=repaired,
+    )
+
+    assert "a_ticket: ready" in repairs[0] and "b_refund: adopted_state_not_hosted" in repairs[0]
+    assert (error.failure.code if error else None) == code
+
+
+@pytest.mark.parametrize(
+    ("body", "used"),
+    [
+        ("return world.state()['orders']", ("orders",)),
+        ("return (world.state() or {}).get('orders')", ("orders",)),
+        ("state = world.state()\n    return 'orders' in state", ("orders",)),
+        ("state = world.state()\n    return [state[name] for name in ('orders', 'tickets')]", ("orders",)),
+        ("return rows(world.state(), 'orders')", ("orders",)),
+        ("return rows(world.state(), 'tickets')", ()),
+        ("state = world.state().copy()\n    return state['tickets']", ()),
+        ("return world.change('orders', 'O-1', {'status': 'late'})", ("orders",)),
+        ("return [name for name, held in world.state().items() if not held]", ("orders", "status")),
+        ("state = world.state()\n    return state['tickets'] or f'only {list(state.keys())}'", ()),
+        ("return world.state()['tickets'][0]['status'] == 'open'", ()),
+        ("return world.calls", ()),
+        ("return (", ()),
+    ],
+)
+def test_the_collections_a_scenario_uses_are_read_from_its_code(body, used):
+    from fi.alk.harness.adopted_state import collections_used
+
+    assert collections_used(f"def ready(world):\n    {body}\n", frozenset({"orders", "status"})) == used
+
+
+@pytest.mark.parametrize(
+    ("body", "used"),
+    [
+        ("return world.state().get('orders')", ("orders",)),
+        ("return world.state()['orders'] and world.state()['tickets']", ("orders",)),
+        ("return world.state('orders') and world.state('tickets')", ("orders",)),
+        ("state = world.state()\n    state = world.state() or {}\n    return state['orders']", ("orders",)),
+        ("world.put('tickets', {})\n    world.put('orders', {})", ("orders",)),
+        ("return world.state().get('orders') or world.state()['tickets']", ()),
+        ("return world.state().get('orders') or world.query('select 1 from public.TICKETS')", ()),
+        ("return world.state().get('orders') or 'no tickets_old'", ("orders",)),
+        ("s = world.state()\n    return s['tickets'] or s['orders']", ()),
+        ("s = world.state()\n    if not s['tickets']:\n        return s['orders']", ()),
+        ("s = world.state()\n    if 'orders' not in s:\n        return s['tickets']\n    return s['orders']", ()),
+        ("s = world.state()\n    if not s['tickets']:\n        return 'none'\n    return s['orders']", ("orders",)),
+        ("s = world.state()\n    try:\n        s['orders']\n    except KeyError:\n        return s['tickets']", ()),
+        ("s = world.state()\n    try:\n        s['tickets']\n    except KeyError:\n        return s['orders']", ()),
+        ("s = world.state()\n    match s['tickets']:\n        case []:\n            return s['orders']", ()),
+        ("state = world.state() and world.calls\n    return state['orders']", ()),
+        ("return rows(world.state(), 'orders')", ()),
+        ("return list(world.state())", ()),
+    ],
+)
+def test_a_hosted_table_leaves_only_the_collections_the_code_cannot_do_without(body, used):
+    from fi.alk.harness.adopted_state import collections_used
+
+    source = f"def ready(world):\n    {body}\n"
+    assert collections_used(source, frozenset({"orders", "status"}), frozenset({"tickets"})) == used
+
+
+def test_the_message_names_at_most_ten_collections():
+    from fi.alk.harness.adopted_state import not_carried_message
+
+    message = not_carried_message([f"c{index:02d}" for index in range(12)])
+
+    assert "c09 and 2 more, which" in message
+    assert "c10" not in message

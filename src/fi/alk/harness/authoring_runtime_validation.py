@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from . import (
+    adopted_state,
     bundle_v2,
     call_runner,
     failure_record,
@@ -2462,6 +2463,63 @@ def _unsupported_chat_ingress_error(
     )
 
 
+# Failures a collection missing from the hosted world can cause. A timeout, a driver fault or a state over its cap has
+# its own cause, and running again can clear it.
+_MISSING_DATA_CODES = frozenset(
+    {"setup_crashed", "ready_broken", "ready_not_ready", "world_usage", "world_unavailable"}
+)
+
+
+async def _adopted_state_error(
+    world, authoring: Path, scenario: Scenario, *, phase: str, code: str, detail: str
+) -> RuntimeValidationError | None:
+    """The error for a failed setup or ready that uses data only the agent's own state holds, else None.
+
+    Its diagnostic is the one any failed setup or ready has, so it gets the same repair turns. The failure code is what
+    the build stops with when a repaired scenario still needs that data.
+    """
+    from .diagnostics import HarnessDiagnostic
+    from .job import FailureDomain, HarnessFailure, HarnessStage
+
+    if code not in _MISSING_DATA_CODES:
+        return None
+    carried = await asyncio.to_thread(adopted_state.carried_collections, authoring)
+    if not carried:
+        return None
+    try:
+        hosted = frozenset(await asyncio.to_thread(world._visible_tables))
+    except Exception:
+        # Which collections are missing is then unknown, so the scenario's own failure is reported.
+        logger.warning("could not list the hosted world's tables", exc_info=True)
+        return None
+    # Only the code that failed: what ready needs did not break setup, and a setup that ran had what it needs.
+    failed = scenario.setup if phase == "setup" else scenario.ready
+    used = adopted_state.collections_used(getattr(failed, "_alk_source", ""), carried - hosted, hosted)
+    if not used:
+        return None
+    message = f"{scenario.scenario_key}: {adopted_state.not_carried_message(used)} ({detail})"
+    return RuntimeValidationError(
+        "scenarios",
+        message,
+        diagnostics=(
+            HarnessDiagnostic.create(
+                stage=HarnessStage.VALIDATING_SCENARIOS,
+                component="runtime_validation",
+                code="generated_setup_invalid" if phase == "setup" else "ready_condition_invalid",
+                message=message,
+            ),
+        ),
+        failure=HarnessFailure(
+            domain=FailureDomain.ENVIRONMENT,
+            stage=HarnessStage.VALIDATING_SCENARIOS,
+            code=adopted_state.NOT_HOSTED,
+            message=message,
+            retryable=False,
+            details={"scenario_key": scenario.scenario_key, "phase": phase},
+        ),
+    )
+
+
 def unsupported_voice_transport_error(
     refusal: UnsupportedTargetRefusal,
 ) -> RuntimeValidationError:
@@ -3674,6 +3732,7 @@ async def validate_once(
                         ordered = sorted(
                             carried_failures,
                             key=lambda item: (
+                                item[1].code != adopted_state.NOT_HOSTED,
                                 0 if item[1].domain is not FailureDomain.AGENT else 1,
                                 item[0],
                             ),
@@ -3809,6 +3868,16 @@ async def validate_once(
                         from .diagnostics import HarnessDiagnostic
                         from .job import FailureDomain, HarnessFailure, HarnessStage
 
+                        not_hosted = await _adopted_state_error(
+                            world,
+                            authoring,
+                            scenario,
+                            phase=name,
+                            code=result.failure.code,
+                            detail=f"{name}: {result.failure.code}: {result.failure.message}",
+                        )
+                        if not_hosted is not None:
+                            raise not_hosted
                         detail = f"{scenario.scenario_key}: {name}: {result.failure}"
                         try:
                             domain = FailureDomain(result.failure.domain)
@@ -3891,6 +3960,16 @@ async def validate_once(
                             from .diagnostics import HarnessDiagnostic
                             from .job import FailureDomain, HarnessFailure, HarnessStage
 
+                            not_hosted = await _adopted_state_error(
+                                world,
+                                authoring,
+                                scenario,
+                                phase=name,
+                                code="ready_not_ready",
+                                detail="ready precondition did not hold",
+                            )
+                            if not_hosted is not None:
+                                raise not_hosted
                             detail = (
                                 f"{scenario.scenario_key}: ready precondition did not hold"
                             )
