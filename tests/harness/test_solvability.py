@@ -841,3 +841,185 @@ def test_bug30_resolve_reference_model_precedence_and_validation(
     written = json.loads(stale_cov.read_text(encoding="utf-8"))
     assert written["runner_fatal"] is True
     assert "Unsupported ALK_SOLVABILITY_MODEL" in written["runner_error"]
+
+
+def test_cli_solvability_establishes_isolation_before_runner_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from fi.alk.harness import cli, privilege, solvability
+
+    authoring, source = _setup_authoring(tmp_path)
+    args = build_parser().parse_args(
+        [
+            "solvability",
+            "--authoring",
+            str(authoring),
+            "--source",
+            str(source),
+            "--k",
+            "1",
+            "--per-category",
+            "1",
+        ]
+    )
+
+    # 1. Normal path: establish_isolation() and disable_dumpable() run BEFORE run_solvability().
+    events: list[str] = []
+
+    def fake_establish():
+        events.append("establish_isolation")
+        return privilege.IsolationMode.PER_USER
+
+    def fake_dumpable():
+        events.append("disable_dumpable")
+        raise OSError("not supported on host")
+
+    async def fake_run_solvability(**kwargs):
+        events.append("run_solvability")
+        return {"kept_count": 1}
+
+    monkeypatch.setattr(privilege, "establish_isolation", fake_establish)
+    monkeypatch.setattr(privilege, "disable_dumpable", fake_dumpable)
+    monkeypatch.setattr(solvability, "run_solvability", fake_run_solvability)
+
+    rc = asyncio.run(cli._solvability(args))
+    assert rc == 0
+    assert events == ["establish_isolation", "disable_dumpable", "run_solvability"]
+
+    # 2. Fail-closed path: IsolationUnavailable returns exit code 2 without invoking run_solvability().
+    events.clear()
+
+    def failing_establish():
+        events.append("establish_isolation_failed")
+        raise privilege.IsolationUnavailable("missing required capabilities")
+
+    monkeypatch.setattr(privilege, "establish_isolation", failing_establish)
+    rc_fail = asyncio.run(cli._solvability(args))
+    captured = capsys.readouterr()
+    assert rc_fail == 2
+    assert "IsolationUnavailable: missing required capabilities" in captured.err
+    assert events == ["establish_isolation_failed"]
+
+
+def test_format_runner_error_preserves_head_and_tail_for_long_browser_logs() -> None:
+    from fi.alk.harness.solvability import _MAX_RUNNER_ERROR_CHARS, _format_runner_error
+
+    dbus_noise = (
+        "[2107:2239:1230/140813:ERROR:dbus/bus.cc:405] Failed to connect to the bus "
+    ) * 35
+    fatal_tail = "FATAL:process_singleton_posix.cc(335)] Failed to create SingletonLock: Permission denied"
+    exc = RuntimeError(
+        f"browser/spawn_failed: alk-chromium exited early with code -5: {dbus_noise}"
+        f"(token=sk-ant-api03-SECRET1234567890abcdef) {fatal_tail}"
+    )
+
+    formatted = _format_runner_error(exc)
+    assert len(formatted) <= _MAX_RUNNER_ERROR_CHARS
+    assert "alk-chromium exited early with code -5" in formatted
+    assert " ... [truncated] ... " in formatted
+    assert "Failed to create SingletonLock: Permission denied" in formatted
+    assert "sk-ant-api03-SECRET1234567890abcdef" not in formatted
+
+
+def test_run_solvability_preserves_failure_logs_and_skips_symlinks(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    authoring, source = _setup_authoring(tmp_path)
+    secret_outside = tmp_path / "outside-secret.txt"
+    secret_outside.write_text("DO-NOT-COPY", encoding="utf-8")
+    outside_dir = tmp_path / "outside-dir"
+    outside_dir.mkdir()
+    (outside_dir / "nested.log").write_text("DO-NOT-TRAVERSE", encoding="utf-8")
+
+    async def failing_runner(job, *, source, bundle_dir, work, sink):
+        del job, source, bundle_dir, sink
+        diag_dir = work / "run" / "generic-harness" / "process-logs"
+        diag_dir.mkdir(parents=True, exist_ok=True)
+        (diag_dir / "browser.log").write_text("FATAL: chromium tail\n", encoding="utf-8")
+        (diag_dir / "leak.log").symlink_to(secret_outside)
+        (diag_dir / "linked-dir").symlink_to(outside_dir)
+        os.mkfifo(diag_dir / "hang.fifo")
+        raise RuntimeError("alk-chromium exited early with code -5")
+
+    with pytest.raises(RuntimeError, match="alk-chromium exited early"):
+        asyncio.run(
+            run_solvability(
+                authoring=authoring,
+                source=source,
+                k=1,
+                per_category=1,
+                runner=failing_runner,
+            )
+        )
+
+    preserved_root = authoring / "generic-harness" / "solvability-logs"
+    assert (preserved_root / "process-logs" / "browser.log").read_text(
+        encoding="utf-8"
+    ) == "FATAL: chromium tail\n"
+    assert not (preserved_root / "process-logs" / "leak.log").exists()
+    assert not (preserved_root / "process-logs" / "linked-dir").exists()
+    assert not (preserved_root / "process-logs" / "hang.fifo").exists()
+
+    # Clean budget timeout also preserves diagnostic logs before TemporaryDirectory cleanup.
+    auth_to, src_to = _setup_authoring(tmp_path / "timeout_logs")
+
+    async def slow_runner(job, *, source, bundle_dir, work, sink):
+        del job, source, bundle_dir, sink
+        diag_dir = work / "run" / "generic-harness" / "process-logs"
+        diag_dir.mkdir(parents=True, exist_ok=True)
+        (diag_dir / "browser.log").write_text("hung waiting for CDP\n", encoding="utf-8")
+        await asyncio.sleep(5)
+        return 0, 0
+
+    asyncio.run(
+        run_solvability(
+            authoring=auth_to,
+            source=src_to,
+            k=1,
+            per_category=1,
+            budget_seconds=0.05,
+            runner=slow_runner,
+        )
+    )
+    assert (
+        auth_to / "generic-harness" / "solvability-logs" / "process-logs" / "browser.log"
+    ).read_text(encoding="utf-8") == "hung waiting for CDP\n"
+
+    # Deep nested directory tree is bounded by _MAX_PRESERVED_LOG_DEPTH and never masks the failure.
+    from fi.alk.harness.solvability import _MAX_PRESERVED_LOG_DEPTH
+
+    auth_deep, src_deep = _setup_authoring(tmp_path / "deep_logs")
+
+    async def deep_failing_runner(job, *, source, bundle_dir, work, sink):
+        del job, source, bundle_dir, sink
+        cur = work / "run" / "generic-harness"
+        cur.mkdir(parents=True, exist_ok=True)
+        (cur / "top.log").write_text("top-level\n", encoding="utf-8")
+        for idx in range(_MAX_PRESERVED_LOG_DEPTH + 6):
+            cur = cur / f"d{idx}"
+            cur.mkdir()
+        (cur / "too-deep.log").write_text("beyond depth cap\n", encoding="utf-8")
+        raise RuntimeError("deep-tree runner crash")
+
+    with pytest.raises(RuntimeError, match="deep-tree runner crash"):
+        asyncio.run(
+            run_solvability(
+                authoring=auth_deep,
+                source=src_deep,
+                k=1,
+                per_category=1,
+                runner=deep_failing_runner,
+            )
+        )
+    deep_cov = json.loads(
+        (auth_deep / "generic-harness" / PROCEDURAL_COVERAGE_FILE).read_text(
+            encoding="utf-8"
+        )
+    )
+    assert deep_cov["runner_fatal"] is True
+    assert "deep-tree runner crash" in deep_cov["runner_error"]
+    deep_dst = auth_deep / "generic-harness" / "solvability-logs"
+    assert (deep_dst / "top.log").read_text(encoding="utf-8") == "top-level\n"
+    assert not list(deep_dst.rglob("too-deep.log"))
