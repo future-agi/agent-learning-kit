@@ -47,7 +47,14 @@ from typing import Any, Callable, Collection, Mapping, Sequence
 from .actors import ActorList, load_actors, without_actors
 from .job import actors_on, current_actors_switch
 from .catalogue import Catalogue
-from .checks import OUTCOME_HELPERS, Outcome, normalize_voice_ref_value, reference_of, run_check
+from .checks import (
+    OUTCOME_HELPERS,
+    Outcome,
+    is_non_id_numeric_string,
+    normalize_voice_ref_value,
+    reference_of,
+    run_check,
+)
 from .contract import EMBEDDED_STORE_MARKERS, AgentContract
 from .controls import (
     JUDGED_CONTROL_TEXT,
@@ -1785,7 +1792,12 @@ def _separated_id_variants(
     for at, step in enumerate(steps):
         for name in step.fixed or ():
             value = step.arguments.get(name)
-            if isinstance(value, str) and not value.startswith("$") and _SEPARATED_ID.match(value):
+            if (
+                isinstance(value, str)
+                and not value.startswith("$")
+                and not is_non_id_numeric_string(value)
+                and _SEPARATED_ID.match(value)
+            ):
                 rewritten = re.sub(r"[-_. ]+", replacement, value)
                 if rewritten == value:
                     continue

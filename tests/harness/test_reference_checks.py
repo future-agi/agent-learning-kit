@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 from fi.alk.harness.checks import run_check, takes_reference
 from fi.alk.harness.world.runtime import Call
 
@@ -916,3 +918,84 @@ def test_voice_ref_normalization_uses_same_id_for_values_keys_and_never_merges_r
         refs,
     )
     assert cross.state()["appeals"] == [{"ref": "REF-6612", "status": "appealed"}]
+
+
+@pytest.mark.parametrize(
+    ("wanted", "sent"),
+    [
+        ("1.5 mg", "15 mg"),
+        ("15 mg", "1.5 mg"),
+        ("12.50", "1250"),
+        ("-15", "15"),
+        ("15", "-15"),
+        ("2:30", "230"),
+        ("1/2", "12"),
+        ("1.5 mg/kg", "15 mg/kg"),
+    ],
+)
+def test_voice_ref_normalization_does_not_match_decimals_ratios_or_negatives(
+    wanted: str, sent: str
+) -> None:
+    from fi.alk.harness.checks import (
+        VoiceRefNormalizedWorld,
+        extract_voice_reference_ids,
+        normalize_voice_ref_value,
+        run_check,
+    )
+
+    assert normalize_voice_ref_value(sent, (wanted,)) == sent
+    refs = extract_voice_reference_ids([{"tool": "record", "arguments": {"value": wanted}}])
+
+    class _StateWorld:
+        def state(self) -> dict[str, Any]:
+            return {"records": [{"value": sent}]}
+
+    check = (
+        "def check(world, calls, reference):\n"
+        "    want = reference[0]['arguments']['value']\n"
+        "    saved = [r['value'] for r in world.state()['records']]\n"
+        "    return None if saved == [want] else f'expected {want!r}, got {saved!r}'\n"
+    )
+    retry_world = VoiceRefNormalizedWorld(_StateWorld(), refs or (wanted,))
+    outcome = run_check(
+        check,
+        retry_world,
+        [],
+        name="exact_quantity",
+        reference=[{"tool": "record", "arguments": {"value": wanted}}],
+    )
+    assert not outcome.held
+
+
+def test_voice_prove_does_not_flag_strict_check_on_decimal_dose_or_amount(tmp_path):
+    from fi.alk.harness.catalogue import Catalogue, SubGoal
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.prove import prove
+    from fi.alk.harness.scenario import Scenario, Step
+
+    root = _raw_claims_world(tmp_path)
+    solution = [
+        Step(
+            tool="check_status",
+            arguments={"claim": "1.5 mg"},
+            fixed={"claim": "the caller's prescribed dose"},
+        )
+    ]
+    check = (
+        "def check(world, calls, reference):\n"
+        "    want = [s['arguments'].get('claim') for s in reference if s['tool'] == 'check_status'][-1]\n"
+        "    saved = [r['claim'] for r in world.state()['lookups']]\n"
+        "    return None if saved and saved[-1] == want else 'wrong dose'\n"
+    )
+    catalogue = Catalogue(sub_goals=[SubGoal(name="right", what="right", check=check)])
+    scenario = Scenario(
+        name="s",
+        use_case="u",
+        instruction="i",
+        tests="t",
+        fixture={"origin": "seed"},
+        solution=solution,
+        sub_goals=["right"],
+    )
+    proof = prove(scenario, catalogue, root, contract=AgentContract(agent="meds", modality="voice"))
+    assert proof.too_strict == []

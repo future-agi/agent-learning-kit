@@ -340,7 +340,7 @@ _CONVERSATION_STALL_FAILURE_CODES = frozenset(
 )
 
 _SENTENCE_ABBREV_RE = re.compile(
-    r"(?i)\b(?:dr|mr|mrs|ms|prof|jr|sr|st|rev|gen|capt|sgt|lt|col|rep|sen|gov|pres|no|inc|ltd|co|etc|e\.g|i\.e|a\.m|p\.m)\.$"
+    r"(?i)\b(?:dr|mr|mrs|ms|prof|jr|sr|st|rev|gen|capt|sgt|lt|col|rep|sen|gov|pres|inc|ltd|co|etc|e\.g|i\.e|a\.m|p\.m)\.$"
 )
 _TRAILING_ACK_SENTENCE_RE = re.compile(
     r"(?i)^(?:thank\s+you(?:\s+(?:so|very)\s+much)?|thanks(?:\s+a\s+lot)?|ok(?:ay)?|alright|sure)[.!]?$"
@@ -348,7 +348,15 @@ _TRAILING_ACK_SENTENCE_RE = re.compile(
 _CLAUSE_LEAD_IN = (
     r"(?:(?:ok(?:ay)?|alright|sure|great|got\s+it|thanks|thank\s+you|sorry|excuse\s+me|um|uh)[,.\s]+)*"
 )
-_CLAUSE_SPLIT_RE = re.compile(r"\s*(?:;|—|--|,\s*(?:and|so|but)\s+)\s*", re.IGNORECASE)
+_WAIT_REASON_SENTENCE_RE = re.compile(
+    r"(?i)^"
+    + _CLAUSE_LEAD_IN
+    + r"(?:i\s+need\s+to|let\s+me|i(?:'ll|\s+will)|this\s+may\s+take)\b"
+)
+_CLAUSE_SPLIT_RE = re.compile(
+    r"\s*(?:;|—|--|,\s*(?:and|so|but)\s+|,\s*(?=(?:please|hold|one\s+moment)\b))\s*",
+    re.IGNORECASE,
+)
 _HOLD_QUESTION_RE = re.compile(
     r"(?i)^"
     + _CLAUSE_LEAD_IN
@@ -367,10 +375,10 @@ _CLAUSE_START_HOLD_RE = re.compile(
     r"(?i)^"
     + _CLAUSE_LEAD_IN
     + r"(?:"
-    r"(?:please\s+|kindly\s+)?(?:let\s+me\s+|i(?:'m|\s+am)\s+going\s+to\s+|i(?:'ll|\s+will)\s+)?(?:put|place)\s+you\s+on\s+(?:a\s+)?(?:brief\s+|quick\s+|short\s+)?hold\b|"
+    r"(?:please\s+|kindly\s+)?(?:let\s+me\s+|i(?:'m|\s+am)\s+going\s+to\s+|i(?:'ll|\s+will|\s+need\s+to|\s+have\s+to)\s+)?(?:put|place)\s+you\s+on\s+(?:a\s+)?(?:brief\s+|quick\s+|short\s+)?hold\b|"
     r"(?:please\s+|kindly\s+)?hold\s+(?:the\s+line|on\s+the\s+line|tight)\b|"
     r"(?:please\s+|kindly\s+)?hold(?:\s+on)?\s+(?:while\b|(?:for\s+)?(?:a\s+|one\s+|just\s+a\s+)?(?:sec(?:ond)?|moment|min(?:ute)?|bit)\b)|"
-    r"(?:please\s+|kindly\s+)?(?:hold\s+on|hang\s+on|wait(?:\s+a\s+(?:sec(?:ond)?|moment|min(?:ute)?|bit))?)[,\s]+(?:please[,\s]+)?(?:let\s+me|i(?:'ll|'m\s+going\s+to|\s+will|\s+need\s+to|\s+have\s+to|(?:'m|\s+am)\s+(?:checking|looking|pulling|grabbing|getting|finding)))\b|"
+    r"(?:please\s+|kindly\s+)?(?:hold\s+on|hang\s+on|wait\s+a\s+(?:sec(?:ond)?|moment|min(?:ute)?|bit))[,\s]+(?:please[,\s]+)?(?:let\s+me|i(?:'ll|'m\s+going\s+to|\s+will|\s+need\s+to|\s+have\s+to|(?:'m|\s+am)\s+(?:checking|looking|pulling|grabbing|getting|finding)))\b|"
     r"(?:please\s+|kindly\s+)?hold(?:\s+on)?(?:\s+please)?[.!]?$|"
     r"(?:please\s+|kindly\s+)?stay\s+on\s+the\s+line(?:\s+while\b|\s+for\b|\s+please|[.!]?$)|"
     r"(?:please\s+|kindly\s+)?(?:hang\s+on|bear\s+with\s+me)\s+(?:(?:for\s+)?(?:a\s+|one\s+|just\s+a\s+)?(?:sec(?:ond)?|moment|min(?:ute)?|bit)\b|while\b)|"
@@ -421,7 +429,7 @@ def _caller_asked_to_hold(content: str) -> bool:
         return bool(_HOLD_QUESTION_RE.fullmatch(final))
     if _sentence_asked_to_hold(final):
         return True
-    if len(sentences) >= 2:
+    if len(sentences) >= 2 and _WAIT_REASON_SENTENCE_RE.match(final):
         return _sentence_asked_to_hold(sentences[-2])
     return False
 

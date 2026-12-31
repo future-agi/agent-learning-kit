@@ -2610,6 +2610,9 @@ def test_a_stall_is_attributed_from_the_last_turn(
         "Please hold the line. I need to look up the policy.",
         "Please hold while I check Dr. Patel's schedule.",
         "Please hold the line while I remove the hold on your account.",
+        "Thank you for that information, please hold while I check.",
+        "I need to put you on a brief hold.",
+        "No. Please hold while I check.",
     ],
 )
 def test_a_caller_hold_request_stall_is_attributed_to_simulator(
@@ -2666,6 +2669,10 @@ def test_a_caller_hold_request_stall_is_attributed_to_simulator(
         "I only have one minute.",
         "They told me to hold the line.",
         "The last agent said he would be right back.",
+        "Hold on a second. Okay, it's REF-6612.",
+        "One moment. My policy number is 4471.",
+        "Hold on. That's not the amount you quoted me.",
+        "Wait, I'll take the Tuesday slot instead.",
     ],
 )
 def test_a_caller_turn_with_domain_hold_or_question_still_attributes_stall_to_target_agent(

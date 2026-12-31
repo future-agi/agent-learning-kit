@@ -24,6 +24,7 @@ two would let a typo read as a finding about the agent.
 from __future__ import annotations
 
 import ast
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Callable
@@ -45,10 +46,24 @@ from .world.handler_child import takes_reference as _takes_reference
 from .world.runtime import Call, GeneratedWorld
 
 
+_NUMERIC_PRECISION_RE = re.compile(r"\d[.:/]\d")
+
+
+def is_non_id_numeric_string(value: str) -> bool:
+    """True for strings where '.', ':', '/', or a leading '-' carry numeric meaning (doses, amounts, ratios, negatives)."""
+    stripped = value.strip()
+    return stripped.startswith("-") or bool(_NUMERIC_PRECISION_RE.search(stripped))
+
+
 def _is_voice_reference_id(value: str) -> bool:
     """Whether a reference argument string looks like an identifier/reference number."""
     stripped = value.strip()
-    if not stripped or len(stripped) > 64 or len(stripped.split()) > 4:
+    if (
+        not stripped
+        or len(stripped) > 64
+        or len(stripped.split()) > 4
+        or is_non_id_numeric_string(stripped)
+    ):
         return False
     compact = _ID_NOISE.sub("", stripped).lstrip("+")
     return len(compact) >= 2 and compact.isalnum() and any(ch.isdigit() for ch in compact)
@@ -87,9 +102,11 @@ def _match_voice_ref(
     *,
     blocked: frozenset[str] = frozenset(),
 ) -> str:
-    if not value or value in ref_set:
+    if not value or value in ref_set or is_non_id_numeric_string(value):
         return value
     for wanted in refs:
+        if is_non_id_numeric_string(wanted):
+            continue
         if any(same_id(wanted, existing) for existing in blocked):
             continue
         if same_id(value, wanted):
