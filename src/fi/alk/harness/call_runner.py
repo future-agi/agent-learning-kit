@@ -104,6 +104,7 @@ from .diagnostic_adapters.postgres import (
 from .failure_reasons import NO_ERROR_GIVEN
 from .in_process_door import clean_tool_names
 from .world_door import (
+    OUR_FAILURES,
     logged_ok,
     logged_outcome,
     logged_rows,
@@ -2149,7 +2150,9 @@ def collect_tool_trace_calls(
         row_sqlstate = str(record.get("sqlstate") or "").strip()
         row_call_id = _clean_call_execution_id(record.get("call_execution_id")) or active_call_id or ""
         structured_result = _structured(result)
-        refusal_code = str(record.get("refusal_code") or "") if refused else ""
+        raw_refusal_code = str(record.get("refusal_code") or "")
+        refusal_code = raw_refusal_code if refused else ""
+        is_our_failure = raw_refusal_code in OUR_FAILURES
         calls.append(
             Call(
                 name=name,
@@ -2167,13 +2170,17 @@ def collect_tool_trace_calls(
                 call_execution_id=row_call_id,
                 sqlstate=row_sqlstate,
                 db_error=(
-                    is_agent_sqlstate(row_sqlstate)
-                    or is_agent_db_error_result(
-                        structured_result,
-                        is_error=not ok,
-                        error_text=error,
-                        refused=refused,
-                        refusal_code=refusal_code,
+                    False
+                    if is_our_failure
+                    else (
+                        is_agent_sqlstate(row_sqlstate)
+                        or is_agent_db_error_result(
+                            structured_result,
+                            is_error=not ok,
+                            error_text=error,
+                            refused=refused,
+                            refusal_code=refusal_code,
+                        )
                     )
                 ),
             )

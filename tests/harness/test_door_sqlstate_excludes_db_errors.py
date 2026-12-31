@@ -30,6 +30,8 @@ from fi.alk.harness.world.runtime import Call
 from fi.alk.harness.world_door import (
     _CALL_COLUMNS,
     _CALL_COLUMNS_DDL,
+    DOOR_FAILED,
+    WORLD_UNREACHABLE,
     DictRoster,
     Executed,
     MemoryLog,
@@ -672,4 +674,81 @@ def test_transcript_actions_renders_db_error_as_error_and_real_crash_as_crashed(
     assert "-> crashed:" not in lines[0]
     assert lines[1] == "run_sql({'sql': 'SELECT 1'}) -> crashed: connection reset by peer"
     assert lines[2].startswith("run_sql({'sql': 'SELECT 1'}) -> ok: ")
+
+
+def test_our_executor_failure_stays_crashed_while_agent_sqlstate_stays_db_error(
+    monkeypatch: Any,
+) -> None:
+    class _FailingExecutor:
+        def run(self, _call: ToolCall) -> Executed:
+            raise _DbErr('role "analyst_ro" does not exist', pgcode="42704")
+
+    log = MemoryLog()
+    outcome = WorldDoor(_FailingExecutor(), log, DictRoster({})).enter(
+        ToolCall(action="run_sql", name="run_sql", arguments={"sql": "SELECT 1"})
+    )
+    assert outcome.outcome == "faulted"
+    assert outcome.refusal_code == WORLD_UNREACHABLE
+    assert outcome.sqlstate == ""
+
+    exec_row = log.rows()[0]
+    assert exec_row["refusal_code"] == WORLD_UNREACHABLE
+    assert exec_row["sqlstate"] is None
+
+    synthetic_rows = [
+        {
+            "name": "run_sql",
+            "arguments": {"sql": "SELECT 1"},
+            "result": None,
+            "ok": False,
+            "error": 'role "analyst_ro" does not exist',
+            "at": 1.0,
+            "outcome": "faulted",
+            "refusal_code": code,
+            "sqlstate": "42704",
+        }
+        for code in (WORLD_UNREACHABLE, DOOR_FAILED)
+    ]
+
+    for row in (exec_row, *synthetic_rows):
+        calls = _calls_from_rows(monkeypatch, [row])
+        assert len(calls) == 1
+        call = calls[0]
+        assert call.db_error is False
+        assert call.ok is False
+        assert call.refused is False
+        transcript = Transcript(calls=[call])
+        assert "-> crashed:" in transcript.actions()
+        assert "-> error:" not in transcript.actions()
+        assert transcript.crashed() == [call]
+
+    agent_refused_row = _in_process_error_row("42704")
+    agent_refused_calls = _calls_from_rows(monkeypatch, [agent_refused_row])
+    assert len(agent_refused_calls) == 1
+    assert agent_refused_calls[0].db_error is True
+    assert agent_refused_calls[0].ok is False
+    assert "-> crashed:" not in Transcript(calls=list(agent_refused_calls)).actions()
+    assert Transcript(calls=list(agent_refused_calls)).crashed() == []
+
+    agent_faulted_row = {
+        "name": "run_sql",
+        "arguments": {"sql": "SELECT 1"},
+        "result": None,
+        "ok": False,
+        "error": 'role "analyst_ro" does not exist',
+        "at": 1.0,
+        "outcome": "faulted",
+        "refusal_code": None,
+        "sqlstate": "42704",
+    }
+    agent_faulted_calls = _calls_from_rows(monkeypatch, [agent_faulted_row])
+    assert len(agent_faulted_calls) == 1
+    agent_call = agent_faulted_calls[0]
+    assert agent_call.db_error is True
+    assert agent_call.ok is False
+    agent_transcript = Transcript(calls=[agent_call])
+    assert "-> error:" in agent_transcript.actions()
+    assert "-> crashed:" not in agent_transcript.actions()
+    assert agent_transcript.crashed() == []
+
 

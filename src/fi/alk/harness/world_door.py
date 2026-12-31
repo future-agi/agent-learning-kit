@@ -1669,7 +1669,6 @@ class WorldDoor:
                 502,
                 reason=f"{type(exc).__name__}: unavailable",
                 refusal_code=WORLD_UNREACHABLE,
-                sqlstate=exc_sqlstate(exc),
             )
         if ran.status < 400:
             return Outcome(
