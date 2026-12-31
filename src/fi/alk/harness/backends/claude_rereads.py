@@ -17,6 +17,7 @@ from typing import Any
 from claude_agent_sdk import ClaudeAgentOptions
 
 REREAD_COVERED = 0.8
+REREADS_BEFORE_ESCALATE = 3
 REREADS_BEFORE_STOP = 10
 DEFAULT_READ_LIMIT = 2000  # Claude Code's built-in default Read line limit
 READ_ONLY_TOOLS = frozenset({"Read", "Grep", "Glob"})
@@ -38,10 +39,12 @@ class Rereads:
     streak: dict[str, int] = dataclasses.field(default_factory=dict)
     last_denied_call: dict[str, int] = dataclasses.field(default_factory=dict)
     pending: dict[str, tuple[str, StatFingerprint]] = dataclasses.field(default_factory=dict)
+    stopped_agents: set[str] = dataclasses.field(default_factory=set)
     stopped: str = ""
 
     def on_user_turn(self) -> None:
         self.last_denied_call.clear()
+        self.stopped_agents.clear()
         if self.stopped:
             # Nudging after a read-loop stop keeps the streak so a repeat stops on call 1.
             self.stopped = ""
@@ -220,16 +223,30 @@ def _deny_reread(
         last_range = f"lines {start}-{end}"
 
     if agent:
-        # Sub-agent denials never trip the parent session's stop flag; the session's shared
-        # call_budget (and worker max_turns) is the backstop if a sub-agent keeps looping.
-        reason += (
-            f" Re-read {count}: stop re-reading and report your findings to the parent."
-        )
+        # Sub-agent denials never trip the parent session's stop flag (`continue_=False` stops
+        # the whole parent session). Once a sub-agent reaches REREADS_BEFORE_STOP consecutive
+        # redundant reads, lock out further Read/Grep/Glob calls for that sub-agent while still
+        # allowing submission tools so it can finish and report back to the parent.
+        if count >= REREADS_BEFORE_STOP:
+            rereads.stopped_agents.add(agent)
+            reason += (
+                f" Re-read {count}: read/search tools are now disabled for this sub-agent; "
+                "stop re-reading, submit your work if ready, and report your findings to the parent."
+            )
+        else:
+            reason += (
+                f" Re-read {count}: stop re-reading and report your findings to the parent."
+            )
     else:
         reason += (
             f" Re-read {count}/{REREADS_BEFORE_STOP}: "
             f"at {REREADS_BEFORE_STOP} this session is stopped."
         )
+        if REREADS_BEFORE_ESCALATE <= count < REREADS_BEFORE_STOP:
+            reason += (
+                " Stop re-reading files you already have in context "
+                "and call your submission tool now."
+            )
 
     result: dict[str, Any] = {
         "hookSpecificOutput": {
@@ -270,9 +287,22 @@ def guard_rereads(
     async def before(
         payload: dict[str, Any], tool_use_id: Any, _context: Any
     ) -> dict[str, Any]:
-        if str(payload.get("tool_name") or "") != "Read":
-            return {}
         agent = str(payload.get("agent_id") or "")
+        name = str(payload.get("tool_name") or "")
+        if agent and agent in rereads.stopped_agents and name in READ_ONLY_TOOLS:
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": (
+                        f"{name} is disabled for this sub-agent after {REREADS_BEFORE_STOP} "
+                        "redundant re-reads. Stop reading/searching, submit your work if ready, "
+                        "and report your findings to the parent."
+                    ),
+                }
+            }
+        if name != "Read":
+            return {}
         path = _read_path(payload)
         stat = _read_stat(path) if path else None
         if not path or stat is None:
@@ -372,6 +402,7 @@ def guard_rereads(
         rereads.streak.clear()
         rereads.last_denied_call.clear()
         rereads.pending.clear()
+        rereads.stopped_agents.clear()
         return {}
 
     hooks = dict(options.hooks or {})

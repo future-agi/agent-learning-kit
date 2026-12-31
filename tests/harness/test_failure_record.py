@@ -253,3 +253,246 @@ def test_a_record_from_an_earlier_attempt_never_speaks_for_a_later_failure(
         )
 
     assert not path.exists()
+
+
+def test_untyped_failure_records_nearest_diagnostic_code_or_cause(tmp_path):
+    from fi.alk.harness.job import FailureCause
+
+    diag_exc = RuntimeValidationError(
+        "runtime",
+        "Chat returned no text or tool calls",
+        diagnostics=_diagnostics("chat_ingress_failed", "chat_ingress_timeout"),
+        failure=None,
+    )
+    diag_body = _written(tmp_path, "runtime", diag_exc)
+    assert (diag_body["domain"], diag_body["code"]) == ("agent", "chat_ingress_failed")
+
+    # Walks __cause__ when the outer exception carries no diagnostics of its own.
+    inner = RuntimeValidationError(
+        "runtime",
+        "inner failure",
+        diagnostics=_diagnostics(
+            "chat_ingress_configuration_invalid", "chat_ingress_failed"
+        ),
+    )
+    try:
+        raise RuntimeValidationError("runtime", "outer wrapper") from inner
+    except RuntimeValidationError as wrapped_exc:
+        wrapped_body = _written(tmp_path, "runtime", wrapped_exc)
+    assert (wrapped_body["domain"], wrapped_body["code"]) == (
+        "agent",
+        "chat_ingress_configuration_invalid",
+    )
+
+    # Falls back to exc.cause.value when no diagnostics are carried.
+    cause_exc = RuntimeValidationError(
+        "runtime",
+        "target timed out",
+        cause=FailureCause.CHAT_TARGET_TIMEOUT,
+        failure=None,
+    )
+    cause_body = _written(tmp_path, "runtime", cause_exc)
+    assert (cause_body["domain"], cause_body["code"]) == (
+        "agent",
+        "chat_target_timeout",
+    )
+
+
+def test_source_invariant_review_empty_diagnostic_and_failure_domain(tmp_path):
+    from fi.alk.harness.diagnostics import HarnessDiagnostic
+    from fi.alk.harness.job import FailureDomain, HarnessFailure, HarnessStage
+
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+        component="source_data_invariants",
+        code="source_invariant_review_empty",
+        message="Source data invariant review declared no executable check, so nothing was certified",
+    )
+    assert diagnostic.code == "source_invariant_review_empty"
+    assert diagnostic.domain is FailureDomain.INFRASTRUCTURE
+    assert diagnostic.retryable is False
+
+    failure = HarnessFailure(
+        domain=FailureDomain.INFRASTRUCTURE,
+        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+        code="source_invariant_review_empty",
+        message=diagnostic.redacted_message,
+        retryable=False,
+    )
+    exc = RuntimeValidationError(
+        "environment",
+        diagnostic.redacted_message,
+        diagnostics=(diagnostic,),
+        failure=failure,
+    )
+    body = _written(tmp_path, "environment", exc)
+    assert body["domain"] == "harness"
+    assert body["code"] == "source_invariant_review_empty"
+
+
+def test_scenarios_ready_broken_carried_failure_records_harness_domain(tmp_path):
+    from fi.alk.harness.diagnostics import HarnessDiagnostic
+    from fi.alk.harness.job import FailureDomain, HarnessFailure, HarnessStage
+
+    detail = "emergency-red-flag: ready: ReceiptFailure(domain='simulator', code='ready_broken')"
+    diag = HarnessDiagnostic.create(
+        stage=HarnessStage.VALIDATING_SCENARIOS,
+        component="runtime_validation",
+        code="ready_condition_invalid",
+        message=detail,
+    )
+    failure = HarnessFailure(
+        domain=FailureDomain.SIMULATOR,
+        stage=HarnessStage.VALIDATING_SCENARIOS,
+        code="ready_broken",
+        message=detail,
+        retryable=False,
+        details={"scenario_keys": ["s1", "s2"], "phase": "ready"},
+    )
+    exc = RuntimeValidationError("scenarios", detail, diagnostics=(diag,), failure=failure)
+    body = _written(tmp_path, "scenarios", exc)
+    assert body["domain"] == "harness"
+    assert body["code"] == "ready_broken"
+    assert body["stage"] == "validating_scenarios"
+    assert body["phase"] == "scenarios"
+
+
+def test_scenarios_untyped_failure_records_harness_domain(tmp_path):
+    exc = RuntimeValidationError("scenarios", "untyped scenario phase failure", failure=None)
+    body = _written(tmp_path, "scenarios", exc)
+    assert body["domain"] == "harness"
+    assert body["phase"] == "scenarios"
+
+
+def test_scenarios_wrapping_agent_process_runtime_error_preserves_agent_domain(tmp_path):
+    """A ProcessRuntimeError on the agent process during reset in phase='scenarios' must stay domain='agent'."""
+    inner = ProcessRuntimeError("spawn", "spawn_failed", "agent crashed on reset", process="agent")
+    try:
+        raise RuntimeValidationError("scenarios", "reset failed") from inner
+    except RuntimeValidationError as exc:
+        body = _written(tmp_path, "scenarios", exc)
+    assert body["domain"] == "agent"
+    assert body["code"] == "spawn_failed"
+    assert body["process"] == "agent"
+    assert body["phase"] == "scenarios"
+
+
+def test_bug25_runtime_isolation_failed_records_harness_without_affecting_other_infra_errors(
+    tmp_path,
+):
+    """Bug #25 + P1-3: runtime_isolation_failed maps to harness, while existing world/source errors keep domain."""
+    from fi.alk.harness.job import FailureDomain
+
+    # 1. Harness-side runtime isolation OSError -> domain="harness", code="runtime_isolation_failed".
+    iso_cause = ProcessRuntimeError(
+        "spawn",
+        "runtime_isolation_failed",
+        "could not isolate runtime files: PermissionError: [Errno 13] Permission denied: '/work/worlds/w0/runtime'",
+        process="agent",
+        domain=FailureDomain.INFRASTRUCTURE,
+    )
+    try:
+        raise RuntimeValidationError("runtime", str(iso_cause)) from iso_cause
+    except RuntimeValidationError as exc:
+        iso_body = _written(tmp_path, "runtime", exc)
+    assert iso_body["domain"] == "harness"
+    assert iso_body["code"] == "runtime_isolation_failed"
+    assert "PermissionError" in iso_body["message"]
+    assert "Errno 13" in iso_body["message"]
+
+    # 1b. Same runtime_isolation_failed during scenario reset (phase="scenarios") MUST ALSO record "harness".
+    try:
+        raise RuntimeValidationError("scenarios", "reset failed") from iso_cause
+    except RuntimeValidationError as exc:
+        iso_scenarios_body = _written(tmp_path, "scenarios", exc)
+    assert iso_scenarios_body["domain"] == "harness"
+    assert iso_scenarios_body["code"] == "runtime_isolation_failed"
+    assert iso_scenarios_body["phase"] == "scenarios"
+
+    # 1c. Spawn isolation failure carrying runtime_spawn_infrastructure_failed diagnostic MUST ALSO record "harness".
+    from fi.alk.harness.diagnostics import HarnessDiagnostic
+    from fi.alk.harness.job import HarnessStage
+
+    spawn_infra_diag = HarnessDiagnostic.create(
+        stage=HarnessStage.BUILDING_ENVIRONMENT,
+        component="process_runtime",
+        code="runtime_spawn_infrastructure_failed",
+        message="could not isolate runtime files (step=copy_tree, PermissionError[EACCES]: Permission denied)",
+    )
+    spawn_infra_cause = ProcessRuntimeError(
+        "spawn",
+        "spawn_failed",
+        "could not isolate runtime files (step=copy_tree, PermissionError[EACCES]: Permission denied)",
+        process="agent",
+        domain=FailureDomain.INFRASTRUCTURE,
+        diagnostics=(spawn_infra_diag,),
+    )
+    try:
+        raise RuntimeValidationError(
+            "runtime", str(spawn_infra_cause), diagnostics=(spawn_infra_diag,)
+        ) from spawn_infra_cause
+    except RuntimeValidationError as exc:
+        spawn_infra_body = _written(tmp_path, "runtime", exc)
+    assert spawn_infra_body["domain"] == "harness"
+    assert spawn_infra_body["code"] == "spawn_failed"
+
+    # 2. Negative guard (P1-3): managed-engine spawn_failed with domain=INFRASTRUCTURE MUST stay "world".
+    world_cause = ProcessRuntimeError(
+        "spawn",
+        "spawn_failed",
+        "postgres exited 1",
+        process="world-db",
+        domain=FailureDomain.INFRASTRUCTURE,
+    )
+    try:
+        raise RuntimeValidationError("runtime", str(world_cause)) from world_cause
+    except RuntimeValidationError as exc:
+        world_body = _written(tmp_path, "runtime", exc)
+    assert world_body["domain"] == "world"
+
+    # 3. Negative guard (P1-3): customer source depends_on_timeout with domain=INFRASTRUCTURE MUST stay "agent".
+    dep_cause = ProcessRuntimeError(
+        "depends_on",
+        "depends_on_timeout",
+        "world-api never became ready",
+        process="world-api",
+        domain=FailureDomain.INFRASTRUCTURE,
+    )
+    try:
+        raise RuntimeValidationError("runtime", str(dep_cause)) from dep_cause
+    except RuntimeValidationError as exc:
+        dep_body = _written(tmp_path, "runtime", exc)
+    assert dep_body["domain"] == "agent"
+
+
+def test_bug28_cua_certification_soft_problems_record_harness_domain_and_code(tmp_path):
+    """Bug #28: cua_certification_failed soft_problems never record domain='agent', code=null, and ignore __context__."""
+    from fi.alk.harness.authoring_runtime_validation import RepairProblem
+
+    soft_exc = RuntimeValidationError(
+        "environment",
+        "cua_certification_failed:reset_idempotency: expects_no_mutation cap exceeded: 2/3",
+        severity="soft",
+        soft_problems=(
+            RepairProblem(
+                code="cua_certification_failed:reset_idempotency",
+                detail="expects_no_mutation cap exceeded: 2/3",
+                severity="soft",
+            ),
+        ),
+    )
+    body = _written(tmp_path, "environment", soft_exc)
+    assert body["domain"] == "harness"
+    assert body["code"] == "cua_certification_failed:reset_idempotency"
+
+    # An unrelated hard error raised inside an `except` block (__context__ only, not __cause__)
+    # must NOT inherit the CUA soft problem's harness domain or code.
+    try:
+        try:
+            raise soft_exc
+        except RuntimeValidationError:
+            raise RuntimeValidationError("runtime", "unrelated hard failure")
+    except RuntimeValidationError as unrelated:
+        unrelated_body = _written(tmp_path, "runtime", unrelated)
+    assert unrelated_body["domain"] == "agent"
+    assert unrelated_body["code"] is None

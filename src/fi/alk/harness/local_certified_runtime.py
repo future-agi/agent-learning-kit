@@ -26,6 +26,7 @@ from .bundle_v2 import load_bundle_v2
 from .call_runner import CallRunnerContext
 from .hosted_entrypoint import (
     ProcessWorldFactory,
+    _composed_from_release,
     _default_build_call_runner,
     job_secret_purposes,
     peek_target_provider_secret_values,
@@ -33,10 +34,12 @@ from .hosted_entrypoint import (
 )
 from .hosted_scheduler import HostedScheduler, ResultReceipt, WorldPool
 from .job import HarnessJob, RuntimeRequirements
+from .runtime import RuntimeProvider, validate_runtime_provider
+from .privilege import IsolationMode, isolation_mode
 from .process_runtime import (
     ProcessRuntimeProvider,
     default_user_resolver,
-    fixed_sandbox_user_resolver,
+    hosted_user_resolution,
 )
 from .scenario_source import _scenarios_for_execution_manifest, load_scenarios
 from .secrets import runtime_configuration_value
@@ -175,6 +178,7 @@ async def run_frozen_bundle(
     bundle_dir: Path,
     work: Path,
     sink: LocalCertifiedSink,
+    runtime_provider: RuntimeProvider | None = None,
 ) -> tuple[int, int]:
     """Execute an already-certified bundle through the real ``HostedScheduler``.
 
@@ -182,8 +186,9 @@ async def run_frozen_bundle(
     more behavioral checks failed.
     """
     work.mkdir(parents=True, exist_ok=True)
-    # Runtime children execute as svc-* users and must traverse this controller-owned parent.
-    work.chmod(0o755)
+    # Runtime children execute as svc-* users and must traverse this controller-owned parent
+    # without listing sibling files inside it.
+    work.chmod(0o711)
     job_path = work / "job.json"
     if not job_path.is_file():
         job_path.write_text(job.model_dump_json(), encoding="utf-8")
@@ -206,27 +211,38 @@ async def run_frozen_bundle(
 
     run_root = sink.root
     run_id = run_root.name
-    # Validation reads a private copy, so the original handoff still exists here.  The
-    # execution provider consumes and unlinks it on first provision, exactly like hosted.
-    provider = ProcessRuntimeProvider(
-        check_host_engine_binaries=True,
-        secrets_path=secrets,
-        secret_purpose_map=purposes,
-        user_resolver=(
-            fixed_sandbox_user_resolver
-            if os.environ.get("ALK_FIXED_SANDBOX_USER") == "1"
-            else default_user_resolver
-        ),
-        require_declared_user=False,
-        generic_artifact_root=run_root / "generic-harness",
-    )
     from .bundle_v2 import RuntimeKindV2
     from .world.observation import ObservationWorldFactory
 
-    if manifest.runtime.kind is RuntimeKindV2.COMPOSE:
-        from .compose_integration import provider as compose_provider
+    if runtime_provider is not None:
+        provider: Any = validate_runtime_provider(runtime_provider)
+    else:
+        # Validation reads a private copy, so the original handoff still exists here.  The
+        # execution provider consumes and unlinks it on first provision, exactly like hosted.
+        user_settings = (
+            hosted_user_resolution()
+            if (
+                isolation_mode() is IsolationMode.PER_USER
+                or os.environ.get("ALK_FIXED_SANDBOX_USER") == "1"
+            )
+            else {
+                "user_resolver": default_user_resolver,
+                "require_declared_user": False,
+            }
+        )
+        provider = ProcessRuntimeProvider(
+            check_host_engine_binaries=True,
+            secrets_path=secrets,
+            secret_purpose_map=purposes,
+            **user_settings,
+            generic_artifact_root=run_root / "generic-harness",
+        )
+        if manifest.runtime.kind is RuntimeKindV2.COMPOSE:
+            from .compose_integration import provider as compose_provider
 
-        provider = compose_provider(target_values, run_root / "compose-logs")
+            provider = compose_provider(target_values, run_root / "compose-logs")
+
+    if manifest.runtime.kind is RuntimeKindV2.COMPOSE:
         world_factory = ObservationWorldFactory(active_bundle)
     else:
         surface_lookup = getattr(provider, "world_surface", None)
@@ -249,7 +265,7 @@ async def run_frozen_bundle(
     call_runner = None
     try:
         await pool.start()
-        scenarios = load_scenarios(active_bundle)
+        scenarios = load_scenarios(active_bundle, defer_execution=True)
         execution_manifest = job.metadata.get("execution_manifest")
         if isinstance(execution_manifest, list) and execution_manifest:
             scenarios = _scenarios_for_execution_manifest(scenarios, execution_manifest)
@@ -271,8 +287,12 @@ async def run_frozen_bundle(
             outbound=sink,
             job_seed=job.seed or 0,
             require_tool_workflow=job.require_tool_workflow,
+            pinned_clock=_composed_from_release(active_bundle),
         )
-        result = await scheduler.run(scenarios)
+        from .world.handler_host import trusted_local_run
+
+        with trusted_local_run():
+            result = await scheduler.run(scenarios)
         summary = {
             "run_id": run_id,
             "aborted": dataclasses.asdict(result.aborted) if result.aborted else None,
@@ -321,6 +341,7 @@ async def run_local_certified(
     *,
     source: Path,
     authoring: Path,
+    runtime_provider: RuntimeProvider | None = None,
 ) -> tuple[int, int]:
     """Validate/repair, then execute the exact certified bytes locally.
 
@@ -334,9 +355,10 @@ async def run_local_certified(
         prefix=f"alk-local-certified-{job.job_id[:8]}-", dir=temporary_parent
     ) as raw:
         work = Path(raw)
-        # Runtime children execute as svc-* users and must traverse this controller-owned parent.
-        # Per-process trees are chowned by the provider; the credential handoff stays mode 0600.
-        work.chmod(0o755)
+        # Runtime children execute as svc-* users and must traverse this controller-owned parent
+        # without listing sibling files inside it. Per-process trees are chowned by the provider;
+        # the credential handoff stays mode 0600.
+        work.chmod(0o711)
         (work / "job.json").write_text(job.model_dump_json(), encoding="utf-8")
         secrets = work / "secrets.json"
         secrets.write_text(json.dumps(values), encoding="utf-8")
@@ -374,6 +396,7 @@ async def run_local_certified(
             bundle_dir=frozen,
             work=work,
             sink=sink,
+            runtime_provider=runtime_provider,
         )
 
 

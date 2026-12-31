@@ -164,6 +164,15 @@ toolchains) in a temporary sandbox. The existing publisher defaults apply: 4 CPU
 8192 MB RAM, and at least 10 GB verified disk. The publisher cleans up its certification
 sandbox when the check finishes.
 
+Supported runtimes declared by `hosted-snapshot/catalog.json`:
+
+<!-- BEGIN:hosted-snapshot-runtimes -->
+| Runtime | Supported versions |
+|---|---|
+| Python | `3.11`, `3.12`, `3.13`, `3.14` |
+| Node.js | `20`, `22` |
+<!-- END:hosted-snapshot-runtimes -->
+
 A successful run exposes the immutable `template-name:build-id` reference in the
 job summary and saves `e2b-template-release.json` as a 90-day workflow artifact.
 That file includes the source commit, image digest, resource sizes, and certification

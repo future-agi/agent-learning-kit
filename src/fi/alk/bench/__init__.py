@@ -37,6 +37,14 @@ from typing import Any
 
 # Re-exported coding-suite, error, and public-benchmark helpers (public):
 # callers should use these from ``fi.alk.bench``, not private submodules.
+from ._bundled import (
+    BUNDLED_BENCH_SUITES,
+    BundledSuiteEntry,
+    list_bundled_bench_suites,
+    load_bundled_bench_suite,
+    resolve_bench_suite_path,
+    resolve_bundled_bench_suite,
+)
 from ._coding import load_coding_suite, reference_submission
 from ._errors import BenchError
 from .hosted_benchmark_entrypoint import (
@@ -89,17 +97,29 @@ from .public_benchmarks import (
 )
 from .runner_protocol import (
     BENCHMARK_RUNNER_REGISTRY,
+    RUNNER_KIND_CARD_ARITHMETIC,
     RUNNER_KIND_CONTAINER_SHELL,
+    RUNNER_KIND_DISCRETE_EVENT_OPS,
     RUNNER_KIND_FUNCTION_CALLING,
+    RUNNER_KIND_HARBOR_BUNDLE,
+    RUNNER_KIND_NOTEBOOK_CELLS,
     RUNNER_KIND_REPO_PATCH_SWE,
+    RUNNER_KIND_RETRO_SYNTHESIS,
+    RUNNER_KIND_STATEFUL_GAME,
     RUNNER_KIND_STATEFUL_TOOL,
     RUNNER_KIND_VERIFIABLE_REASONING,
     SOURCE_MODE_BUNDLED_SUITE,
     VERDICT_SCHEMA_VERSION,
     VERIFICATION_MODE_LIVE_UPSTREAM,
+    WORLD_RUNTIME_CARD_ARITHMETIC,
     WORLD_RUNTIME_CONTAINER_SHELL,
+    WORLD_RUNTIME_DISCRETE_EVENT_OPS,
     WORLD_RUNTIME_FUNCTION_CALLING,
+    WORLD_RUNTIME_HARBOR_BUNDLE,
+    WORLD_RUNTIME_NOTEBOOK_CELLS,
+    WORLD_RUNTIME_RETRO_SYNTHESIS,
     WORLD_RUNTIME_RUNNER_REGISTRY,
+    WORLD_RUNTIME_STATEFUL_GAME,
     WORLD_RUNTIME_SWE_REPO_PATCH,
     WORLD_RUNTIME_VERIFIABLE_REASONING,
     BenchmarkEpisode,
@@ -116,9 +136,15 @@ from .runner_protocol import (
     resolve_pinned_benchmark_dir,
 )
 from .runners import (
+    CardArithmeticRunner,
     ContainerShellTaskRunner,
+    DiscreteEventOpsRunner,
     FunctionCallingBenchmarkRunner,
+    HarborBundleTaskRunner,
+    NotebookCellsRunner,
     RepoPatchSWERunner,
+    RetroSynthesisRunner,
+    StatefulGameRunner,
     VerifiableReasoningBenchmarkRunner,
 )
 from .tau_world_runner import (
@@ -167,6 +193,12 @@ from .upstream_tau import (
     safe_extract_zip,
     tau_bench_to_hashable,
 )
+from .world_observation import (
+    MAX_WORLD_STATE_BYTES,
+    WORLD_OBSERVATION_SCHEMA,
+    WorldObservation,
+    bound_world_state,
+)
 
 __all__ = [
     "BENCHMARK_JOB_RESULT_SCHEMA",
@@ -182,9 +214,16 @@ __all__ = [
     "ENV_TAU_BENCH_PATH",
     "MAX_ARCHIVE_MEMBERS",
     "MAX_ARCHIVE_TOTAL_BYTES",
+    "MAX_WORLD_STATE_BYTES",
+    "RUNNER_KIND_CARD_ARITHMETIC",
     "RUNNER_KIND_CONTAINER_SHELL",
+    "RUNNER_KIND_DISCRETE_EVENT_OPS",
     "RUNNER_KIND_FUNCTION_CALLING",
+    "RUNNER_KIND_HARBOR_BUNDLE",
+    "RUNNER_KIND_NOTEBOOK_CELLS",
     "RUNNER_KIND_REPO_PATCH_SWE",
+    "RUNNER_KIND_RETRO_SYNTHESIS",
+    "RUNNER_KIND_STATEFUL_GAME",
     "RUNNER_KIND_STATEFUL_TOOL",
     "RUNNER_KIND_VERIFIABLE_REASONING",
     "SANDBOXES",
@@ -199,9 +238,16 @@ __all__ = [
     "VERIFICATION_MODE_LIVE_UPSTREAM",
     "VERIFICATION_MODE_LIVE_WORLD_REPLAY",
     "VERIFICATION_MODE_PINNED_REPLAY",
+    "WORLD_OBSERVATION_SCHEMA",
+    "WORLD_RUNTIME_CARD_ARITHMETIC",
     "WORLD_RUNTIME_CONTAINER_SHELL",
+    "WORLD_RUNTIME_DISCRETE_EVENT_OPS",
     "WORLD_RUNTIME_FUNCTION_CALLING",
+    "WORLD_RUNTIME_HARBOR_BUNDLE",
+    "WORLD_RUNTIME_NOTEBOOK_CELLS",
+    "WORLD_RUNTIME_RETRO_SYNTHESIS",
     "WORLD_RUNTIME_RUNNER_REGISTRY",
+    "WORLD_RUNTIME_STATEFUL_GAME",
     "WORLD_RUNTIME_SWE_REPO_PATCH",
     "WORLD_RUNTIME_TAU2_BENCH",
     "WORLD_RUNTIME_TAU_BENCH",
@@ -214,15 +260,19 @@ __all__ = [
     "BenchmarkSpec",
     "BenchmarkSplits",
     "BenchmarkTaskSpec",
+    "CardArithmeticRunner",
     "ContainerShellTaskRunner",
     "DeterminismKind",
+    "DiscreteEventOpsRunner",
     "EpisodeStepResult",
     "FunctionCallingBenchmarkRunner",
     "GraderOutcome",
     "GradingStatus",
+    "HarborBundleTaskRunner",
     "LoadedTau2Domain",
     "LoadedTauBenchDomain",
     "LockedBenchmarkRelease",
+    "NotebookCellsRunner",
     "OfficialBenchmarkScore",
     "ParityMismatch",
     "ParityReport",
@@ -231,6 +281,8 @@ __all__ = [
     "ReferenceTaskTrajectory",
     "RepoPatchSWERunner",
     "ResolvedUpstreamSource",
+    "RetroSynthesisRunner",
+    "StatefulGameRunner",
     "SubsetPreset",
     "TaskScoreRow",
     "TaskSelection",
@@ -241,8 +293,10 @@ __all__ = [
     "UpstreamToolSpec",
     "UpstreamUpdateInfo",
     "VerifiableReasoningBenchmarkRunner",
+    "WorldObservation",
     "apply_parity_fix",
     "assert_rl_training_allowed",
+    "bound_world_state",
     "build_executable_world_files",
     "build_trusted_verdict",
     "check_upstream_update",
@@ -265,9 +319,15 @@ __all__ = [
     "grade_terminal_bench_task",
     "list_public_benchmarks",
     "list_registered_runner_kinds",
+    "BUNDLED_BENCH_SUITES",
+    "BundledSuiteEntry",
+    "list_bundled_bench_suites",
     "load_bench_suite",
+    "load_bundled_bench_suite",
     "load_benchmark_world_runner",
     "load_coding_suite",
+    "resolve_bench_suite_path",
+    "resolve_bundled_bench_suite",
     "load_locked_benchmark_release",
     "load_reference_trajectories",
     "load_upstream_tau2_domain",
@@ -334,17 +394,29 @@ def _tasks() -> Any:
 
 
 def load_bench_suite(suite: Mapping[str, Any] | str | Path) -> dict[str, Any]:
-    """Resolve a bench suite to a compiled TaskDataset.
+    """Resolve a bench suite (TaskDataset or coding/bench suite) from path, name, or mapping.
 
-    Accepts a path (loaded + compiled via :func:`tasks.load_task_dataset`) or an
-    already-compiled dataset mapping (returned as a shallow copy). A raw,
-    uncompiled mapping is compiled via :func:`tasks.compile_task_dataset` so the
-    Goodhart guards are enforced before any run.
+    Accepts a bundled suite name/alias (e.g. ``"coding"``, ``"codeexec"``), a file
+    path (loaded as a ``agent-learning.bench-suite.v1`` suite when marked as such,
+    or compiled via :func:`tasks.load_task_dataset`), or a mapping.
     """
 
+    from . import _coding
+
     if isinstance(suite, (str, Path)):
-        return _tasks().load_task_dataset(suite)
+        resolved = resolve_bench_suite_path(suite)
+        if resolved.is_file():
+            raw = json.loads(resolved.read_text("utf-8"))
+            if _coding.is_bench_suite(raw):
+                if str(raw.get("control") or "") in ("voice", "pull"):
+                    return dict(raw)
+                return _coding.load_coding_suite(raw)
+        return _tasks().load_task_dataset(resolved)
     if isinstance(suite, Mapping):
+        if _coding.is_bench_suite(suite):
+            if str(suite.get("control") or "") in ("voice", "pull"):
+                return dict(suite)
+            return _coding.load_coding_suite(suite)
         # A compiled dataset is idempotent under compile; compiling here keeps the
         # guard checks on the Task<->Verifier coupling no matter how it arrived.
         return _tasks().compile_task_dataset(suite)
@@ -420,7 +492,7 @@ def _read_suite_obj(
     suite: Mapping[str, Any] | str | Path,
 ) -> tuple[dict[str, Any], Path | None]:
     if isinstance(suite, (str, Path)):
-        path = Path(suite).expanduser()
+        path = resolve_bench_suite_path(suite)
         return json.loads(path.read_text("utf-8")), path
     if isinstance(suite, Mapping):
         return dict(suite), None

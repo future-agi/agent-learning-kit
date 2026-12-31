@@ -194,6 +194,7 @@ def _json_world(
     tmp_path,
     world_type="TEXT",
     schema="CREATE TABLE users (rider_id TEXT PRIMARY KEY, profile JSONB);\n",
+    create=None,
 ):
     """A world as a repository agent leaves it at authoring: its own ``db/schema.sql`` types
     ``users.profile`` jsonb, the world copied it as TEXT, and the recorded source model has
@@ -204,8 +205,8 @@ def _json_world(
     return _array_world(
         tmp_path,
         tables=(),
-        create="CREATE TABLE users (rider_id TEXT PRIMARY KEY NOT NULL, "
-        f"profile {world_type});",
+        create=create
+        or f"CREATE TABLE users (rider_id TEXT PRIMARY KEY NOT NULL, profile {world_type});",
         source_root=str(agent),
     )
 
@@ -436,3 +437,162 @@ def test_save_world_refuses_invalid_json_left_by_a_passing_check(tmp_path):
     assert result.get("is_error"), result
     assert "users.profile" in result["content"][0]["text"]
     assert not (tmp_path / "world.sqlite").exists()
+
+
+
+def test_save_world_accepts_columns_added_by_alter_table(tmp_path):
+    call = _json_world(
+        tmp_path,
+        schema=(
+            "CREATE TABLE users (rider_id TEXT PRIMARY KEY);\n"
+            "ALTER TABLE public.users ADD COLUMN IF NOT EXISTS profile JSONB, "
+            "ADD COLUMN tier TEXT DEFAULT 'free';\n"
+        ),
+    )
+    seeded = call(
+        "seed",
+        {"table": "users", "rows": [{"rider_id": "r1", "profile": {"vip": True}}]},
+    )
+    assert not seeded.get("is_error"), seeded
+
+    saved = call("save_world", {})
+    assert not saved.get("is_error"), saved
+    assert (tmp_path / "world.sqlite").exists()
+
+
+def test_save_world_enforces_not_null_and_ignores_constraints_on_alter_table(tmp_path):
+    call = _json_world(
+        tmp_path,
+        schema=(
+            "CREATE TABLE users (rider_id TEXT PRIMARY KEY);\n"
+            "ALTER TABLE users ADD COLUMN profile JSONB;\n"
+            "ALTER TABLE users ADD COLUMN email TEXT NOT NULL;\n"
+            "ALTER TABLE users ADD CONSTRAINT users_email_uniq UNIQUE (email);\n"
+        ),
+    )
+    seeded = call(
+        "seed",
+        {"table": "users", "rows": [{"rider_id": "r1", "profile": {}}]},
+    )
+    assert not seeded.get("is_error"), seeded
+
+    refused = call("save_world", {})
+    assert refused.get("is_error"), refused
+    assert "email" in refused["content"][0]["text"]
+    assert "users_email_uniq" not in refused["content"][0]["text"]
+    assert not (tmp_path / "world.sqlite").exists()
+
+
+def test_save_world_replays_drop_rename_and_drop_not_null_in_order(tmp_path):
+    call = _json_world(
+        tmp_path,
+        schema=(
+            "CREATE TABLE users (rider_id TEXT PRIMARY KEY, legacy TEXT, "
+            "handle TEXT NOT NULL, bio TEXT NOT NULL);\n"
+            "ALTER TABLE users DROP COLUMN legacy;\n"
+            "ALTER TABLE users RENAME COLUMN handle TO username;\n"
+            "ALTER TABLE users ALTER COLUMN bio DROP NOT NULL;\n"
+        ),
+        create="CREATE TABLE users (rider_id TEXT PRIMARY KEY NOT NULL, username TEXT NOT NULL);",
+    )
+    # Using renamed column and omitting bio (now nullable) succeeds.
+    seeded = call(
+        "seed",
+        {"table": "users", "rows": [{"rider_id": "r1", "username": "alice"}]},
+    )
+    assert not seeded.get("is_error"), seeded
+    saved = call("save_world", {})
+    assert not saved.get("is_error"), saved
+
+    # Seeding a dropped column is rejected.
+    bad_call = _json_world(
+        tmp_path / "dropped",
+        schema=(
+            "CREATE TABLE users (rider_id TEXT PRIMARY KEY, legacy TEXT);\n"
+            "ALTER TABLE users DROP COLUMN legacy;\n"
+        ),
+        create="CREATE TABLE users (rider_id TEXT PRIMARY KEY NOT NULL, legacy TEXT);",
+    )
+    bad_seeded = bad_call("seed", {"table": "users", "rows": [{"rider_id": "r1", "legacy": "x"}]})
+    assert not bad_seeded.get("is_error"), bad_seeded
+    refused = bad_call("save_world", {})
+    assert refused.get("is_error"), refused
+    assert "users.{legacy}" in refused["content"][0]["text"]
+
+
+def test_save_world_rejects_alter_table_for_never_created_table(tmp_path):
+    call = _json_world(
+        tmp_path,
+        schema=(
+            "CREATE TABLE users (rider_id TEXT PRIMARY KEY);\n"
+            "ALTER TABLE ghost ADD COLUMN x TEXT;\n"
+        ),
+        create="CREATE TABLE users (rider_id TEXT PRIMARY KEY NOT NULL); CREATE TABLE ghost (x TEXT);",
+    )
+    assert not call("seed", {"table": "users", "rows": [{"rider_id": "r1"}]}).get("is_error")
+    assert not call("seed", {"table": "ghost", "rows": [{"x": "1"}]}).get("is_error")
+    refused = call("save_world", {})
+    assert refused.get("is_error"), refused
+    assert "ghost (the whole table)" in refused["content"][0]["text"]
+
+
+def test_save_world_accepts_alter_table_if_exists_only_star_and_backticks(tmp_path):
+    call = _json_world(
+        tmp_path,
+        schema=(
+            "CREATE TABLE users (rider_id TEXT PRIMARY KEY);\n"
+            "ALTER TABLE IF EXISTS ONLY public.users * ADD COLUMN `nickname` TEXT;\n"
+        ),
+        create="CREATE TABLE users (rider_id TEXT PRIMARY KEY NOT NULL, nickname TEXT);",
+    )
+    seeded = call(
+        "seed",
+        {"table": "users", "rows": [{"rider_id": "r1", "nickname": "ali"}]},
+    )
+    assert not seeded.get("is_error"), seeded
+    saved = call("save_world", {})
+    assert not saved.get("is_error"), saved
+    assert (tmp_path / "world.sqlite").exists()
+
+
+def test_save_world_set_not_null_respects_default_and_drop_default(tmp_path):
+    # Column with DEFAULT + ALTER COLUMN SET NOT NULL stays exempt from required seed columns.
+    call_ok = _json_world(
+        tmp_path / "with_default",
+        schema=(
+            "CREATE TABLE users (id TEXT PRIMARY KEY, status TEXT DEFAULT 'new');\n"
+            "ALTER TABLE users ALTER COLUMN status SET NOT NULL;\n"
+        ),
+        create="CREATE TABLE users (id TEXT PRIMARY KEY NOT NULL, status TEXT DEFAULT 'new');",
+    )
+    assert not call_ok("seed", {"table": "users", "rows": [{"id": "u1"}]}).get("is_error")
+    saved = call_ok("save_world", {})
+    assert not saved.get("is_error"), saved
+
+    # Dropping the DEFAULT on a NOT NULL column makes it required again.
+    call_drop = _json_world(
+        tmp_path / "drop_default",
+        schema=(
+            "CREATE TABLE users (id TEXT PRIMARY KEY, status TEXT DEFAULT 'new');\n"
+            "ALTER TABLE users ALTER COLUMN status SET NOT NULL;\n"
+            "ALTER TABLE users ALTER COLUMN status DROP DEFAULT;\n"
+        ),
+        create="CREATE TABLE users (id TEXT PRIMARY KEY NOT NULL, status TEXT);",
+    )
+    assert not call_drop("seed", {"table": "users", "rows": [{"id": "u1"}]}).get("is_error")
+    refused = call_drop("save_world", {})
+    assert refused.get("is_error"), refused
+    assert "status" in refused["content"][0]["text"]
+
+    # Adding a DEFAULT to a NOT NULL column via ALTER COLUMN SET DEFAULT exempts it.
+    call_set = _json_world(
+        tmp_path / "set_default",
+        schema=(
+            "CREATE TABLE users (id TEXT PRIMARY KEY, status TEXT NOT NULL);\n"
+            "ALTER TABLE users ALTER COLUMN status SET DEFAULT 'new';\n"
+        ),
+        create="CREATE TABLE users (id TEXT PRIMARY KEY NOT NULL, status TEXT DEFAULT 'new');",
+    )
+    assert not call_set("seed", {"table": "users", "rows": [{"id": "u1"}]}).get("is_error")
+    saved_set = call_set("save_world", {})
+    assert not saved_set.get("is_error"), saved_set

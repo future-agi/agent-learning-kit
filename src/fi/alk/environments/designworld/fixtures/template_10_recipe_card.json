@@ -1,0 +1,96 @@
+{
+  "license": "Apache-2.0",
+  "task_id": "template_10_recipe_card",
+  "title": "Editorial Kitchen Recipe Card",
+  "split": "train",
+  "assets": [
+    {"id": "asset_dish_photo_10", "label": "Plated Citrus Tart", "width": 360, "height": 360}
+  ],
+  "document": {
+    "schema_version": "alk.design-document.v1",
+    "source": {"kind": "world_table", "app": "canva", "version": "1.0"},
+    "width": 900,
+    "height": 1200,
+    "background": "#fffbeb",
+    "elements": [
+      {
+        "id": "e1",
+        "kind": "shape",
+        "shape": "rect",
+        "x": 54,
+        "y": 54,
+        "width": 792,
+        "height": 1092,
+        "angle": 0,
+        "opacity": 1.0,
+        "fill": "#ffffff",
+        "asset_id": "",
+        "text": "",
+        "font_family": "",
+        "font_size": 0
+      },
+      {
+        "id": "e2",
+        "kind": "text",
+        "x": 100,
+        "y": 110,
+        "width": 700,
+        "height": 84,
+        "angle": 0,
+        "opacity": 1.0,
+        "fill": "#78350f",
+        "asset_id": "",
+        "text": "Roasted Citrus & Thyme Tart",
+        "font_family": "Source Serif 4",
+        "font_size": 48
+      },
+      {
+        "id": "e3",
+        "kind": "shape",
+        "shape": "rect",
+        "x": 100,
+        "y": 212,
+        "width": 700,
+        "height": 6,
+        "angle": 0,
+        "opacity": 1.0,
+        "fill": "#d97706",
+        "asset_id": "",
+        "text": "",
+        "font_family": "",
+        "font_size": 0
+      },
+      {
+        "id": "e4",
+        "kind": "image",
+        "x": 270,
+        "y": 268,
+        "width": 360,
+        "height": 360,
+        "angle": 0,
+        "opacity": 1.0,
+        "fill": "",
+        "asset_id": "asset_dish_photo_10",
+        "text": "",
+        "font_family": "",
+        "font_size": 0
+      },
+      {
+        "id": "e5",
+        "kind": "text",
+        "x": 100,
+        "y": 690,
+        "width": 700,
+        "height": 160,
+        "angle": 0,
+        "opacity": 0.9,
+        "fill": "#451a03",
+        "asset_id": "",
+        "text": "Prep 20 min · Bake 35 min · Serves 8\nWhisk zest, eggs, and cream until smooth.",
+        "font_family": "Noto Sans",
+        "font_size": 28
+      }
+    ],
+    "skipped": []
+  }
+}

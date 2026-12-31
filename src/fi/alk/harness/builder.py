@@ -27,6 +27,7 @@ from .backends import (
 )
 from .actors import SEED_RECORDS_CONTEXT_ONLY, knowledge_roles, seed_records_loaded
 from .catalogue import Catalogue
+from .composition_edit import Composition, world_is_sealed
 from .config import SKILLS_ROOT, chosen_model, discovered_skills, load_skill
 from .contract import AgentContract
 from .scenario import Scenario, voicemail_enabled
@@ -42,6 +43,7 @@ from .scenarios import contract_flags, writer_worker
 from .session import Stage
 from .tools import TOOL_ENTRY_SCHEMA, module_problems, schema
 from .proofs import load_shown_proofs, proof_key, record_proof, status_lines, utc_stamp
+from .releases import reusable_proof_keys
 from .progress import (
     AsyncProgressBridge,
     active_progress,
@@ -213,6 +215,7 @@ def suite_server(
     tab_status: Callable[[list[str]], Awaitable[dict[str, Any]]] | None = None,
     progress_factory: Callable[[], AsyncProgressBridge] | None = None,
     require_tool_entrypoints: bool = False,
+    composition: Composition | None = None,
 ) -> ToolServer:
     """Whole-suite operations the single-scenario tools would take one call per scenario to do. ``tab_status`` reads
     the Scenarios tab's own states where the platform can be asked: its counts, and the rows of the scenarios
@@ -371,6 +374,7 @@ def suite_server(
             snapshot,
             prove_all=prove_all,
             sealed=sealed,
+            composition=composition,
             max_duration_seconds=suite_budget_seconds(len(snapshot)) if prove_all else 300.0,
             progress_factory=progress_factory,
             keepalive_message="checking suite health" if prove_all else None,
@@ -744,6 +748,7 @@ def suite_health(
     prove_all: bool = False,
     sealed: bool = True,
     on_progress: Callable[[str], None] | None = None,
+    composition: Composition | None = None,
 ) -> list[str]:
     """Everything broken in the suite, one line each, or nothing."""
     from .catalogue import load_catalogue
@@ -793,10 +798,29 @@ def suite_health(
             except (PreflightError, Exception) as failed:  # noqa: BLE001 - reported, not raised
                 problems.append(f"the sealed bundle does not verify: {failed}; save_changes with force reseals it")
     if prove_all:
-        from .prove import prove
+        from .prove import judge_cited_rules, prove
 
-        total = len(kept)
-        for index, scenario in enumerate(kept, start=1):
+        # Reuse unchanged composition proofs only while the working-copy world is the sealed one.
+        reused = (
+            reusable_proof_keys(
+                out,
+                composition.suite_root,
+                composition.suite,
+                composition.environments[-1].digest,
+                catalogue,
+                kept,
+                attached=attached,
+            )
+            if composition is not None and composition.environments
+            else set()
+        )
+        if reused and not world_is_sealed(composition):
+            reused = set()
+        to_prove = [one for one in kept if one.scenario_key not in reused]
+        # A reused proof skips the gates only: its cited rules are still judged, as every proof here was.
+        judge_cited_rules([one for one in kept if one.scenario_key in reused], catalogue, out)
+        total = len(to_prove)
+        for index, scenario in enumerate(to_prove, start=1):
             report_progress(f"proving {index} of {total}", on_progress=on_progress)
             proof = prove(scenario, catalogue, out, postgres_only=attached)
             if not proof.holds:
@@ -920,6 +944,20 @@ def environment_brief(contract: AgentContract, out: Path, overview: dict[str, An
     return "\n".join(lines)
 
 
+def _read_hint_roots(source_root: Path | None, folder: str = "") -> tuple[str, ...]:
+    """Candidate source directories to hint when a relative Read misses in the authoring cwd."""
+    if source_root is None:
+        return ()
+    candidates: list[str] = []
+    if folder:
+        sub = source_root / folder
+        if sub.is_dir():
+            candidates.append(str(sub))
+    if source_root.is_dir():
+        candidates.append(str(source_root))
+    return tuple(dict.fromkeys(candidates))
+
+
 def open_for_building(
     contract: AgentContract | None,
     *,
@@ -968,6 +1006,12 @@ def open_for_building(
         )
         roots = tuple(dict.fromkeys((*inherited, str(out))))
         read_root = roots[0] if len(roots) == 1 else (roots or None)
+    source_path = (
+        Path(source.workdir())
+        if source is not None and source.workdir()
+        else None
+    )
+    folder = contract_folder(contract) if contract is not None else ""
     spec = SessionSpec(
         system_prompt=(
             load_skill(BUILDER)
@@ -988,6 +1032,7 @@ def open_for_building(
         model=chosen_model(),
         ask=ask,
         read_root=read_root,
+        read_hint_roots=_read_hint_roots(source_path, folder),
     )
     return Stage(spec, name=BUILDER)
 
@@ -1031,11 +1076,12 @@ def open_for_adapting(
 
 
 def open_for_composition(
-    composition: Any,
+    composition: Composition,
     *,
     platform: ToolServer | None = None,
     ask: Callable[..., Any] | None = None,
     hosted_prompt: str = "",
+    check_opening_health: bool = True,
     postgres_proof: Callable[[Any, Any], str] | None = None,
     progress_factory: Callable[[], AsyncProgressBridge] | None = None,
 ) -> Stage:
@@ -1053,6 +1099,7 @@ def open_for_composition(
         hosted_prompt=hosted_prompt,
         brief=composition.brief(),
         sealed=False,
+        check_opening_health=check_opening_health,
         more_servers=(
             {"composition": trajectory_server(composition)} if composition.routed else None
         ),
@@ -1060,6 +1107,7 @@ def open_for_composition(
         without=FIXED_ENVIRONMENT_TOOLS,
         postgres_proof=postgres_proof,
         progress_factory=progress_factory,
+        composition=composition,
     )
 
 
@@ -1073,6 +1121,7 @@ def open_builder(
     hosted_prompt: str = "",
     brief: str = "",
     sealed: bool = True,
+    check_opening_health: bool = True,
     more_servers: dict[str, ToolServer] | None = None,
     files_note: str = "",
     without: frozenset[str] = frozenset(),
@@ -1085,9 +1134,13 @@ def open_builder(
     tab_status: Callable[[list[str]], Awaitable[dict[str, Any]]] | None = None,
     progress_factory: Callable[[], AsyncProgressBridge] | None = None,
     require_tool_entrypoints: bool = False,
+    composition: Composition | None = None,
 ) -> Stage:
     """The one session that owns an environment once it has a world: every tool, every skill.
-    ``sealed`` is False while the environment is still being built and has no sealed bundle yet.
+    ``sealed`` is False while the environment is still being built and has no sealed bundle yet,
+    or on a deferred-landing turn that never seals or publishes the environment bundle.
+    ``check_opening_health`` is False on deferred-landing turns so the builder is not instructed
+    to repair pre-existing suite or bundle issues instead of drafting the requested cases.
     ``without`` names tools this session must not have; ``files_note`` replaces the file listing;
     ``skill`` is the session's own method (a design's, in place of the builder's);
     ``postgres_proof`` proves scenarios that call attached servers' tools; ``catalogue`` is shared
@@ -1119,6 +1172,7 @@ def open_builder(
             tab_status=tab_status,
             progress_factory=progress_factory,
             require_tool_entrypoints=require_tool_entrypoints,
+            composition=composition,
         ),
     }
     if platform is not None:
@@ -1131,9 +1185,15 @@ def open_builder(
             name: replace(one, tools=[spec for spec in one.tools if spec.name not in without])
             for name, one in servers.items()
         }
-    health = suite_health(contract, out, kept, sealed=sealed) if kept else []
+    health = (
+        suite_health(contract, out, kept, sealed=sealed)
+        if kept and check_opening_health
+        else []
+    )
     health_note = (
-        "\n\n## Health when this conversation opened\n\n"
+        ""
+        if not check_opening_health
+        else "\n\n## Health when this conversation opened\n\n"
         + (
             "Nothing broken was found."
             if not health
@@ -1175,6 +1235,7 @@ def open_builder(
         max_turns=BUILDER_TURNS,
         model=chosen_model(),
         ask=ask,
+        read_hint_roots=_read_hint_roots(source_root, folder),
     )
     stage = Stage(spec, name=BUILDER)
     stage.health_at_open = health

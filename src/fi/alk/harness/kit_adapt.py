@@ -169,6 +169,29 @@ def _try_write_ledger(path: Path, attempts: list[dict[str, Any]]) -> bool:
     return True
 
 
+def _applies(adapter: Adapter, ctx: AdaptContext) -> bool:
+    """Whether ``adapter`` is enabled, allowed by the isolation mode and recognises ``ctx``."""
+    # Unknown feature names fail loud via KeyError so misconfigured registries cannot hide.
+    if not features.enabled(adapter.feature, ctx.job):
+        return False
+    if adapter.requires_isolation and isolation_mode() is not IsolationMode.PER_USER:
+        return False
+    try:
+        return bool(adapter.applies(ctx))
+    except Exception:
+        logger.warning(
+            "kit adaptation: %s.applies failed; skipping adapter",
+            adapter.name,
+            exc_info=True,
+        )
+        return False
+
+
+def applicable(ctx: AdaptContext) -> bool:
+    """Whether ``adapt`` has an adapter to run for ``ctx``."""
+    return any(_applies(adapter, ctx) for adapter in ADAPTERS)
+
+
 async def adapt(ctx: AdaptContext) -> Adapted | None:
     """Run each enabled, applicable adapter at most once per signature, in ADAPTERS order.
 
@@ -185,24 +208,7 @@ async def adapt(ctx: AdaptContext) -> Adapted | None:
     seen: set[str] = set()
 
     for adapter in ADAPTERS:
-        # Unknown feature names fail loud via KeyError so misconfigured registries cannot hide.
-        if not features.enabled(adapter.feature, ctx.job):
-            continue
-        if (
-            adapter.requires_isolation
-            and isolation_mode() is not IsolationMode.PER_USER
-        ):
-            continue
-        try:
-            applicable = adapter.applies(ctx)
-        except Exception:
-            logger.warning(
-                "kit adaptation: %s.applies failed; skipping adapter",
-                adapter.name,
-                exc_info=True,
-            )
-            continue
-        if not applicable:
+        if not _applies(adapter, ctx):
             continue
 
         if attempts is None:
@@ -275,5 +281,6 @@ __all__ = [
     "Adapted",
     "Adapter",
     "adapt",
+    "applicable",
     "signature",
 ]

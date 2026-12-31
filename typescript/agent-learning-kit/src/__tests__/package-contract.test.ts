@@ -14,7 +14,7 @@ const ROOT_NAMES = [
   'ConfigParam', 'ConfigPossibleValues', 'CreateCompositeOptions', 'CreateTemplateOptions',
   'DatapointFieldAnnotation', 'EvalInfoResponseHandler', 'EvalResponseHandler', 'EvalResult',
   'EvalResultMetric', 'EvalTags', 'EvalTemplate', 'EvalTemplateManager', 'EvalTemplateOutputType',
-  'EvalType', 'EvaluateOptions', 'Evaluator', 'EvaluatorConfig', 'ExecuteCompositeOptions',
+  'EvalType', 'EvaluateOptions', 'EvaluationHttpError', 'Evaluator', 'EvaluatorConfig', 'ExecuteCompositeOptions',
   'Execution', 'ExecutionError', 'ExecutionKind', 'ExecutionMode', 'ExecutionStatus',
   'GroundTruthConfigData', 'GroundTruthConfigResponse', 'GroundTruthDataResponse',
   'GroundTruthDeleteResponse', 'GroundTruthItemResponse', 'GroundTruthListResponse',
@@ -27,14 +27,14 @@ const ROOT_NAMES = [
   'TemplateListResponse', 'TemplateUpdateResponse', 'TemplateUsageResponse', 'Templates',
   'VersionCreateResponse', 'VersionItem', 'VersionListResponse', 'VersionRestoreResponse',
   'VersionSetDefaultResponse', 'WaitOptions', 'evaluate', 'evaluate_pipeline', 'get_eval_result',
-  'get_pipeline_results', 'list_evaluations', 'normalizeStatus', 'protect',
+  'get_pipeline_results', 'isEvaluationHttpError', 'list_evaluations', 'normalizeStatus', 'protect',
 ].sort();
 
 const RUNTIME_NAMES = [
   'Comparator', 'EvalInfoResponseHandler', 'EvalResponseHandler', 'EvalTags',
   'EvalTemplateManager', 'Evaluator', 'Execution', 'ExecutionError', 'ExecutionMode',
   'JsonResultHandler', 'OutputType', 'Protect', 'RequiredKeys', 'Templates', 'evaluate',
-  'evaluate_pipeline', 'get_eval_result', 'get_pipeline_results', 'list_evaluations',
+  'evaluate_pipeline', 'get_eval_result', 'get_pipeline_results', 'isEvaluationHttpError', 'list_evaluations',
   'normalizeStatus', 'protect',
 ].sort();
 
@@ -265,7 +265,7 @@ describe('candidate security boundaries (static RED on baseline and round 1)', (
 });
 
 describe('public API regression pins (expected GREEN on the baseline too)', () => {
-  test('root exports exactly the frozen 78 names, including 21 runtime and 57 type-only names', () => {
+  test('root exports exactly the frozen 80 names, including 22 runtime and 58 type-only names', () => {
     const entry = path.join(sourceRoot, 'index.ts');
     const program = ts.createProgram([entry], {
       module: ts.ModuleKind.ESNext,
@@ -282,10 +282,10 @@ describe('public API regression pins (expected GREEN on the baseline too)', () =
       const resolved = exported.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(exported) : exported;
       return Boolean(resolved.flags & ts.SymbolFlags.Value);
     }).map(exported => exported.name).sort();
-    expect(ROOT_NAMES).toHaveLength(78);
+    expect(ROOT_NAMES).toHaveLength(80);
     expect(exports.map(exported => exported.name).sort()).toEqual(ROOT_NAMES);
     expect(runtime).toEqual(RUNTIME_NAMES);
-    expect(exports.filter(exported => !runtime.includes(exported.name))).toHaveLength(57);
+    expect(exports.filter(exported => !runtime.includes(exported.name))).toHaveLength(58);
   });
 
   test('evaluate has two required arguments and the defaulted modelName options argument', () => {
@@ -309,11 +309,11 @@ describe('public API regression pins (expected GREEN on the baseline too)', () =
     ]);
     expect(compact(fn.type, source)).toBe('Promise<BatchRunResult>');
     expect(interfaceOptions('EvaluateOptions')).toEqual([
-      'customEvalName', 'errorLocalizer', 'evalConfig', 'isAsync', 'modelName', 'platform', 'timeout', 'traceEval',
+      'customEvalName', 'errorLocalizer', 'evalConfig', 'isAsync', 'modelName', 'platform', 'pollTimeout', 'timeout', 'traceEval',
     ]);
     expect(interfaceOptions('EvaluatorConfig')).toEqual([
       'fiApiKey', 'fiBaseUrl', 'fiSecretKey', 'langfuseHost', 'langfusePublicKey', 'langfuseSecretKey',
-      'maxQueue', 'maxWorkers', 'timeout',
+      'maxQueue', 'maxWorkers', 'pollTimeout', 'timeout',
     ]);
   });
 });

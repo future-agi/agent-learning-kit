@@ -34,7 +34,9 @@ from .grade import (
     summarise,
     ungraded_sub_goals,
 )
+from .simulation import ungraded_tool_result
 from .targets import (
+    UnsupportedInterfaceError,
     LocalAgent,
     RepositoryChatTarget,
     Target,
@@ -203,6 +205,9 @@ async def run_scenario(
                 model=model,
                 on_exchange=on_exchange,
             )
+        ungraded = ungraded_tool_result(scenario, transcript)
+        if ungraded is not None:
+            return ungraded
         # Settled by code first. The judge is only handed the sub-goals whose catalogue entry
         # says nothing observable decides them.
         settled = grade_sub_goals(world, scenario, catalogue, transcript.calls)
@@ -228,7 +233,6 @@ async def run_scenario(
             ],
             conduct=judgements,
             checkpoints=checkpoints(settled, judgements),
-            crashes=[f"{call.name}: {call.error}" for call in transcript.crashed()],
             ended=transcript.ended,
             turns=len(transcript.exchanges),
             calls=len(transcript.calls),
@@ -269,6 +273,13 @@ async def run_suite(
                 model=model,
                 through_alk=through_alk,
                 on_exchange=on_exchange,
+            )
+        except UnsupportedInterfaceError as unsupported:
+            result = Result(
+                scenario=scenario.name,
+                tests=scenario.tests,
+                problems=[f"not supported: {unsupported}"],
+                ended="unsupported",
             )
         except Exception as failed:
             # A scenario that could not be run is recorded as unrunnable rather than as a

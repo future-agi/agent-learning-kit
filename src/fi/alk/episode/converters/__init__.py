@@ -1,3 +1,10 @@
-# One module per provider, each registered here with one register_converter
-# call, so importing fi.alk.episode registers every converter. No provider
-# converter has landed yet, so nothing is registered.
+"""Built-in voice provider converters, registered on package import."""
+
+from __future__ import annotations
+
+from ..convert import register_converter
+from .retell import convert_retell_call
+from .vapi import convert_vapi_call
+
+register_converter("vapi", convert_vapi_call)
+register_converter("retell", convert_retell_call)

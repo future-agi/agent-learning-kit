@@ -524,3 +524,50 @@ def test_a_row_between_two_row_cycles_is_not_named_as_in_a_cycle() -> None:
     assert error.value.message == (
         "rows of employees reference each other in a cycle: a1, a2, b1, b2"
     )
+
+
+def test_sqlite_store_preserves_json_booleans_and_keeps_boolean_columns_native() -> None:
+    from fi.alk.harness.world.stores.sqlite import SqliteStore
+    from fi.alk.harness.world_import.sqlite import json_value
+
+    store = SqliteStore(
+        ":memory:",
+        json_columns=[("settings", "extra")],
+    )
+    try:
+        store.execute(
+            'CREATE TABLE "settings" (id TEXT PRIMARY KEY, payload JSONB, extra TEXT, enabled BOOLEAN)'
+        )
+        store.add(
+            "settings",
+            {"id": "s1", "payload": True, "extra": False, "enabled": True},
+        )
+        rows = store.records("settings")
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["payload"] == "true"
+        assert row["extra"] == "false"
+        assert row["enabled"] == 1
+        assert json_value(row["payload"]) is True
+        assert json_value(row["extra"]) is False
+
+        store.amend(
+            "settings",
+            "s1",
+            {"payload": False, "extra": True, "enabled": False},
+            by="id",
+        )
+        updated = store.records("settings")[0]
+        assert json_value(updated["payload"]) is False
+        assert json_value(updated["extra"]) is True
+        assert updated["enabled"] == 0
+
+        snap = store.freeze()
+        store.remove("settings", "s1", by="id")
+        store.restore(snap)
+        restored = store.records("settings")[0]
+        assert json_value(restored["payload"]) is False
+        assert json_value(restored["extra"]) is True
+        assert restored["enabled"] == 0
+    finally:
+        store.close()

@@ -8,6 +8,7 @@ values, where the completion capture, redaction and length settings apply.
 
 from typing import Dict, Any, Optional, Union
 from .context import EvalContext
+from .types import _span_error_attributes, _span_result_attributes
 
 # Type alias for span attribute values
 SpanValue = Union[str, int, float, bool, None]
@@ -130,6 +131,7 @@ def _add_eval_event(
     attributes: Optional[Dict[str, Any]] = None,
     *,
     version: Optional[str] = None,
+    metadata: Optional[Dict[str, Any]] = None,
 ) -> bool:
     try:
         span = get_current_span()
@@ -137,6 +139,8 @@ def _add_eval_event(
             return False
 
         event_attrs = result_span_attributes(attributes or {})
+        if metadata:
+            event_attrs.update(metadata)
         event_attrs["eval.name"] = eval_name
         if version is not None:
             event_attrs["eval.version"] = version
@@ -266,6 +270,7 @@ class SpanEnricher:
     def __enter__(self) -> "SpanEnricher":
         import time
         self._start_time = time.perf_counter()
+        self._failed = False
 
         # Add start event
         _add_eval_event(self.eval_name, "started", version=self.eval_version)
@@ -280,7 +285,7 @@ class SpanEnricher:
             latency_ms = (time.perf_counter() - self._start_time) * 1000
 
         # Add completion attributes
-        status = "failed" if exc_type else "completed"
+        status = "failed" if exc_type or self._failed else "completed"
 
         _enrich_span(get_current_span(), self.eval_name, {}, self.prefix, metadata={
             "latency_ms": latency_ms,
@@ -288,12 +293,7 @@ class SpanEnricher:
             "version": self.eval_version,
         })
 
-        if exc_type:
-            add_eval_event(self.eval_name, "failed", {
-                "error": str(exc_val) if exc_val else "Unknown error",
-            })
-        else:
-            add_eval_event(self.eval_name, "completed")
+        _add_eval_event(self.eval_name, status, metadata=_span_error_attributes(exc_val) if exc_type else None)
 
     def set_result(self, attributes: Dict[str, Any]) -> bool:
         """
@@ -306,7 +306,16 @@ class SpanEnricher:
             True if attributes were added
         """
         self._result_set = True
-        return enrich_current_span(self.eval_name, attributes, prefix=self.prefix)
+        attributes = _span_result_attributes(attributes)
+        meta: Dict[str, Any] = {}
+        if "error" in attributes or attributes.get("status") == "failed":
+            attributes = attributes.copy()
+            if "error" in attributes:
+                meta["error"] = attributes.pop("error")
+            if attributes.get("status") == "failed":
+                self._failed = True
+                meta["status"] = attributes.pop("status")
+        return _enrich_span(get_current_span(), self.eval_name, attributes, prefix=self.prefix, metadata=meta or None)
 
     def set_error(self, error: str) -> bool:
         """
@@ -318,4 +327,6 @@ class SpanEnricher:
         Returns:
             True if attribute was added
         """
-        return enrich_current_span(self.eval_name, {"error": error}, prefix=self.prefix)
+        self._failed = True
+        attributes = _span_error_attributes(error)
+        return bool(attributes) and _enrich_span(get_current_span(), self.eval_name, {}, prefix=self.prefix, metadata=attributes)

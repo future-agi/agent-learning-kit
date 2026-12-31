@@ -256,6 +256,19 @@ class StepReceipt:
 
 
 @dataclass(frozen=True)
+class TerminalSpec:
+    """How a release ends an episode on the ORS wire.
+
+    ``arg`` names the string argument that receives the model's final answer (e.g. ``"answer"``
+    for OCR/ASR/VQA corpora). ``None`` means grading reads world state rather than a final message.
+    """
+
+    name: str
+    arg: str | None = None
+    description: str = ""
+
+
+@dataclass(frozen=True)
 class PublicObservation:
     """The participant's view of the episode: the task, its tools, and the dialogue so far.
 
@@ -270,10 +283,12 @@ class PublicObservation:
     sequence: int = 0
     closed: bool = False
     end_reason: EndReason | None = None
-    # Optional multimodal ORS observation blocks (e.g. initial screenshot + DOM/AXTree) for Browser/Desktop CUA.
+    # Optional multimodal ORS observation blocks (e.g. initial screenshot + DOM/AXTree, or corpus audio/image).
     blocks: tuple[Mapping[str, Any], ...] = ()
     # The published tool the agent speaks to the participant through; None when there is no conversation.
     speech_tool: str | None = None
+    # Optional release-declared terminal tool specification (e.g. answer-carrying submit_answer).
+    terminal: TerminalSpec | None = None
 
 
 class ToolCatalogue(Protocol):
@@ -349,11 +364,16 @@ class Episode:
     turn_limit: int | None = None
     # Frees what the world holds once the episode is done with it; whoever opened the world supplies it.
     release: Callable[[], None] | None = None
+    # Optional initial multimodal ORS blocks (image, audio, DOM) surfaced on observe().
+    blocks: tuple[Mapping[str, Any], ...] = ()
+    # Optional answer-carrying terminal tool spec; None preserves default end_conversation(arg=None).
+    terminal: TerminalSpec | None = None
 
     _sequence: int = field(default=0, init=False)
     _turns: int = field(default=0, init=False)
     _closed: bool = field(default=False, init=False)
     _end_reason: EndReason | None = field(default=None, init=False)
+    _answer: str | None = field(default=None, init=False)
     _messages: list[str] = field(default_factory=list, init=False)
     # One action at a time: a world is mutable, so two writes from the same prior state are
     # never both valid. A retried action_id still replays through the door's idempotency.
@@ -389,7 +409,9 @@ class Episode:
             sequence=self._sequence,
             closed=self._closed,
             end_reason=self._end_reason,
+            blocks=tuple(self.blocks),
             speech_tool=self.speech_tool if self.customer is not None else None,
+            terminal=self.terminal,
         )
 
     def step(
@@ -449,6 +471,17 @@ class Episode:
         was not told, but ``ended`` is for the grader to read, not to hand back.
         """
         return self._transcript
+
+    @property
+    def answer(self) -> str | None:
+        """Final answer submitted through an answer-carrying terminal tool, or None."""
+        return self._answer
+
+    def set_answer(self, answer: str | None) -> None:
+        """Record the terminal answer before freezing and grading."""
+        with self._lock:
+            if not self._closed:
+                self._answer = answer
 
     def freeze(self, reason: EndReason = EndReason.COMPLETED) -> PublicObservation:
         """Stop accepting actions and record why. Idempotent, and never changes a recorded reason.
@@ -615,6 +648,7 @@ class Episode:
                 output=outcome.result if settled else None,
                 error=None if settled else (outcome.refusal_code or outcome.outcome),
                 refusal=sanitize_diagnostic(outcome.reason, {}, limit=_REASON_LIMIT) if told else None,
+                blocks=tuple(outcome.blocks) if settled else (),
             ),
             private=PrivateEvidence(
                 action_id=action_id,

@@ -12,6 +12,8 @@ beforeEach(() => {
     previousSwitch = process.env.AGENT_LEARNING_DISABLE_CLOUD_REGISTRY;
     delete process.env.AGENT_LEARNING_DISABLE_CLOUD_REGISTRY;
     __clearRegistryCache();
+    // The registry fetches through a private axios.create() instance.
+    (axios.create as jest.Mock).mockReturnValue(axios);
     get.mockReset().mockResolvedValue({ data: { result: [{ name: 'fixture', config: { required_keys: ['output'] } }] } });
 });
 afterEach(() => {
@@ -46,7 +48,7 @@ describe('W04 round3 cloud fail-closed', () => {
         const client = evaluator();
         const request = jest.spyOn(client, 'request').mockResolvedValue({ eval_results: [{ output: 1, runtime: 0 }] });
         let inputReads = 0;
-        await expect(client.evaluate('fixture', { get output() { if (++inputReads > 1) throw new Error('PRIVATE_SENTINEL'); return 'answer'; } })).resolves.toMatchObject({ status: 'completed' });
+        await expect(client.evaluate('fixture', { get output() { if (++inputReads > 1) throw new Error('PRIVATE_SENTINEL'); return 'answer'; } }, { isAsync: false })).resolves.toMatchObject({ status: 'completed' });
         expect(inputReads).toBe(1); expect(request).toHaveBeenCalledTimes(1);
     });
     test.each([false, true])('R3-L05 both protect routes reject extra slots (flash=%p)', async flash => {
@@ -84,9 +86,9 @@ describe('W04 round3 cloud fail-closed', () => {
             await expect(client.evaluate('fixture', { output: 'answer' }, { isAsync: true })).resolves.toMatchObject({ status: 'incomplete' });
         }
         request.mockImplementation(async () => EvalResponseHandler._parseSuccess({ data: { status: true, result: [{ evaluations: [{ output: 1, runtime: 0 }] }] } } as any));
-        await expect(client.evaluate('fixture', { output: 'answer' })).resolves.toMatchObject({ status: 'completed' });
+        await expect(client.evaluate('fixture', { output: 'answer' }, { isAsync: false })).resolves.toMatchObject({ status: 'completed' });
         request.mockImplementation(async () => EvalResponseHandler._parseSuccess({ data: { status: true, result: [{ eval_status: 'failed', result: { output: 1, runtime: 0 } }] } } as any));
-        await expect(client.evaluate('fixture', { output: 'answer' })).resolves.toMatchObject({ status: 'failed' });
+        await expect(client.evaluate('fixture', { output: 'answer' }, { isAsync: false })).resolves.toMatchObject({ status: 'failed' });
     });
     test('R3-L06 terminal async completed requires valid evidence', async () => {
         const client = evaluator(); const request = jest.spyOn(client, 'request');

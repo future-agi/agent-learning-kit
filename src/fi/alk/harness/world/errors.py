@@ -59,6 +59,43 @@ class WorldUnavailable(WorldError):
     """
 
 
+class WorldStateInvalid(WorldUnavailable):
+    """A collection the world carries from the agent's own frozen state cannot be read back in the
+    shape it was authored in: a keyed collection with a row that has no key or two rows under one
+    key, or one value held as several rows.
+
+    Raised rather than letting one row silently win, and a kind of `WorldUnavailable` so a run
+    reports it as the environment's, never as a scenario's mistake. Its message starts with
+    ``code``.
+    """
+
+    code = "adopted_state_invalid"
+
+
+class WorldStateWriteUnsupported(WorldStateInvalid):
+    """`put`, `change` or `drop` named a collection the world carries from the agent's own frozen state.
+
+    Carried collections are read-only on a hosted world: the hosted database holds them as one row per
+    record, which no write verb keeps in the shape the authoring world gives back. A kind of
+    `WorldStateInvalid`, so it crosses a phase worker and is reported the same way, as the
+    environment's, never as a scenario's mistake. Its message starts with ``code``.
+    """
+
+    code = "adopted_state_write_unsupported"
+
+
+# Every typed code a `WorldStateInvalid` message starts with, and the class that raises it.
+STATE_INVALID_KINDS: dict[str, type[WorldStateInvalid]] = {
+    WorldStateInvalid.code: WorldStateInvalid,
+    WorldStateWriteUnsupported.code: WorldStateWriteUnsupported,
+}
+
+
+def state_invalid_code(message: str) -> str | None:
+    """The typed code ``message`` starts with (``<code>: ...``), when it is one of `STATE_INVALID_KINDS`."""
+    return next((code for code in STATE_INVALID_KINDS if message.startswith(f"{code}: ")), None)
+
+
 class WorldUsageError(WorldError):
     """A `put`, `change` or `drop` cannot be carried out as asked.
 

@@ -1,0 +1,56 @@
+{
+  "schema_version": "alk.designworld-fonts.v1",
+  "license": "OFL-1.1",
+  "runtime_dir": "/opt/designworld-fonts",
+  "bundled_binaries": false,
+  "families": [
+    {
+      "family": "Inter",
+      "category": "sans-serif",
+      "license": "OFL-1.1",
+      "styles": ["regular", "italic", "bold", "bolditalic"],
+      "files": {
+        "regular": "Inter-Regular.woff2",
+        "italic": "Inter-Italic.woff2",
+        "bold": "Inter-Bold.woff2",
+        "bolditalic": "Inter-BoldItalic.woff2"
+      }
+    },
+    {
+      "family": "Source Serif 4",
+      "category": "serif",
+      "license": "OFL-1.1",
+      "styles": ["regular", "italic", "bold", "bolditalic"],
+      "files": {
+        "regular": "SourceSerif4-Regular.woff2",
+        "italic": "SourceSerif4-Italic.woff2",
+        "bold": "SourceSerif4-Bold.woff2",
+        "bolditalic": "SourceSerif4-BoldItalic.woff2"
+      }
+    },
+    {
+      "family": "JetBrains Mono",
+      "category": "monospace",
+      "license": "OFL-1.1",
+      "styles": ["regular", "italic", "bold", "bolditalic"],
+      "files": {
+        "regular": "JetBrainsMono-Regular.woff2",
+        "italic": "JetBrainsMono-Italic.woff2",
+        "bold": "JetBrainsMono-Bold.woff2",
+        "bolditalic": "JetBrainsMono-BoldItalic.woff2"
+      }
+    },
+    {
+      "family": "Noto Sans",
+      "category": "sans-serif",
+      "license": "OFL-1.1",
+      "styles": ["regular", "italic", "bold", "bolditalic"],
+      "files": {
+        "regular": "NotoSans-Regular.woff2",
+        "italic": "NotoSans-Italic.woff2",
+        "bold": "NotoSans-Bold.woff2",
+        "bolditalic": "NotoSans-BoldItalic.woff2"
+      }
+    }
+  ]
+}

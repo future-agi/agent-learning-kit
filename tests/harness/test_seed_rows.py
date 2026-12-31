@@ -326,3 +326,27 @@ def test_store_hints_leave_out_a_siblings_stores(tmp_path):
     assert "agents/a/a_orders.db" in own and "shared.sqlite" in own
     assert "b_orders.db" not in own
     assert "b_orders.db" in whole
+
+
+def _export_alter_table_schema_gate_tests() -> None:
+    import importlib.util
+
+    gate_path = Path(__file__).with_name("test_world_schema_gate.py")
+    spec = importlib.util.spec_from_file_location(
+        "_alk_world_schema_gate_alter_tests", gate_path
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    for name in (
+        "test_save_world_accepts_columns_added_by_alter_table",
+        "test_save_world_enforces_not_null_and_ignores_constraints_on_alter_table",
+        "test_save_world_replays_drop_rename_and_drop_not_null_in_order",
+        "test_save_world_rejects_alter_table_for_never_created_table",
+        "test_save_world_accepts_alter_table_if_exists_only_star_and_backticks",
+        "test_save_world_set_not_null_respects_default_and_drop_default",
+    ):
+        globals()[name] = getattr(mod, name)
+
+
+_export_alter_table_schema_gate_tests()

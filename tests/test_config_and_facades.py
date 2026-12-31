@@ -81,15 +81,15 @@ def test_configure_sets_unified_key_environment(monkeypatch):
     )
 
     assert config.api_key == "real-local-agent-learning-key"
-    assert config.secret_key == "real-local-agent-learning-key"
+    assert config.secret_key is None
     assert current_config().project_id == "project_123"
     assert get_api_key(required=True) == "real-local-agent-learning-key"
     assert os.environ["AGENT_LEARNING_API_KEY"] == "real-local-agent-learning-key"
-    assert os.environ["AGENT_LEARNING_SECRET_KEY"] == "real-local-agent-learning-key"
+    assert "AGENT_LEARNING_SECRET_KEY" not in os.environ
     assert os.environ["FUTURE_AGI_API_KEY"] == "real-local-agent-learning-key"
-    assert os.environ["FUTURE_AGI_SECRET_KEY"] == "real-local-agent-learning-key"
+    assert "FUTURE_AGI_SECRET_KEY" not in os.environ
     assert os.environ["FI_API_KEY"] == "real-local-agent-learning-key"
-    assert os.environ["FI_SECRET_KEY"] == "real-local-agent-learning-key"
+    assert "FI_SECRET_KEY" not in os.environ
 
     config = configure(
         api_key="real-local-agent-learning-key-2",

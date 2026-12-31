@@ -3603,6 +3603,24 @@ def test_failed_text_call_reports_partial_tokens_and_failure_domain() -> None:
     assert reporter.recorded[0]["outcome"] == "failed"
     assert reporter.recorded[0]["failure_domain"] == "simulator"
 
+    for code, domain in (
+        ("target_timeout", "agent"),
+        ("target_auth_failed", "agent"),
+        ("target_protocol_error", "agent"),
+        ("policy_protocol_error", "agent"),
+        ("simulator_stalled", "simulator"),
+        ("not_a_known_code", "infrastructure"),
+    ):
+        reporter.recorded.clear()
+        failure = CallAborted("call failed", code=code)
+        asyncio.run(record())
+        (one,) = reporter.recorded
+        assert (one["action"], one["outcome"], one["failure_domain"]) == (
+            "text_call",
+            "failed",
+            domain,
+        ), code
+
 
 def test_a_timed_out_call_with_a_real_conversation_is_graded_not_aborted(
     tmp_path: Path,
@@ -5442,6 +5460,36 @@ def test_a_worker_s_door_row_and_its_span_are_one_call(monkeypatch) -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("declared", "framework"),
+    [
+        ([{"id": "r1", "name": "Researcher"}, {"id": "r2", "name": "Researcher"}], "Researcher"),
+        ([{"id": "billing"}], "BillingAgent"),
+        ([{"id": "billing", "name": "Accounts"}], "BillingAgent"),
+    ],
+)
+def test_worker_channel_pairs_with_an_unresolved_framework_name(tmp_path, monkeypatch, declared, framework):
+    workers = [{**worker, "binding": "separate"} for worker in declared]
+    (tmp_path / "contract.json").write_text(json.dumps({"workers": workers}))
+    channel = workers[0]["id"]
+    door = _door_call("lookup", channel, 10.0, order=5)
+    span = _span_call("lookup", framework, 9.9, order=5)
+    monkeypatch.setattr(cr, "_read_file_tool_calls", lambda *args, **kwargs: ([], [span]))
+    calls = cr.collect_seam_calls(
+        _runtime(), cr.EvidenceSeam.TOOL_TRACE, [door],
+        worker_names=cr.contract_worker_names(tmp_path),
+    )
+    (graded,) = cr.graded_calls(calls)
+    assert (graded.worker_id, graded.channel, graded.seen_by) == (channel, channel, ["span"])
+
+
+def test_worker_channel_does_not_pair_with_another_declared_worker():
+    door = _door_call("lookup", "r1", 10.0, order=5)
+    span = _span_call("lookup", "r2", 9.9, order=5)
+    calls = cr._merge_span_calls([door], [span], {"r1": "", "r2": ""})
+    assert len(cr.graded_calls(calls)) == 2
+
+
 def test_a_stopped_voice_call_is_marked_sealed_before_it_delivers_what_it_kept(tmp_path: Path) -> None:
     """The engine hung up on the stop with its report: the scheduler is told the call is sealed before the uploads, so
     a platform slower than the seal bound never loses it."""
@@ -5545,6 +5593,30 @@ def test_a_retry_that_rewords_free_text_but_writes_the_same_record_is_a_duplicat
     # compared too, whatever its name.
     assert duplicate_commits(log) == []
     assert duplicate_commits(log, [{**solution[0], "arguments": {"order": 7, "amount": 500}}]) == []
+
+
+@pytest.mark.parametrize(
+    "tool_fields",
+    [{"name": "refund", "agent_tool": "refund_order"}, {"name": "refund_order"}],
+    ids=["proxy", "chat"],
+)
+def test_a_reworded_retry_uses_the_reference_tools_fields_when_the_route_differs(tool_fields):
+    from fi.alk.harness.call_runner import duplicate_commits
+
+    first = {
+        **_logged("refund", {"order_id": "1043", "note": "late delivery"}, error="response_lost", action_id="a1"),
+        "action": "orders.1043.refund",
+        **tool_fields,
+    }
+    retry = {**first, "arguments": {"order_id": "1043", "note": "arrived late"}, "error": "", "action_id": "a2"}
+    solution = [{
+        "tool": "refund_order",
+        "arguments": {"order_id": "1043", "note": "any"},
+        "fixed": {"order_id": "caller"},
+    }]
+
+    [found] = duplicate_commits([first, retry], solution)
+    assert (found["action"], found["first_action_id"], found["repeat_action_id"]) == ("orders.1043.refund", "a1", "a2")
 
 
 def test_an_identical_retry_is_a_duplicate_even_when_the_solution_fixes_a_field_the_call_does_not_carry():
@@ -8399,3 +8471,903 @@ def test_uploaded_files_pairs_each_recording_attempt(tmp_path: Path) -> None:
         by_path[str(customer)],
         by_path[str(assistant)],
     }
+
+
+def test_build_spec_vapi_missing_target_id_raises_typed_call_aborted(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.hosted_scheduler import (
+        _CODE_DOMAIN,
+        _NOT_RUN_AGAIN,
+        FailureDomain,
+        _call_aborted_code,
+    )
+
+    with pytest.raises(CallAborted, match="vapi_target_id_unavailable") as exc_info:
+        cr._build_spec(
+            run_id="run-1",
+            room_name="room-1",
+            agent_name="refund-desk",
+            doc={"persona": {"name": "Polite caller"}},
+            livekit_url="wss://example.invalid",
+            call_timeout_seconds=30.0,
+            run_seconds=60.0,
+            recordings_root=tmp_path,
+            simulator_config={},
+            environ={},
+            connector="vapi",
+            provider_target_id="",
+        )
+    assert exc_info.value.code == "vapi_target_id_unavailable"
+    assert _call_aborted_code(exc_info.value) == "vapi_target_id_unavailable"
+    assert _CODE_DOMAIN["vapi_target_id_unavailable"] is FailureDomain.ENVIRONMENT
+    assert "vapi_target_id_unavailable" in _NOT_RUN_AGAIN
+
+
+def test_call_ending_facts_omits_teardown_noise_when_call_never_started() -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness.call_runner import _call_ending_facts
+
+    preparing_case = SimpleNamespace(
+        failure=SimpleNamespace(
+            code="target_billing_refused",
+            stage=SimpleNamespace(value="preparing"),
+        ),
+        result=SimpleNamespace(
+            messages=[],
+            metadata={
+                "cleanup_status": "failed",
+                "cleanup_errors": ["background_audio_close:TimeoutError"],
+            },
+        ),
+    )
+    assert _call_ending_facts(preparing_case) == []
+
+    running_case = SimpleNamespace(
+        failure=SimpleNamespace(
+            code="call_failed",
+            stage=SimpleNamespace(value="running"),
+        ),
+        result=SimpleNamespace(
+            messages=[{"role": "assistant", "content": "hi"}],
+            metadata={
+                "cleanup_status": "failed",
+                "cleanup_errors": ["background_audio_close:TimeoutError"],
+            },
+        ),
+    )
+    assert _call_ending_facts(running_case) == [
+        "call teardown failed at background_audio_close:TimeoutError"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [
+        (
+            "target_billing_refused",
+            "Provider refused the call (HTTP 400): Wallet frozen",
+        ),
+        (
+            "target_auth_failed",
+            "Provider refused the call (HTTP 401): Invalid API key",
+        ),
+    ],
+)
+def test_voice_call_runner_propagates_billing_and_auth_refusals_without_usage(
+    tmp_path: Path, code: str, message: str
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    adapter = FakeAdapter()
+
+    async def place_call(spec):
+        return _report(
+            case_status=CaseStatus.FAILED,
+            messages=[],
+            failure=SimulationFailure(
+                stage=FailureStage.PREPARING,
+                code=code,
+                message=message,
+                retryable=False,
+            ),
+            result_metadata={
+                "cleanup_status": "failed",
+                "cleanup_errors": ["background_audio_close:TimeoutError"],
+            },
+        )
+
+    exc = _run_expect_abort(
+        cr.CallRunnerImpl(adapter, context, place_call=place_call),
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+    assert exc.code == code
+    assert exc.partial is None
+    assert message in str(exc)
+    assert "call teardown failed" not in str(exc)
+    assert not any(ev.get("kind") == "usage_report" for ev in getattr(adapter, "events", ()))
+
+
+def test_voice_dispatch_unacknowledged_sets_closed_failure_cause(tmp_path: Path) -> None:
+    from fi.alk.harness.hosted_scheduler import ReceiptFailure, ResultReceipt
+    from fi.alk.harness.job import FailureCause
+
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    adapter = FakeAdapter()
+
+    async def place_call(spec):
+        return _report(
+            case_status=CaseStatus.FAILED,
+            messages=[],
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="voice_dispatch_unacknowledged",
+                message="voice agent never acknowledged room dispatch",
+                retryable=True,
+            ),
+        )
+
+    exc = _run_expect_abort(
+        cr.CallRunnerImpl(adapter, context, place_call=place_call),
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+    assert exc.marker == "voice_dispatch_unacknowledged"
+    assert exc.cause is FailureCause.VOICE_AGENT_NEVER_ANSWERED
+
+    receipt = ResultReceipt(
+        scenario_key="k1",
+        scenario_id="k1",
+        scenario_attempt=1,
+        world_index=0,
+        status="errored",
+        sub_goals=(),
+        evaluations=(),
+        call=None,
+        failure=ReceiptFailure(
+            domain="infrastructure",
+            stage="running",
+            code="voice_dispatch_unacknowledged",
+            message=str(exc),
+            cause=exc.cause,
+        ),
+    )
+    assert receipt.to_payload()["failure"]["cause"] == "voice_agent_never_answered"
+
+
+def test_voice_text_rehearsal_no_reply_sets_voice_agent_never_spoke_cause(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.job import FailureCause
+
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    adapter = FakeAdapter()
+
+    async def place_call(spec):
+        return _report(
+            case_status=CaseStatus.FAILED,
+            messages=[],
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="text_rehearsal_no_reply",
+                message="The agent sent no text reply after the caller's lines",
+                retryable=False,
+            ),
+        )
+
+    exc = _run_expect_abort(
+        cr.CallRunnerImpl(adapter, context, place_call=place_call),
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+    assert exc.code == "text_rehearsal_no_reply"
+    assert exc.cause is FailureCause.VOICE_AGENT_NEVER_SPOKE
+
+
+def test_voice_failure_cause_distinguishes_zero_turn_silence_from_mid_call_failure() -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness.job import FailureCause
+
+    silent_case = SimpleNamespace(
+        failure=SimpleNamespace(code="no_conversation")
+    )
+    assert (
+        cr._voice_failure_cause(silent_case, turns=0, marker=None)
+        is FailureCause.VOICE_AGENT_NEVER_SPOKE
+    )
+    assert cr._voice_failure_cause(silent_case, turns=2, marker=None) is None
+
+
+def test_voice_text_rehearsal_no_reply_after_agent_turn_leaves_cause_none(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    adapter = FakeAdapter()
+
+    async def place_call(spec):
+        return _report(
+            case_status=CaseStatus.FAILED,
+            messages=[
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello, how can I help?"},
+                {"role": "user", "content": "please cancel my order"},
+            ],
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="text_rehearsal_no_reply",
+                message="The agent stopped replying on a later turn",
+                retryable=False,
+            ),
+        )
+
+    exc = _run_expect_abort(
+        cr.CallRunnerImpl(adapter, context, place_call=place_call),
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+    assert exc.code == "text_rehearsal_no_reply"
+    assert exc.cause is None
+
+
+def test_silent_spoken_call_no_conversation_sets_voice_agent_never_spoke_on_outcome(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.job import FailureCause
+
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    adapter = FakeAdapter()
+
+    async def place_call(spec):
+        return _report(
+            case_status=CaseStatus.FAILED,
+            messages=[],
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="no_conversation",
+                message="no conversation took place",
+                retryable=False,
+            ),
+        )
+
+    outcome = asyncio.run(
+        cr.CallRunnerImpl(adapter, context, place_call=place_call).run(
+            _FakeScenario("k1"),
+            _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+        )
+    )
+    assert outcome.calls == ()
+    assert outcome.evidence_collected is False
+    assert outcome.failure_cause is FailureCause.VOICE_AGENT_NEVER_SPOKE
+
+
+def test_target_agent_stalled_with_zero_agent_turns_sets_voice_agent_never_spoke_cause(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.job import FailureCause
+
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    adapter = FakeAdapter()
+
+    async def place_call(spec):
+        return _report(
+            case_status=CaseStatus.FAILED,
+            messages=[{"role": "user", "content": "hello, is anyone there?"}],
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="conversation_silence_timeout",
+                message="silence timeout after caller greeted",
+                retryable=False,
+            ),
+        )
+
+    exc = _run_expect_abort(
+        cr.CallRunnerImpl(adapter, context, place_call=place_call),
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+    assert exc.code == "target_agent_stalled"
+    assert exc.cause is FailureCause.VOICE_AGENT_NEVER_SPOKE
+
+
+def test_target_agent_stalled_after_agent_spoke_leaves_cause_none(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    adapter = FakeAdapter()
+
+    async def place_call(spec):
+        return _report(
+            case_status=CaseStatus.FAILED,
+            messages=[
+                {"role": "assistant", "content": "Hello, how can I help?"},
+                {"role": "user", "content": "Cancel my booking."},
+            ],
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="conversation_silence_timeout",
+                message="silence timeout after second turn",
+                retryable=False,
+            ),
+        )
+
+    exc = _run_expect_abort(
+        cr.CallRunnerImpl(adapter, context, place_call=place_call),
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+    assert exc.code == "target_agent_stalled"
+    assert exc.cause is None
+
+
+def test_tool_trace_unwraps_mcp_streamable_http_tools_call_rows(monkeypatch) -> None:
+    columns = [
+        "name",
+        "agent_tool",
+        "arguments",
+        "result",
+        "ok",
+        "error",
+        "at",
+        "outcome",
+        "refusal_code",
+        "endpoint",
+        "worker_id",
+    ]
+    sse_faq = (
+        "event: message\r\n"
+        'data: {"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"Items can be returned within 30 days of purchase with a receipt."}],'
+        '"structuredContent":{"result":"Items can be returned within 30 days of purchase with a receipt."},"isError":false}}\r\n\r\n'
+    )
+    sse_topics = (
+        "event: message\r\n"
+        'data: {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"return_policy"},{"type":"text","text":"shipping_time"},{"type":"text","text":"support_hours"}],'
+        '"structuredContent":{"result":["return_policy","shipping_time","support_hours"]},"isError":false}}\r\n\r\n'
+    )
+    sse_multi = (
+        "event: message\n"
+        'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}\n\n'
+        "event: message\n"
+        'data: {"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"{\\"days\\": 30}"}],"isError":false}}\n\n'
+    )
+    sse_tool_error = (
+        "event: message\r\n"
+        'data: {"jsonrpc":"2.0","id":5,"result":{"content":[{"type":"text","text":"Unknown topic"}],"isError":true}}\r\n\r\n'
+    )
+    json_rpc_error = {"jsonrpc": "2.0", "id": 6, "error": {"code": -32602, "message": "Invalid params"}}
+    json_direct = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "result": {"content": [{"type": "text", "text": "3-5 business days"}], "isError": False},
+        }
+    )
+    mixed_content = {
+        "jsonrpc": "2.0",
+        "id": 11,
+        "result": {
+            "content": [
+                {"type": "text", "text": "summary"},
+                {"type": "image", "data": "abc", "mimeType": "image/png"},
+            ],
+            "isError": False,
+        },
+    }
+    rows = [
+        (
+            "mcp",
+            None,
+            {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
+            'event: message\r\ndata: {"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-11-25"}}\r\n\r\n',
+            True,
+            "",
+            1.0,
+            "committed",
+            None,
+            "/mcp",
+            None,
+        ),
+        (
+            "mcp",
+            None,
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_faq_topics", "arguments": {}}},
+            sse_topics,
+            True,
+            "",
+            2.0,
+            "committed",
+            None,
+            "/mcp",
+            None,
+        ),
+        (
+            "mcp",
+            None,
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "lookup_faq",
+                    "arguments": {"topic": "return_policy"},
+                    "_meta": {"traceparent": "00-abc-def-03"},
+                },
+            },
+            sse_faq,
+            True,
+            "",
+            3.0,
+            "committed",
+            None,
+            "/mcp",
+            None,
+        ),
+        (
+            "mcp",
+            "get_policy_json",
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "get_policy_json", "arguments": {"id": 1}}},
+            sse_multi,
+            True,
+            "",
+            4.0,
+            "committed",
+            None,
+            "/mcp",
+            None,
+        ),
+        (
+            "mcp",
+            None,
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "lookup_faq", "arguments": {"topic": "bad"}}},
+            sse_tool_error,
+            True,
+            "",
+            5.0,
+            "committed",
+            None,
+            "/mcp",
+            None,
+        ),
+        (
+            "mcp",
+            None,
+            {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "lookup_faq", "arguments": {}}},
+            json_rpc_error,
+            True,
+            "",
+            6.0,
+            "committed",
+            None,
+            "/mcp",
+            None,
+        ),
+        (
+            "mcp",
+            None,
+            {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "lookup_faq", "arguments": {"topic": "shipping"}}},
+            json_direct,
+            True,
+            "",
+            7.0,
+            "committed",
+            None,
+            "/mcp",
+            None,
+        ),
+        (
+            "mcp",
+            None,
+            {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "lookup_faq", "arguments": {"topic": "missing"}}},
+            sse_tool_error.replace('"id":5', '"id":8'),
+            True,
+            "",
+            8.0,
+            None,
+            None,
+            "/mcp",
+            None,
+        ),
+        (
+            "mcp",
+            None,
+            {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "lookup_faq", "arguments": {"topic": "blocked"}}},
+            {"detail": "forbidden"},
+            False,
+            "forbidden",
+            9.0,
+            None,
+            None,
+            "/mcp",
+            None,
+        ),
+        (
+            "mcp",
+            "lookup_faq",
+            {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "lookup_faq", "arguments": {"topic": "restricted"}}},
+            {"detail": "forbidden"},
+            False,
+            "mcp is not permitted for reader",
+            10.0,
+            "refused",
+            "not_permitted",
+            "/mcp",
+            "reader",
+        ),
+        (
+            "mcp",
+            None,
+            {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "render_card", "arguments": {"id": 2}}},
+            mixed_content,
+            True,
+            "",
+            11.0,
+            "committed",
+            None,
+            "/mcp",
+            None,
+        ),
+    ]
+    monkeypatch.setitem(sys.modules, "psycopg", _FakePsycopg(rows, columns))
+    calls = cr.collect_tool_trace_calls(_runtime(endpoints={"database": _postgres_endpoint()}))
+
+    assert [c.name for c in calls] == [
+        "mcp",
+        "list_faq_topics",
+        "lookup_faq",
+        "get_policy_json",
+        "lookup_faq",
+        "lookup_faq",
+        "lookup_faq",
+        "lookup_faq",
+        "lookup_faq",
+        "lookup_faq",
+        "render_card",
+    ]
+    assert calls[1].arguments == {}
+    assert calls[1].result == "return_policy\nshipping_time\nsupport_hours"
+    assert calls[1].ok is True
+    assert calls[2].arguments == {"topic": "return_policy"}
+    assert calls[2].result == "Items can be returned within 30 days of purchase with a receipt."
+    assert calls[2].ok is True
+    assert calls[3].arguments == {"id": 1}
+    assert calls[3].result == {"days": 30}
+    assert calls[3].ok is True
+    assert (calls[4].ok, calls[4].refused, calls[4].refusal_code, calls[4].error) == (False, False, "", "Unknown topic")
+    assert (calls[5].ok, calls[5].refused, calls[5].refusal_code, calls[5].error, calls[5].result) == (
+        False,
+        False,
+        "",
+        "Invalid params",
+        None,
+    )
+    assert (calls[6].ok, calls[6].refused, calls[6].result) == (True, False, "3-5 business days")
+    assert (calls[7].ok, calls[7].refused, calls[7].refusal_code, calls[7].error) == (False, False, "", "Unknown topic")
+    assert (calls[8].ok, calls[8].refused, calls[8].error) == (False, True, "forbidden")
+    assert (
+        calls[9].arguments,
+        calls[9].ok,
+        calls[9].refused,
+        calls[9].refusal_code,
+        calls[9].error,
+    ) == ({"topic": "restricted"}, False, True, "not_permitted", "mcp is not permitted for reader")
+    assert calls[10].ok is True
+    assert calls[10].result == mixed_content["result"]
+
+
+def test_mcp_world_row_and_otel_span_merge_into_one_attributed_call(monkeypatch, tmp_path: Path) -> None:
+    columns = ["name", "agent_tool", "arguments", "result", "ok", "error", "at", "outcome", "endpoint", "worker_id"]
+    sse_faq = (
+        "event: message\r\n"
+        'data: {"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"Items can be returned within 30 days of purchase with a receipt."}],"isError":false}}\r\n\r\n'
+    )
+    rows = [
+        (
+            "mcp",
+            None,
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "lookup_faq", "arguments": {"topic": "return_policy"}},
+            },
+            sse_faq,
+            True,
+            "",
+            10.05,
+            "committed",
+            "/mcp",
+            None,
+        ),
+    ]
+    monkeypatch.setitem(sys.modules, "psycopg", _FakePsycopg(rows, columns))
+    trace_file = tmp_path / "agent-tool-calls.jsonl"
+    trace_file.write_text(
+        json.dumps(
+            {
+                "name": "lookup_faq",
+                "arguments": '{"topic": "return_policy"}',
+                "output": "Items can be returned within 30 days of purchase with a receipt.",
+                "is_error": False,
+                "at": 10.0,
+                "ended_at": 10.1,
+                "source": "otel",
+                "scope": "strands.telemetry.tracer",
+                "event_id": "0000000000000002",
+                "parent_event_id": "0000000000000001",
+                "parent_span_id": "",
+                "relationship": "observed",
+                "agent_key": "assistant",
+                "agent_role": "assistant",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    runtime = _runtime(
+        endpoints={"database": _postgres_endpoint()},
+        metadata={"tool_trace_path": str(trace_file)},
+    )
+    calls = cr.collect_seam_calls(runtime, cr.EvidenceSeam.TOOL_TRACE)
+    assert len(calls) == 1
+    (call,) = calls
+    assert call.name == "lookup_faq"
+    assert call.arguments == {"topic": "return_policy"}
+    assert call.result == "Items can be returned within 30 days of purchase with a receipt."
+    assert call.ok is True
+    assert call.worker_id == "assistant"
+    assert call.runtime_ids["event_id"] == "0000000000000002"
+
+
+def test_extract_mcp_jsonrpc_response_requires_matching_id_when_known() -> None:
+    sse_other_id = (
+        "event: message\r\n"
+        'data: {"jsonrpc":"2.0","id":999,"result":{"content":[{"type":"text","text":"other answer"}],"isError":false}}\r\n\r\n'
+    )
+    sse_multiple = (
+        "event: message\r\n"
+        'data: {"jsonrpc":"2.0","id":77,"result":{"content":[{"type":"text","text":"own answer"}],"isError":false}}\r\n\r\n'
+        "event: message\r\n"
+        'data: {"jsonrpc":"2.0","id":999,"result":{"content":[{"type":"text","text":"later other answer"}],"isError":false}}\r\n\r\n'
+    )
+    dict_other_id = {
+        "jsonrpc": "2.0",
+        "id": 999,
+        "result": {"content": [{"type": "text", "text": "other dict"}], "isError": False},
+    }
+
+    assert cr._extract_mcp_jsonrpc_response(sse_other_id, 77) is None
+    assert cr._extract_mcp_jsonrpc_response(dict_other_id, 77) is None
+    assert cr._extract_mcp_jsonrpc_response(json.dumps(dict_other_id), 77) is None
+
+    # Unknown/absent request id keeps returning the last response.
+    unknown_sse = cr._extract_mcp_jsonrpc_response(sse_other_id, None)
+    assert unknown_sse is not None and unknown_sse["id"] == 999
+    unknown_dict = cr._extract_mcp_jsonrpc_response(dict_other_id, None)
+    assert unknown_dict == dict_other_id
+
+    # Matching id wins even when a later event belongs to another call.
+    matched = cr._extract_mcp_jsonrpc_response(sse_multiple, 77)
+    assert matched is not None and matched["id"] == 77
+
+    # Matching result wins over a null-id or missing-id error in the same stream.
+    null_id_error = {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {"code": -32700, "message": "parse failed"},
+    }
+    missing_id_error = {
+        "jsonrpc": "2.0",
+        "error": {"code": -32600, "message": "invalid request"},
+    }
+    own_result = {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "result": {"content": [{"type": "text", "text": "matched"}], "isError": False},
+    }
+    sse_match_and_null_err = (
+        f"event: message\r\ndata: {json.dumps(own_result)}\r\n\r\n"
+        f"event: message\r\ndata: {json.dumps(null_id_error)}\r\n\r\n"
+    )
+    assert cr._extract_mcp_jsonrpc_response(sse_match_and_null_err, 5) == own_result
+
+    # String/int equivalent id matches when exact type is absent, without treating bool as int.
+    str_id_result = {
+        "jsonrpc": "2.0",
+        "id": "5",
+        "result": {"content": [{"type": "text", "text": "str five"}], "isError": False},
+    }
+    int_id_result = {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "result": {"content": [{"type": "text", "text": "int five"}], "isError": False},
+    }
+    bool_id_result = {
+        "jsonrpc": "2.0",
+        "id": True,
+        "result": {"content": [{"type": "text", "text": "bool one"}], "isError": False},
+    }
+    assert cr._extract_mcp_jsonrpc_response(str_id_result, 5) == str_id_result
+    assert cr._extract_mcp_jsonrpc_response(int_id_result, "5") == int_id_result
+    assert cr._extract_mcp_jsonrpc_response(bool_id_result, 1) is None
+    assert cr._extract_mcp_jsonrpc_response(int_id_result, True) is None
+    # Exact type match beats coerced match when both appear in the same stream.
+    sse_exact_and_coerced = (
+        f"event: message\r\ndata: {json.dumps(int_id_result)}\r\n\r\n"
+        f"event: message\r\ndata: {json.dumps(str_id_result)}\r\n\r\n"
+    )
+    assert cr._extract_mcp_jsonrpc_response(sse_exact_and_coerced, 5) == int_id_result
+
+    # Null-id and missing-id errors and results are accepted as fallback when no matching id exists.
+    null_id_result = {
+        "jsonrpc": "2.0",
+        "id": None,
+        "result": {"content": [{"type": "text", "text": "null id ok"}], "isError": False},
+    }
+    missing_id_result = {
+        "jsonrpc": "2.0",
+        "result": {"content": [{"type": "text", "text": "missing id ok"}], "isError": False},
+    }
+    assert cr._extract_mcp_jsonrpc_response(null_id_error, 5) == null_id_error
+    assert cr._extract_mcp_jsonrpc_response(missing_id_error, 5) == missing_id_error
+    assert cr._extract_mcp_jsonrpc_response(null_id_result, 5) == null_id_result
+    assert cr._extract_mcp_jsonrpc_response(missing_id_result, 5) == missing_id_result
+
+    # Unwrapping a null-id JSON-RPC error marks the call failed; a different non-null id leaves raw_result intact.
+    _, err_res, err_ok, err_msg = cr._unwrap_mcp_tool_call(
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "lookup_faq", "arguments": {"topic": "billing"}},
+        },
+        null_id_error,
+        True,
+        "",
+    )
+    assert (err_res, err_ok, err_msg) == (None, False, "parse failed")
+
+    # Official MCP Python SDK uses "id": "server-error" for general errors (never for results).
+    sdk_server_error = {
+        "jsonrpc": "2.0",
+        "id": "server-error",
+        "error": {"code": -32600, "message": "Bad Request: Missing session ID"},
+    }
+    sdk_server_error_result = {
+        "jsonrpc": "2.0",
+        "id": "server-error",
+        "result": {"content": [{"type": "text", "text": "not an error"}], "isError": False},
+    }
+    assert cr._extract_mcp_jsonrpc_response(sdk_server_error, 5) == sdk_server_error
+    assert cr._extract_mcp_jsonrpc_response(sdk_server_error_result, 5) is None
+    sse_match_and_sdk_err = (
+        f"event: message\r\ndata: {json.dumps(own_result)}\r\n\r\n"
+        f"event: message\r\ndata: {json.dumps(sdk_server_error)}\r\n\r\n"
+    )
+    assert cr._extract_mcp_jsonrpc_response(sse_match_and_sdk_err, 5) == own_result
+    _, sdk_res, sdk_ok, sdk_msg = cr._unwrap_mcp_tool_call(
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "lookup_faq", "arguments": {"topic": "billing"}},
+        },
+        sdk_server_error,
+        True,
+        "",
+    )
+    assert (sdk_res, sdk_ok, sdk_msg) == (None, False, "Bad Request: Missing session ID")
+
+    # When no response matches the request id, return the last unmatched error even when unmatched
+    # results are in the same stream, while a matching result or unidentified error still takes
+    # priority and unmatched results alone are never borrowed.
+    other_id_error = {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "error": {"code": -32000, "message": "boom"},
+    }
+    second_other_id_error = {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "error": {"code": -32001, "message": "later boom"},
+    }
+    other_id_result = {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "result": {"content": [{"type": "text", "text": "wrong call"}], "isError": False},
+    }
+    other_id_eight_result = {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "result": {"content": [{"type": "text", "text": "also wrong call"}], "isError": False},
+    }
+    own_three_result = {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": {"content": [{"type": "text", "text": "call three"}], "isError": False},
+    }
+    call_three_req = {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {"name": "lookup_faq", "arguments": {"topic": "billing"}},
+    }
+    assert cr._extract_mcp_jsonrpc_response(other_id_error, 3) == other_id_error
+    _, boom_res, boom_ok, boom_msg = cr._unwrap_mcp_tool_call(
+        call_three_req,
+        other_id_error,
+        True,
+        "",
+    )
+    assert (boom_res, boom_ok, boom_msg) == (None, False, "boom")
+    assert cr._extract_mcp_jsonrpc_response(other_id_result, 3) is None
+    sse_three_and_other_err = (
+        f"event: message\r\ndata: {json.dumps(own_three_result)}\r\n\r\n"
+        f"event: message\r\ndata: {json.dumps(other_id_error)}\r\n\r\n"
+    )
+    assert cr._extract_mcp_jsonrpc_response(sse_three_and_other_err, 3) == own_three_result
+    sse_unid_and_other_err = (
+        f"event: message\r\ndata: {json.dumps(null_id_error)}\r\n\r\n"
+        f"event: message\r\ndata: {json.dumps(other_id_error)}\r\n\r\n"
+    )
+    assert cr._extract_mcp_jsonrpc_response(sse_unid_and_other_err, 3) == null_id_error
+    sse_mixed_other = (
+        f"event: message\r\ndata: {json.dumps(other_id_result)}\r\n\r\n"
+        f"event: message\r\ndata: {json.dumps(other_id_error)}\r\n\r\n"
+    )
+    assert cr._extract_mcp_jsonrpc_response(sse_mixed_other, 3) == other_id_error
+    assert cr._unwrap_mcp_tool_call(call_three_req, sse_mixed_other, True, "") == (
+        {"topic": "billing"},
+        None,
+        False,
+        "boom",
+    )
+    sse_err_then_other_result = (
+        f"event: message\r\ndata: {json.dumps(other_id_error)}\r\n\r\n"
+        f"event: message\r\ndata: {json.dumps(other_id_eight_result)}\r\n\r\n"
+    )
+    assert cr._extract_mcp_jsonrpc_response(sse_err_then_other_result, 3) == other_id_error
+    assert cr._unwrap_mcp_tool_call(call_three_req, sse_err_then_other_result, True, "") == (
+        {"topic": "billing"},
+        None,
+        False,
+        "boom",
+    )
+    sse_two_errs_and_other_result = (
+        f"event: message\r\ndata: {json.dumps(other_id_error)}\r\n\r\n"
+        f"event: message\r\ndata: {json.dumps(second_other_id_error)}\r\n\r\n"
+        f"event: message\r\ndata: {json.dumps(other_id_eight_result)}\r\n\r\n"
+    )
+    assert (
+        cr._extract_mcp_jsonrpc_response(sse_two_errs_and_other_result, 3)
+        == second_other_id_error
+    )
+    assert cr._unwrap_mcp_tool_call(
+        call_three_req, sse_two_errs_and_other_result, True, ""
+    ) == (
+        {"topic": "billing"},
+        None,
+        False,
+        "later boom",
+    )
+
+    # Unwrapping a call whose request id is missing from the SSE body leaves raw_result intact.
+    tool_args, result, ok, error = cr._unwrap_mcp_tool_call(
+        {
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "tools/call",
+            "params": {"name": "lookup_faq", "arguments": {"topic": "billing"}},
+        },
+        sse_other_id,
+        True,
+        "",
+    )
+    assert (tool_args, result, ok, error) == ({"topic": "billing"}, sse_other_id, True, "")

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import sqlite3
 from pathlib import Path
@@ -118,7 +119,6 @@ def _provenance_from_job(source_root: Path) -> dict[str, str]:
 
 def source_provenance(source_root: str) -> dict[str, str]:
     """Which commit of which repository this world's tools came from; remote userinfo stripped."""
-    import re
     import subprocess
 
     root = Path(source_root or "")
@@ -335,6 +335,7 @@ def restore(
 
     use_isolation = source_isolation_active() if isolate_source is None else bool(isolate_source)
     manifest = read_manifest(root)
+    environment = None
     provisioned_http = False
     if (root / "environment.json").exists():
         from ..provision import ProvisionedEnvironment
@@ -378,7 +379,25 @@ def restore(
 
     named = str(manifest.get("store") or "sqlite")
     if into is None:
-        world = GeneratedWorld(":memory:", kind=named)
+        attached_postgres = bool(
+            named == "postgres"
+            and not (root / "schema.sql").exists()
+            and environment is not None
+            and environment.running
+            and (
+                any("postgres" in service.lower() for service in environment.services)
+                or any(
+                    str(endpoint.get("kind") or "").lower() == "postgres"
+                    for endpoint in environment.service_endpoints
+                )
+            )
+        )
+        if attached_postgres:
+            from ..provision import attached_postgres_store
+
+            world = GeneratedWorld(store=attached_postgres_store(root), kind=named)
+        else:
+            world = GeneratedWorld(":memory:", kind=named)
         # Only where there is one. A world whose records the agent's own code keeps has no
         # database file, and demanding one would make it unrestorable.
         if source.exists() and getattr(world.store, "connection", None) is not None:
@@ -455,6 +474,12 @@ def require_source_implementation(path: str | Path) -> None:
         )
 
 
+def _overlay_identifier(name: str) -> str:
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", name):
+        raise ValueError("invalid scenario overlay identifier")
+    return f'"{name}"'
+
+
 def apply_overlay(world: GeneratedWorld, overlay: Mapping[str, Any] | None) -> int:
     """Layer one scenario's own rows onto a restored world.
 
@@ -463,13 +488,14 @@ def apply_overlay(world: GeneratedWorld, overlay: Mapping[str, Any] | None) -> i
     """
     written = 0
     for table, rows in (overlay or {}).items():
+        quoted_table = _overlay_identifier(table)
         for row in rows or []:
             if not isinstance(row, Mapping) or not row:
                 continue
-            columns = ", ".join(row)
+            columns = ", ".join(_overlay_identifier(column) for column in row)
             marks = ", ".join("?" for _ in row)
             world.connection.execute(
-                f"INSERT INTO {table} ({columns}) VALUES ({marks})", list(row.values())
+                f"INSERT INTO {quoted_table} ({columns}) VALUES ({marks})", list(row.values())
             )
             written += 1
     world.connection.commit()
@@ -487,7 +513,11 @@ def world_state_digest(world, *, source_only: bool = False) -> str:
     harness's own tables (`source_state`), both for asking whether something changed the world and for reset checks
     after restarting an agent that writes harness trace rows on startup."""
 
-    state = world.read_only().state()
+    reader = world.read_only()
+    # The rows the database holds, where the world has them apart from the shapes scenario code reads: a carried
+    # collection keyed by id would otherwise be fingerprinted by its keys alone.
+    rows_of = getattr(reader, "_table_state", None)
+    state = rows_of() if rows_of is not None else reader.state()
     if source_only:
         state = source_state(state)
     canonical = {

@@ -39,7 +39,6 @@ import gc
 import hashlib
 import hmac
 import inspect
-import io
 import itertools
 import json
 import random
@@ -51,11 +50,12 @@ import re
 import stat
 import tempfile
 import threading
-import tokenize
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Collection, Iterable, Mapping, Protocol, Sequence
+from urllib import parse as urlparse
+from urllib import request as urlrequest
 
 from fi import agentcc, simulate
 from fi._diagnostics import sanitize_diagnostic
@@ -96,8 +96,15 @@ from .egress_failure import (
     runtime_endpoint_hosts,
     runtime_proxy_blocked_hosts,
 )
+from .diagnostic_adapters.postgres import (
+    is_agent_db_error_result,
+    is_agent_sqlstate,
+    parse_framework_message_content,
+)
 from .failure_reasons import NO_ERROR_GIVEN
+from .in_process_door import clean_tool_names
 from .world_door import (
+    OUR_FAILURES,
     logged_ok,
     logged_outcome,
     logged_rows,
@@ -121,6 +128,7 @@ from .world_door import (
     is_committed,
     is_read,
     logged_as,
+    mcp_tool_name,
     named_alike,
     numbered_call,
     own_tool,
@@ -152,7 +160,7 @@ from .call_actor import (
 )
 from .hosted_scheduler import WORKER_LIMITS_NOT_ENFORCED, CallAborted, CallCancelled, CallOutcome, call_sealed
 from .hosted_scheduler import Scenario as HostedScenario
-from .job import ExecutionMode, FailureDomain, HarnessJob, ProviderExecutionMode, job_actors_switch
+from .job import ExecutionMode, FailureCause, FailureDomain, HarnessJob, ProviderExecutionMode, actors_on, job_actors_switch
 from .isolated_process import run_json_worker
 from . import user_files
 from .outbound import ArtifactKind, format_rfc3339_millis, redact_outbound_text
@@ -166,8 +174,9 @@ from .usage import (
     simulator_funding,
 )
 from .scenario import DEFAULT_VOICEMAIL_STYLE, voicemail_enabled
+from .scenario_clock import dated_document, record_date_shift
 from .voicemail_audio import clip_for
-from .simulation_worker_events import CREWAI_SCOPE, crewai_withheld
+from .simulation_worker_events import CREWAI_SCOPE, content_text, crewai_withheld
 from .simulator_voice import (
     CLEANUP_TIMEOUT_SECONDS,
     CONNECT_TIMEOUT_SECONDS,
@@ -292,6 +301,40 @@ _GRADEABLE_AFTER_TIMEOUT_TURNS = 4
 _SILENT_AGENT_FAILURE_CODES = frozenset(
     {"no_conversation", "conversation_silence_timeout"}
 )
+
+
+def _agent_turn_count(case: Any, *, turns: int) -> int:
+    """Count agent/assistant turns captured in ``case.result.messages``; fall back to
+    ``turns`` when no transcript messages are present."""
+    result = getattr(case, "result", None)
+    messages = getattr(result, "messages", None) if result is not None else None
+    if messages:
+        return sum(
+            1
+            for message in messages
+            if isinstance(message, Mapping)
+            and str(message.get("role") or "").strip().lower()
+            in {"assistant", "agent"}
+        )
+    return turns
+
+
+def _voice_failure_cause(
+    case: Any,
+    *,
+    turns: int,
+    marker: str | None,
+) -> FailureCause | None:
+    """Closed FailureCause when a started voice agent never answered or never spoke."""
+    code = case.failure.code if case.failure is not None else None
+    if marker == _VOICE_DISPATCH_UNACKNOWLEDGED or code == _VOICE_DISPATCH_UNACKNOWLEDGED:
+        return FailureCause.VOICE_AGENT_NEVER_ANSWERED
+    agent_turns = _agent_turn_count(case, turns=turns)
+    if code == "text_rehearsal_no_reply":
+        return FailureCause.VOICE_AGENT_NEVER_SPOKE if agent_turns == 0 else None
+    if agent_turns == 0 and code in _SILENT_AGENT_FAILURE_CODES:
+        return FailureCause.VOICE_AGENT_NEVER_SPOKE
+    return None
 _CONVERSATION_STALL_FAILURE_CODES = frozenset(
     {"conversation_silence_timeout", "conversation_stalled"}
 )
@@ -648,7 +691,12 @@ def _call_ending_facts(case: Any) -> list[str]:
         stalled = _stall_attribution(case.result.messages if case.result is not None else [])
         facts.append(f"the conversation had also stalled ({stalled[0]}: {stalled[1]})" if stalled else
                      "the conversation had also stalled")
-    if metadata.get("cleanup_status") == "failed":
+    failed_before_start = (
+        case.failure is not None
+        and getattr(getattr(case.failure, "stage", None), "value", None) == "preparing"
+        and not (case.result.messages if case.result is not None else ())
+    )
+    if metadata.get("cleanup_status") == "failed" and not failed_before_start:
         steps = [str(one) for one in metadata.get("cleanup_errors") or [] if one]
         facts.append("call teardown failed at " + (", ".join(steps[:5]) if steps else "an unrecorded step"))
     return facts
@@ -1059,13 +1107,15 @@ _EDITABLE_PERSONA_FIELDS = (
 
 
 def _with_scenario_edits(
-    document: dict[str, Any], metadata: object, scenario_key: str
+    document: dict[str, Any], metadata: object, scenario_key: str, trial_key: str = ""
 ) -> dict[str, Any]:
-    """The sealed document with the platform's current edits for this scenario laid over it."""
+    """The sealed document with the platform's current edits for this scenario laid over
+    it, and its dates moved as noted for this trial (`trial_key`, its execution key)."""
+    dated_key = trial_key or scenario_key
     edits = metadata.get("scenario_edits") if isinstance(metadata, Mapping) else None
     edit = edits.get(scenario_key) if isinstance(edits, Mapping) else None
     if not isinstance(edit, Mapping):
-        return document
+        return dated_document(document, metadata, dated_key)
     merged = dict(document)
     merged.update({field: edit[field] for field in _EDITABLE_FIELDS if field in edit})
     persona = edit.get("persona")
@@ -1074,7 +1124,8 @@ def _with_scenario_edits(
             **(merged.get("persona") if isinstance(merged.get("persona"), dict) else {}),
             **{key: persona[key] for key in _EDITABLE_PERSONA_FIELDS if key in persona},
         }
-    return merged
+    # What the caller is told moves as the scheduler noted for this trial.
+    return dated_document(merged, metadata, dated_key)
 
 
 # --- deterministic room naming (asserted verbatim by tests/harness/test_call_runner.py). WHY this
@@ -1177,7 +1228,11 @@ def _build_spec(
     provider_agent: simulate.AgentDefinition | None = None
     if connector == "vapi":
         if not provider_target_id:
-            raise ValueError("vapi_target_id_unavailable")
+            raise CallAborted(
+                "vapi_target_id_unavailable: connector is vapi but no assistant_id or "
+                "provider clone id is configured",
+                code="vapi_target_id_unavailable",
+            )
         provider_agent = simulate.AgentDefinition(
             name="harness-vapi-target",
             system_prompt=str(
@@ -1725,6 +1780,7 @@ async def _upload_tool_trace(
             "error": call.error,
             "refused": call.refused,
             "at": call.at,
+            **({"truncated": True} if bool(getattr(call, "truncated", False)) else {}),
         }
         if row_call_id:
             payload["call_execution_id"] = row_call_id
@@ -1930,6 +1986,96 @@ def _action_log_rows(
     return logged_rows(dict(zip(columns, row, strict=True)) for row in cursor.fetchall())
 
 
+def _mcp_jsonrpc_id_equivalent(response_id: Any, request_id: Any) -> bool:
+    """Whether a JSON-RPC response id matches `request_id` across string/int coercion (never bool)."""
+    if isinstance(response_id, bool) or isinstance(request_id, bool):
+        return False
+    if isinstance(response_id, int) and isinstance(request_id, str):
+        return str(response_id) == request_id
+    if isinstance(response_id, str) and isinstance(request_id, int):
+        return response_id == str(request_id)
+    return False
+
+
+def _extract_mcp_jsonrpc_response(raw_result: Any, request_id: Any = None) -> dict[str, Any] | None:
+    """The JSON-RPC 2.0 response in a proxied MCP answer: a JSON body, or the events of an SSE (`text/event-stream`)
+    one, matching `request_id` when known; None when it holds none. An SSE line ends only at CR or LF: `splitlines`
+    also breaks on characters a JSON string may hold as they are (U+2028, U+0085)."""
+    responses: list[dict[str, Any]] = []
+    if isinstance(raw_result, dict):
+        if raw_result.get("jsonrpc") == "2.0" and ("result" in raw_result or "error" in raw_result):
+            responses.append(raw_result)
+    elif isinstance(raw_result, str):
+        events: list[list[str]] = [[]]
+        for line in re.split(r"\r\n|\n|\r", raw_result):
+            if not line:
+                events.append([])
+            elif line.startswith("data:"):
+                events[-1].append(line[5:].removeprefix(" "))
+        for payload in (raw_result, *("\n".join(lines) for lines in events if lines)):
+            try:
+                parsed = json.loads(payload)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(parsed, dict) and parsed.get("jsonrpc") == "2.0" and ("result" in parsed or "error" in parsed):
+                responses.append(parsed)
+    else:
+        return None
+    if request_id is None:
+        return responses[-1] if responses else None
+    exact = [
+        one
+        for one in responses
+        if "id" in one and type(one["id"]) is type(request_id) and one["id"] == request_id
+    ]
+    if exact:
+        return exact[-1]
+    coerced = [
+        one
+        for one in responses
+        if "id" in one and _mcp_jsonrpc_id_equivalent(one["id"], request_id)
+    ]
+    if coerced:
+        return coerced[-1]
+    unidentified = [
+        one
+        for one in responses
+        if one.get("id") is None
+        or ("error" in one and one.get("id") == "server-error")
+    ]
+    if unidentified:
+        return unidentified[-1]
+    errors = [one for one in responses if "error" in one]
+    return errors[-1] if errors else None
+
+
+def _unwrap_mcp_tool_call(
+    arguments: Mapping[str, Any], raw_result: Any, ok: bool, error: str
+) -> tuple[dict[str, Any], Any, bool, str]:
+    """A proxied MCP `tools/call` row as the tool's own arguments, result, `ok` and error. The error an MCP answer
+    carries (a tool's `isError`, a JSON-RPC `error`) is a call that failed; whether the world refused it is the door's
+    `outcome` to say."""
+    given = arguments["params"].get("arguments")
+    tool_arguments = dict(given) if isinstance(given, dict) else {}
+    response = _extract_mcp_jsonrpc_response(raw_result, arguments.get("id"))
+    if response is None:
+        return tool_arguments, raw_result, ok, error
+    failure = response.get("error")
+    if failure is not None:
+        message = failure.get("message") if isinstance(failure, dict) else None
+        return tool_arguments, None, False, str(message or json.dumps(failure, default=str))
+    answer = response.get("result")
+    if not isinstance(answer, dict):
+        return tool_arguments, answer, ok, error
+    text = content_text(answer.get("content"))
+    result = text
+    if result is None:
+        result = answer if answer.get("structuredContent") is None else answer["structuredContent"]
+    if answer.get("isError") is True:
+        return tool_arguments, result, False, text or json.dumps(result, default=str)
+    return tool_arguments, result, ok, error
+
+
 def collect_tool_trace_calls(
     runtime: EnvironmentRuntime,
     *,
@@ -1991,29 +2137,52 @@ def collect_tool_trace_calls(
         if not isinstance(arguments, dict):
             arguments = {}
         ok = logged_ok(record.get("ok", True))
-        result = _structured(record.get("result"))
-        error = _truncate(str(record.get("error") or ""))
+        result, error = record.get("result"), str(record.get("error") or "")
         raw_at = record.get("at")
         at = float(raw_at) if isinstance(raw_at, (int, float)) else 0.0
         # The door says what happened; a row from before it did reads any failure as a refusal.
         outcome = record.get("outcome")
         refused = outcome == "refused" if outcome else not ok
+        mcp_tool = mcp_tool_name(arguments)
+        if mcp_tool:
+            name = mcp_tool
+            arguments, result, ok, error = _unwrap_mcp_tool_call(arguments, result, ok, error)
+        row_sqlstate = str(record.get("sqlstate") or "").strip()
         row_call_id = _clean_call_execution_id(record.get("call_execution_id")) or active_call_id or ""
+        structured_result = _structured(result)
+        raw_refusal_code = str(record.get("refusal_code") or "")
+        refusal_code = raw_refusal_code if refused else ""
+        is_our_failure = raw_refusal_code in OUR_FAILURES
         calls.append(
             Call(
                 name=name,
                 arguments=arguments,
-                result=result,
+                result=structured_result,
                 ok=ok,
-                error=error,
+                error=_truncate(error),
                 refused=refused,
                 at=at,
                 endpoint=str(record.get("endpoint") or ""),
                 # The worker the world saw make it, by the channel it came through.
                 worker_id=str(record.get("worker_id") or ""),
-                refusal_code=str(record.get("refusal_code") or "") if refused else "",
+                refusal_code=refusal_code,
                 channel=str(record["worker_id"] or "") if "worker_id" in record else None,
                 call_execution_id=row_call_id,
+                sqlstate=row_sqlstate,
+                db_error=(
+                    False
+                    if is_our_failure
+                    else (
+                        is_agent_sqlstate(row_sqlstate)
+                        or is_agent_db_error_result(
+                            structured_result,
+                            is_error=not ok,
+                            error_text=error,
+                            refused=refused,
+                            refusal_code=refusal_code,
+                        )
+                    )
+                ),
             )
         )
     return tuple(calls)
@@ -2091,10 +2260,13 @@ def _unique_worker_names(workers: Sequence[Any]) -> dict[str, str]:
     }
 
 
-def contract_worker_names(bundle_dir: Any) -> dict[str, str]:
-    """Each contract worker's id and the name its framework gives it, from the sealed contract, where the name is the
-    worker's alone (`_unique_worker_names`)."""
-    return _unique_worker_names(_contract_workers(bundle_dir))
+def contract_worker_names(bundle_dir: Any, *, include_unlabelled: bool = False) -> dict[str, str]:
+    """Map worker ids to unique display names. Pairing can also use ids that have no unique name."""
+    workers = _contract_workers(bundle_dir)
+    names = _unique_worker_names(workers)
+    if include_unlabelled:
+        return {str(one["id"]): names.get(str(one["id"]), "") for one in workers}
+    return names
 
 
 def _shared_names(names: Iterable[str]) -> set[str]:
@@ -2143,9 +2315,11 @@ def collect_seam_calls(
         found: list[Call] = []
         if seam is EvidenceSeam.HTTP_TOOL:
             found = list(_collect_http_tool_calls(runtime))
-        elif seam is EvidenceSeam.TOOL_TRACE:
-            # The bundle's seed creates the table, so a missing one is a failed capture too. The file's span lines
-            # still count when the database cannot be read.
+        elif seam is EvidenceSeam.TOOL_TRACE and (
+            runtime.metadata.get("observation_mode") != "native" or _find_postgres_endpoint(runtime) is not None
+        ):
+            # A native world without a database reports calls in the agent's responses.
+            # When a database is expected, its trace table must be readable.
             try:
                 found = list(
                     collect_tool_trace_calls(
@@ -2164,7 +2338,7 @@ def collect_seam_calls(
         # span and the door row of one call are read as one worker's call, not two calls.
         if call.worker_id and not call.worker_label and (worker_names or {}).get(call.worker_id):
             call.worker_label = (worker_names or {})[call.worker_id]
-    merged = _join_spans(calls, from_spans, runtime, written)
+    merged = _join_spans(calls, from_spans, runtime, written, worker_names)
     if isinstance(unread, _TraceFileReadFailed):
         unread.calls = merged
         raise unread
@@ -2517,7 +2691,7 @@ def duplicate_commits(log: Sequence[Mapping[str, Any]], solution: Sequence[Any] 
         fixed, chosen = fixed_fields(solution, action), chosen_fields(solution, action)
         tool = own_tool(first) or str(first.get("name") or "")
         # Only a tool the route does not end with: its last part alone would match `crm.update` for `ticket.update`.
-        if tool != action.rsplit(".", 1)[-1]:
+        if tool and tool != action.rsplit(".", 1)[-1]:
             fixed |= fixed_fields(solution, tool)
             chosen |= chosen_fields(solution, tool)
         for later_index in range(index + 1, len(rows)):
@@ -3097,6 +3271,32 @@ UNMEASURED_NOTICES = (
 def world_failure_reasons(notices: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
     """Why the door failed on the agent's calls by its own fault, one reason per `world_failed` notice."""
     return tuple(str(one.get("message")) for one in notices if one.get("code") == "world_failed")
+
+
+DOOR_UNREACHED_NOTICE = "door_unreached_tools"
+
+
+def door_unreached_notices(runtime: Any, calls: Sequence[Any] = ()) -> list[dict[str, Any]]:
+    """Read the door's per-trial receipt and report called bound tools it never reached."""
+    ep = (getattr(runtime, "endpoints", None) or {}).get("world_door")
+    address = str(getattr(ep, "address", "") or "").rstrip("/")
+    called = sorted(clean_tool_names([getattr(c, "name", "") for c in calls]))
+    if not address or not called:
+        return []
+    url = f"{address}/receipt?{urlparse.urlencode({'called': ','.join(called)})}"
+    try:
+        with urlrequest.urlopen(url, timeout=2.0) as resp:
+            payload = json.loads(resp.read() or b"{}")
+    except Exception:  # noqa: BLE001 - older doors answer 404; never fail a trial
+        return []
+    if not isinstance(payload, Mapping) or payload.get("trial_known") is False:
+        return []
+    bound, reached = clean_tool_names(payload.get("bound")), clean_tool_names(payload.get("reached"))
+    unreached = sorted((bound & set(called)) - reached)
+    if not unreached:
+        return []
+    return [{"code": DOOR_UNREACHED_NOTICE, "tools": unreached, "bound": sorted(bound), "reached": sorted(reached),
+             "message": f"The world's door never reached these bound tools during this trial: {', '.join(unreached)}."}]
 
 
 def world_failure_notices(log: Sequence[Mapping[str, Any]] | None) -> list[dict[str, str]]:
@@ -4132,15 +4332,19 @@ def _with_span_calls(
 
 
 def _join_spans(
-    calls: list[Call], from_spans: list[Call], runtime: EnvironmentRuntime, written: list[Call]
+    calls: list[Call],
+    from_spans: list[Call],
+    runtime: EnvironmentRuntime,
+    written: list[Call],
+    worker_names: Mapping[str, str] | None = None,
 ) -> tuple[Call, ...]:
     """The one place span lines join the calls, for every runner (`collect_seam_calls`). Where the build switched
     spans on with ``SPANS_INTO_AN_EMPTY_LIST``, a span is a call only when no other source recorded a graded call."""
     if _spans_into_an_empty_list(runtime):
         from_spans, _folds, _not_compared = _fold_spans(from_spans)
         if from_spans and graded_calls(calls):
-            return _lend_only(calls, from_spans, lambda _span: True)
-    return _merge_beside_observer(calls, from_spans, written)
+            return _lend_only(calls, from_spans, lambda _span: True, worker_names=worker_names)
+    return _merge_beside_observer(calls, from_spans, written, worker_names=worker_names)
 
 
 def _spans_into_an_empty_list(runtime: EnvironmentRuntime) -> bool:
@@ -4240,6 +4444,11 @@ def _fold_spans(from_spans: list[Call]) -> tuple[list[Call], dict[tuple[str, str
         unfolded.update(id(span) for span in _linked(lost, links))
     marks = {id(kept): kept.delegated_to for kept, _group in folded}
     for kept, group in folded:
+        if _lends_beside_observer(kept) and any(
+            span is not kept and not _lends_beside_observer(span)
+            for span in group.values()
+        ):
+            kept.trace_mark = _mark_absorbed(kept.trace_mark)
         for span in group.values():
             if span is kept:
                 continue
@@ -4455,13 +4664,21 @@ def _one_call(span: Call, other: Call, values: Mapping[int, tuple[dict[str, Any]
     )
 
 
-def _merge_beside_observer(calls: list[Call], from_spans: list[Call], written: list[Call]) -> tuple[Call, ...]:
+def _merge_beside_observer(
+    calls: list[Call],
+    from_spans: list[Call],
+    written: list[Call],
+    worker_names: Mapping[str, str] | None = None,
+) -> tuple[Call, ...]:
     """The calls joined with the spans. Where the kit's own CrewAI observer recorded a graded call it says what the
     model called, and CrewAI's spans describe those calls: they lend, and add none but a call the observer recorded
-    that a list from elsewhere leaves out. A reply with a span of another tracer is read as before this change."""
+    that a list from elsewhere leaves out. When spans from another tracer are also present, overlapping spans of the
+    same call are folded first so a call seen by both CrewAI and another tracer is counted once."""
     if _observed_by_crewai(written):
+        if any(span.trace_mark and span.trace_mark != CREWAI_SCOPE for span in from_spans):
+            from_spans, _folds, _not_compared = _fold_spans(from_spans)
         if _as_before(from_spans):
-            return _lend_only(calls, from_spans, _lends_beside_observer)
+            return _lend_only(calls, from_spans, _lends_beside_observer, worker_names=worker_names)
         # As each ended, so that what a span is joined with does not depend on the file's order.
         from_spans = sorted(from_spans, key=_when_ended)
         calls = sorted(calls, key=_when_ended) if calls is written else calls
@@ -4470,8 +4687,10 @@ def _merge_beside_observer(calls: list[Call], from_spans: list[Call], written: l
         listed = [
             call for call in graded_calls(written) if call.trace_mark == _CREWAI_OBSERVER and id(call) not in left_out
         ]
-        return _lend_only(calls, from_spans, _lends_beside_observer, unlisted, listed)
-    return _merge_span_calls(calls, from_spans)
+        return _lend_only(
+            calls, from_spans, _lends_beside_observer, unlisted, listed, worker_names=worker_names
+        )
+    return _merge_span_calls(calls, from_spans, worker_names)
 
 
 class _Nested(str):
@@ -4480,6 +4699,28 @@ class _Nested(str):
 
 class _Older(_Nested):
     """The name of CrewAI's tracer, on a line an older recorder wrote, which does not say whether it is nested."""
+
+
+class _Absorbed(str):
+    """The name of CrewAI's tracer, on a span that folded a non-lending-only span from another tracer."""
+
+
+class _AbsorbedNested(_Absorbed, _Nested):
+    """A nested CrewAI span's trace_mark after folding a non-lending-only span from another tracer."""
+
+
+class _AbsorbedOlder(_Absorbed, _Older):
+    """An older CrewAI span's trace_mark after folding a non-lending-only span from another tracer."""
+
+
+def _mark_absorbed(mark: str) -> str:
+    if isinstance(mark, _Absorbed):
+        return mark
+    if isinstance(mark, _Older):
+        return _AbsorbedOlder(mark)
+    if isinstance(mark, _Nested):
+        return _AbsorbedNested(mark)
+    return _Absorbed(mark)
 
 
 def _as_before(from_spans: list[Call]) -> bool:
@@ -4506,7 +4747,11 @@ def _observed_by_crewai(written: list[Call]) -> bool:
 
 
 def _lends_beside_observer(span: Call) -> bool:
-    return span.trace_mark == CREWAI_SCOPE and not span.handoff
+    return (
+        span.trace_mark == CREWAI_SCOPE
+        and not isinstance(span.trace_mark, _Absorbed)
+        and not span.handoff
+    )
 
 
 def _unlisted(calls: list[Call], written: list[Call]) -> list[Call]:
@@ -4632,6 +4877,7 @@ def _lend_only(
     lends_only: Callable[[Call], bool],
     unlisted: Sequence[Call] = (),
     listed: Sequence[Call] = (),
+    worker_names: Mapping[str, str] | None = None,
 ) -> tuple[Call, ...]:
     """The calls with what their spans lend, and no call that only a span of those that ``lends_only`` saw, unless it
     is one of ``unlisted`` (and not of ``listed``). A lend never takes a call out of the graded list."""
@@ -4641,7 +4887,7 @@ def _lend_only(
     # Chosen before any span is joined: a call that could be several takes none that is another's.
     lines = _of_lines([span for span in from_spans if lends_only(span)], list(unlisted), listed) if unlisted else set()
     added = [span for span in from_spans if id(span) in lines]
-    merged = _merged([*calls, *added], from_spans)
+    merged = _merged([*calls, *added], from_spans, worker_names)
     kept = [call for call in merged if id(call) in before or id(call) in lines or not lends_only(call)]
     stays = {id(call) for call in kept}
     left_out = {call.runtime_ids.get("event_id") for call in merged if id(call) not in stays} - {None}
@@ -4748,10 +4994,12 @@ def _read_file_tool_calls(
             arguments = {}
         output = record.get("output")
         # The proxy's failure answer the agent's tool handed back as its value is a failed call, never a result.
-        failed = door_failure(_structured(output))
+        # The tracer already bounded this value. A second cut would remove its cut note.
+        value = _structured(output, already_bounded=record.get("truncated") is True)
+        failed = door_failure(value)
         is_error = bool(record.get("is_error", False)) or failed is not None
         raw_at = record.get("at")
-        result = None if is_error else _structured(output)
+        result = None if is_error else value
         if record.get("source") == _SPAN_SOURCE:
             if _langchain_arguments(arguments):
                 result = _unwrapped_result(result)
@@ -4763,6 +5011,16 @@ def _read_file_tool_calls(
             output_text = str(output).strip() if output is not None else ""
             span_error = str(record.get("error") or "").strip()
             raw_error = output_text or span_error or NO_ERROR_GIVEN
+        inspected_result: Any = result
+        if _framework_message(result):
+            written = result["output"]
+            _, unwrapped = (
+                _message_text.__wrapped__(written)
+                if len(written) > _MESSAGE_CACHED_CHARS
+                else _message_text(written)
+            )
+            if unwrapped is not None:
+                inspected_result = unwrapped
         call = Call(
             name=name,
             arguments=arguments,
@@ -4774,6 +5032,11 @@ def _read_file_tool_calls(
             handoff=record.get("kind") == "handoff",
             at=float(raw_at) if isinstance(raw_at, (int, float)) else 0.0,
             call_execution_id=line_call_id or active_call_id or "",
+            db_error=is_agent_db_error_result(
+                inspected_result,
+                is_error=is_error,
+                error_text=raw_error,
+            ),
         )
         ended = record.get("ended_at")
         call.ended_at = float(ended) if isinstance(ended, (int, float)) else 0.0
@@ -5142,6 +5405,8 @@ def _left_out(calls: Sequence[Call], written: list[Call], from_spans: list[Call]
             [dataclasses.replace(call, runtime_ids=dict(call.runtime_ids)) for call in some]
             for some in (of, sorted(from_spans, key=_when_ended))
         )
+        if any(span.trace_mark and span.trace_mark != CREWAI_SCOPE for span in spans):
+            spans, _folds, _not_compared = _fold_spans(spans)
         merged = _merged(ours, spans)
         return sum(_lends_beside_observer(call) for call in merged)
 
@@ -5333,11 +5598,15 @@ def _without_tracers(calls: Iterable[Call]) -> tuple[Call, ...]:
     return joined
 
 
-def _merge_span_calls(calls: list[Call], from_spans: list[Call]) -> tuple[Call, ...]:
-    return _without_tracers(_merged(calls, from_spans))
+def _merge_span_calls(
+    calls: list[Call], from_spans: list[Call], worker_names: Mapping[str, str] | None = None
+) -> tuple[Call, ...]:
+    return _without_tracers(_merged(calls, from_spans, worker_names))
 
 
-def _merged(calls: list[Call], from_spans: list[Call]) -> tuple[Call, ...]:
+def _merged(
+    calls: list[Call], from_spans: list[Call], worker_names: Mapping[str, str] | None = None
+) -> tuple[Call, ...]:
     """Count a call a framework span and another tracer both report once, with the span's agent, hand-off and times."""
     from_spans = _without_wrapping_spans(_without_started_jobs(from_spans))
     _keep_recorded_parents(from_spans)
@@ -5359,9 +5628,16 @@ def _merged(calls: list[Call], from_spans: list[Call]) -> tuple[Call, ...]:
     for call in calls:
         if _tool_key(call.name) in tools:
             tools[_tool_key(call.name)][1].append(call)
+    # Door channels are contract ids; compare them only to spans that resolve to a contract id.
+    channels = {call.channel: call.worker_label for call in calls if call.channel}
+    span_channels: dict[int, str] = {}
+    if channels:
+        channels.update(worker_names or {})
+        workers = [{"id": channel, "name": name} for channel, name in channels.items()]
+        span_channels = {id(span): call_worker(span, workers) for span in waiting}
     unknown: set[str | None] = set()
     for spans, natives in tools.values():
-        groups, apart, can_be = _pair_tool(spans, natives, span_ids)
+        groups, apart, can_be = _pair_tool(spans, natives, span_ids, span_channels)
         # A span no call left could be is a call only the spans saw.
         merged.extend(apart)
         for spans_left, calls_left in groups:
@@ -5383,7 +5659,10 @@ def _merged(calls: list[Call], from_spans: list[Call]) -> tuple[Call, ...]:
 
 
 def _pair_tool(
-    spans: list[Call], natives: list[Call], span_ids: set[str]
+    spans: list[Call],
+    natives: list[Call],
+    span_ids: set[str],
+    span_channels: Mapping[int, str] | None = None,
 ) -> tuple[list[tuple[list[Call], list[Call]]], list[Call], Callable[[Call, Call], bool]]:
     """Pair one tool's spans with the calls another tracer saw of it, on evidence that holds across the two tracers'
     clocks: an event id, then arguments and outcome between competing calls, then order when the spans did not
@@ -5410,7 +5689,7 @@ def _pair_tool(
     def fit(span: Call, call: Call) -> tuple[bool, bool] | None:
         """How strongly a span claims a call: matching arguments, then outcome; None when anything both recorded
         differs."""
-        if _recorded_differently(span, call):
+        if _recorded_differently(span, call, (span_channels or {}).get(id(span), "")):
             return None
         mine, theirs = values[id(span)], values[id(call)]
         if mine is None and theirs and span.delegated_to and _loose(span.delegated_to) in theirs.values():
@@ -5563,7 +5842,11 @@ def _alike(one: Any, other: Any) -> bool:
 
 
 def _recorded_differently(
-    span: Call, call: Call, *, same_result: Callable[[Call, Call], bool] = _same_result
+    span: Call,
+    call: Call,
+    span_channel: str = "",
+    *,
+    same_result: Callable[[Call, Call], bool] = _same_result,
 ) -> bool:
     """Whether a span and a call each recorded something about the call that the other contradicts: its result (not for
     a door row), the worker that made it, the worker it handed work to, or whether it was a worker's run. Event ids are
@@ -5572,7 +5855,7 @@ def _recorded_differently(
         # A door row keeps the world's answer, the span the tool's own output: a tool may reshape what the world said,
         # so a door row is never told apart from its span by the answer alone.
         (_kept_result(span) and _kept_result(call) and call.channel is None and not same_result(span, call))
-        or _other_worker(span, call)
+        or _other_worker(span, call, span_channel)
         or bool(
             span.delegated_to
             and call.delegated_to
@@ -5748,10 +6031,10 @@ def _worker_names(call: Call) -> set[str]:
     return {_tool_key(name) for name in (call.worker_id, call.worker_label) if name}
 
 
-def _other_worker(span: Call, call: Call) -> bool:
-    """Whether two records name different workers. Tracers spell a worker in different id spaces (a framework's
-    hashed key, its role name), so they are the same worker when any name either recorded matches, and different only
-    when both named a worker and no name matches."""
+def _other_worker(span: Call, call: Call, span_channel: str) -> bool:
+    """Compare contract ids for a worker's door row and framework names for other records."""
+    if call.channel and call.channel == call.worker_id:
+        return bool(span_channel and span_channel != call.channel)
     mine, theirs = _worker_names(span), _worker_names(call)
     return bool(mine and theirs and not (mine & theirs))
 
@@ -5854,15 +6137,23 @@ def _collect_provider_tool_calls(case: Any) -> tuple[Call, ...]:
             ok = logged_ok(raw.get("ok", True))
             raw_at = raw.get("at")
             at = float(raw_at) if isinstance(raw_at, (int, float)) else 0.0
+            structured_result = _structured(raw.get("result")) if ok else None
+            error_text = str(raw.get("error") or "")
             calls.append(
                 Call(
                     name=name,
                     arguments=arguments,
-                    result=_structured(raw.get("result")) if ok else None,
+                    result=structured_result,
                     ok=ok,
-                    error=str(raw.get("error") or ""),
+                    error=error_text,
                     refused=not ok,
                     at=at,
+                    db_error=is_agent_db_error_result(
+                        structured_result,
+                        is_error=not ok,
+                        error_text=error_text,
+                        refused=not ok,
+                    ),
                 )
             )
     return tuple(calls)
@@ -5923,22 +6214,15 @@ _MESSAGE_CACHED_CHARS = 4096
 def _message_text(written: str) -> tuple[bool, Any]:
     """Whether a framework's message has one whole quoted text, with another field or nothing after it, and that text
     as a result is read. Python's own tokenizer and literal reader find it; anything else is no text."""
-    content = written.removeprefix("content=")
-    try:
-        first = next(tokenize.generate_tokens(io.StringIO(content).readline))
-        rest = content[len(first.string) :]
-        if first.type != tokenize.STRING or (
-            rest and not re.match(r" [A-Za-z_]+=", rest)
-        ):
-            return False, None
-        text = _structured(ast.literal_eval(first.string))
-        # A text as long as the cut may be one cut off, on either side.
-        whole = isinstance(text, (dict, list)) or (
-            isinstance(text, str) and len(text) < _RESULT_TRUNCATE_CHARS
-        )
-        return whole, text
-    except (SyntaxError, ValueError, RecursionError, tokenize.TokenError):
+    raw = parse_framework_message_content(written)
+    if raw is None:
         return False, None
+    text = _structured(raw)
+    # A text as long as the cut may be one cut off, on either side.
+    whole = isinstance(text, (dict, list)) or (
+        isinstance(text, str) and len(text) < _RESULT_TRUNCATE_CHARS
+    )
+    return whole, text
 
 
 def _read_message(call: Call) -> tuple[bool, Any]:
@@ -5973,7 +6257,7 @@ def _is_other_text(message: Call, other: Call) -> bool:
     )
 
 
-def _structured(value: Any) -> Any:
+def _structured(value: Any, *, already_bounded: bool = False) -> Any:
     """A tool result that arrives as the text of a dict or list is read back into one, so checks see one shape."""
     if not isinstance(value, str):
         return value
@@ -5986,7 +6270,7 @@ def _structured(value: Any) -> Any:
                 continue
             if isinstance(parsed, (dict, list)):
                 return parsed
-    return _truncate(value)
+    return value if already_bounded else _truncate(value)
 
 
 def _truncate(value: str, *, limit: int = _RESULT_TRUNCATE_CHARS) -> str:
@@ -6259,6 +6543,19 @@ class CallRunnerImpl:
     """Satisfies `hosted_scheduler.CallRunner`. See the module docstring for the three
     sub-systems this class implements."""
 
+    # Voice places a call rather than sending an authored opening message.
+    sends_starts_with = False
+    # Only caller facts and the selected phone are sent from the voice fixture.
+    projects_voice_fixture = True
+
+    @property
+    def replays_pre_run(self) -> bool:
+        return (
+            getattr(self._context, "evidence_seam", EvidenceSeam.TOOL_TRACE)
+            is EvidenceSeam.TOOL_TRACE
+            and actors_on(job_actors_switch(self._context.job))
+        )
+
     def __init__(
         self,
         adapter: ArtifactUploader,
@@ -6474,6 +6771,11 @@ class CallRunnerImpl:
         gc.collect()
         await asyncio.sleep(0.25)
 
+    def shift_dates(self, keys: Sequence[str], anchor: Any, days: int) -> None:
+        """The scheduler moved these trials' dates `days` (keys are execution keys): the
+        document read for the trial's call is moved to match."""
+        record_date_shift(self._context.job.metadata, keys, anchor, days)
+
     async def run(
         self,
         scenario: HostedScenario,
@@ -6522,7 +6824,10 @@ class CallRunnerImpl:
         except _ScenarioDocumentUnavailable as exc:
             raise CallAborted(f"voice_scenario_document_unavailable: {exc}") from exc
         doc = _with_scenario_edits(
-            doc, getattr(self._context.job, "metadata", None), source_key
+            doc,
+            getattr(self._context.job, "metadata", None),
+            source_key,
+            scenario.scenario_key,
         )
         doc = as_played(doc, self._context.bundle_dir, job_actors_switch(self._context.job))
         if held := limits_not_held(doc, self._context.bundle_dir):
@@ -7195,6 +7500,7 @@ class CallRunnerImpl:
             + hand_off_notices(runtime)
             + tool_span_notices(runtime, calls, silent=False)
             + world_failure_notices(action_log)
+            + await asyncio.to_thread(door_unreached_notices, runtime, calls)
         )
         # Hand-off records are not the world's actions: marks pair the graded calls with the action log.
         # Nor are the platform's own actions, which have no row there: one would leave
@@ -7365,13 +7671,22 @@ class CallRunnerImpl:
                 if not path_str:
                     continue
                 path = Path(path_str)
-                if not path.is_file():
+                if not await asyncio.to_thread(path.is_file):
                     continue
-                artifact_id = await self._adapter.upload_artifact(
-                    path.read_bytes(),
-                    kind=kind,
-                    scenario_key=scenario_key,
-                )
+                upload_file = getattr(self._adapter, "upload_artifact_file", None)
+                if callable(upload_file):
+                    artifact_id = await upload_file(
+                        path,
+                        kind=kind,
+                        scenario_key=scenario_key,
+                    )
+                else:
+                    artifact_bytes = await asyncio.to_thread(path.read_bytes)
+                    artifact_id = await self._adapter.upload_artifact(
+                        artifact_bytes,
+                        kind=kind,
+                        scenario_key=scenario_key,
+                    )
                 uploaded_files.append((artifact_id, str(path)))
                 if artifact_id is not None:
                     recording_artifacts.append(artifact_id)
@@ -7510,12 +7825,20 @@ class CallRunnerImpl:
         )
         agent_session_error: _AgentSessionError | None = None
         if should_inspect_agent_log:
+            from .process_diagnostics import filter_harness_diagnostic_redactions
+
+            filtered_target_secrets = (
+                filter_harness_diagnostic_redactions(
+                    self._context.target_provider_secret_values, target_only=True
+                )
+                or {}
+            )
             # Prefix keys by source so overlapping env names across target, simulator, and local
             # auth maps never overwrite one another before redaction.
             secret_values = {
                 **{
                     f"target:{key}": value
-                    for key, value in self._context.target_provider_secret_values.items()
+                    for key, value in filtered_target_secrets.items()
                 },
                 **{
                     f"simulator:{key}": value
@@ -7708,10 +8031,27 @@ class CallRunnerImpl:
                     outcome="failed",
                     failure_domain=failure_domain_for_code(code),
                 )
+                stall_cause = (
+                    FailureCause.VOICE_AGENT_NEVER_SPOKE
+                    if code == "target_agent_stalled"
+                    and _agent_turn_count(case, turns=turns) == 0
+                    else None
+                )
                 raise CallAborted(
                     _with_egress_note(reason),
                     partial=base,
                     code=code,
+                    cause=stall_cause,
+                    blocked_egress_notes=detection.note_hosts,
+                )
+            if (
+                case.failure is not None
+                and case.failure.code in {"target_billing_refused", "target_auth_failed"}
+            ):
+                raise CallAborted(
+                    _with_egress_note(reason),
+                    partial=None,
+                    code=case.failure.code,
                     blocked_egress_notes=detection.note_hosts,
                 )
             if (
@@ -7740,6 +8080,7 @@ class CallRunnerImpl:
                     _with_egress_note(case.failure.message),
                     partial=None if refused else base,
                     code=case.failure.code,
+                    cause=_voice_failure_cause(case, turns=turns, marker=marker),
                     blocked_egress_notes=detection.note_hosts,
                 )
             await record_voice_usage(
@@ -7752,6 +8093,7 @@ class CallRunnerImpl:
                 ),
                 partial=base,
                 marker=marker,
+                cause=_voice_failure_cause(case, turns=turns, marker=marker),
                 blocked_egress_notes=detection.note_hosts,
             )
 
@@ -7803,6 +8145,9 @@ class CallRunnerImpl:
             calls=calls,
             evidence_collected=base.evidence_collected and not is_silent_agent,
             blocked_egress_notes=blocked_egress_notes,
+            failure_cause=(
+                FailureCause.VOICE_AGENT_NEVER_SPOKE if is_silent_agent else None
+            ),
         )
 
     def _collect_calls(
@@ -7824,7 +8169,7 @@ class CallRunnerImpl:
         return collect_seam_calls(
             runtime,
             self._context.evidence_seam,
-            worker_names=contract_worker_names(self._context.bundle_dir),
+            worker_names=contract_worker_names(self._context.bundle_dir, include_unlabelled=True),
             strict=True,
             routes=tool_routes(_bundle_contract(self._context.bundle_dir)),
             **({"call_execution_id": active_call_id} if active_call_id else {}),

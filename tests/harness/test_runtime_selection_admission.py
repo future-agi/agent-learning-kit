@@ -956,3 +956,237 @@ def test_included_service_build_is_read_from_its_own_file(tmp_path, build, allow
             RuntimeSelectionError, match="runtime_compose_service_outside_subfolder"
         ):
             select_runtime(root, _explicit_root_stack(root))
+
+
+def test_compose_build_dockerfile_supplies_service_command_and_enforces_containment(
+    tmp_path,
+):
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "svc"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
+    (tmp_path / "docker").mkdir()
+    (tmp_path / "docker" / "Dockerfile.service").write_text(
+        "FROM python:3.12-slim\n"
+        'ENV UV_PROJECT_ENVIRONMENT="/usr/local/"\n'
+        "ENV PATH=${PATH}:/opt/bin\n"
+        "ENV PYTHONPATH=${PYTHONPATH}:/app\n"
+        "ENV SERVICE_MODE=prod\n"
+        'CMD ["python", "src/run_service.py"]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "docker" / "Dockerfile.app").write_text(
+        "FROM python:3.12-slim\n"
+        "ENV PATH=/app/.venv/bin:/usr/local/bin\n"
+        "ENV PYTHONPATH=/app/src\n"
+        'CMD ["streamlit", "run", "src/app.py"]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "run_service.py").write_text("print('svc')\n", encoding="utf-8")
+    (tmp_path / "src" / "app.py").write_text("print('app')\n", encoding="utf-8")
+    (tmp_path / "compose.yaml").write_text(
+        "services:\n"
+        "  agent_service:\n"
+        "    build:\n"
+        "      context: .\n"
+        "      dockerfile: docker/Dockerfile.service\n"
+        "  streamlit_app:\n"
+        "    build:\n"
+        "      context: .\n"
+        "      dockerfile: docker/Dockerfile.app\n"
+        "    depends_on:\n"
+        "      - agent_service\n",
+        encoding="utf-8",
+    )
+
+    plan = resolve_environment_plan(
+        tmp_path,
+        job(),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime={
+            "execution": "compose",
+            "compose_file": "compose.yaml",
+            "service": "streamlit_app",
+        },
+    )
+    by_name = {proc.name: proc for proc in plan.processes}
+    assert "agent_service" in by_name and "streamlit_app" in by_name
+    assert by_name["agent_service"].run_command[-2:] == ["python", "src/run_service.py"]
+    assert "UV_PROJECT_ENVIRONMENT" not in by_name["agent_service"].environment
+    assert by_name["agent_service"].environment["SERVICE_MODE"] == "prod"
+    assert by_name["streamlit_app"].run_command[-3:] == ["streamlit", "run", "src/app.py"]
+    for name in ("agent_service", "streamlit_app"):
+        assert "PATH" not in by_name[name].environment
+        assert "PYTHONPATH" not in by_name[name].environment
+
+    # Escaping build.dockerfile outside repository root must be rejected.
+    (tmp_path / "compose.yaml").write_text(
+        "services:\n"
+        "  agent_service:\n"
+        "    build:\n"
+        "      context: .\n"
+        "      dockerfile: ../../outside.Dockerfile\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        BundleAuthorError, match="build_dockerfile_escape: agent_service"
+    ):
+        resolve_environment_plan(
+            tmp_path,
+            job(),
+            contract_modality="chat",
+            contract_interface_kind="http",
+            contract_runtime={
+                "execution": "compose",
+                "compose_file": "compose.yaml",
+                "service": "agent_service",
+            },
+        )
+
+    # Missing explicit build.dockerfile must fail loudly rather than fall back.
+    (tmp_path / "compose.yaml").write_text(
+        "services:\n"
+        "  agent_service:\n"
+        "    build:\n"
+        "      context: .\n"
+        "      dockerfile: docker/Dockerfile.missing\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        BundleAuthorError,
+        match="build_dockerfile_missing: agent_service:docker/Dockerfile.missing",
+    ):
+        resolve_environment_plan(
+            tmp_path,
+            job(),
+            contract_modality="chat",
+            contract_interface_kind="http",
+            contract_runtime={
+                "execution": "compose",
+                "compose_file": "compose.yaml",
+                "service": "agent_service",
+            },
+        )
+
+    # Symlinked explicit build.dockerfile inside root must be refused by bounded reader.
+    (tmp_path / "docker" / "Dockerfile.link").symlink_to(
+        tmp_path / "docker" / "Dockerfile.service"
+    )
+    (tmp_path / "compose.yaml").write_text(
+        "services:\n"
+        "  agent_service:\n"
+        "    build:\n"
+        "      context: .\n"
+        "      dockerfile: docker/Dockerfile.link\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(BundleAuthorError, match="dockerfile_unread"):
+        resolve_environment_plan(
+            tmp_path,
+            job(),
+            contract_modality="chat",
+            contract_interface_kind="http",
+            contract_runtime={
+                "execution": "compose",
+                "compose_file": "compose.yaml",
+                "service": "agent_service",
+            },
+        )
+
+    # Oversized explicit build.dockerfile (> 1 MiB) must be refused by bounded reader.
+    (tmp_path / "docker" / "Dockerfile.huge").write_text(
+        "FROM python:3.12-slim\n"
+        + ("# pad\n" * 200_000)
+        + 'CMD ["python", "src/run_service.py"]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "compose.yaml").write_text(
+        "services:\n"
+        "  agent_service:\n"
+        "    build:\n"
+        "      context: .\n"
+        "      dockerfile: docker/Dockerfile.huge\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(BundleAuthorError, match="dockerfile_unread"):
+        resolve_environment_plan(
+            tmp_path,
+            job(),
+            contract_modality="chat",
+            contract_interface_kind="http",
+            contract_runtime={
+                "execution": "compose",
+                "compose_file": "compose.yaml",
+                "service": "agent_service",
+            },
+        )
+
+    # Explicit build.dockerfile pointing to a directory or dangling symlink must fail loudly.
+    (tmp_path / "compose.yaml").write_text(
+        "services:\n"
+        "  agent_service:\n"
+        "    build:\n"
+        "      context: .\n"
+        "      dockerfile: docker\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(BundleAuthorError, match="dockerfile_unread"):
+        resolve_environment_plan(
+            tmp_path,
+            job(),
+            contract_modality="chat",
+            contract_interface_kind="http",
+            contract_runtime={
+                "execution": "compose",
+                "compose_file": "compose.yaml",
+                "service": "agent_service",
+            },
+        )
+
+    (tmp_path / "docker" / "Dockerfile.dangling").symlink_to(
+        tmp_path / "docker" / "does_not_exist"
+    )
+    (tmp_path / "compose.yaml").write_text(
+        "services:\n"
+        "  agent_service:\n"
+        "    build:\n"
+        "      context: .\n"
+        "      dockerfile: docker/Dockerfile.dangling\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(BundleAuthorError, match="dockerfile_unread"):
+        resolve_environment_plan(
+            tmp_path,
+            job(),
+            contract_modality="chat",
+            contract_interface_kind="http",
+            contract_runtime={
+                "execution": "compose",
+                "compose_file": "compose.yaml",
+                "service": "agent_service",
+            },
+        )
+
+    # Explicit build.dockerfile traversing a symlinked parent directory must also be refused.
+    (tmp_path / "linked_dir").symlink_to(tmp_path / "docker")
+    (tmp_path / "compose.yaml").write_text(
+        "services:\n"
+        "  agent_service:\n"
+        "    build:\n"
+        "      context: .\n"
+        "      dockerfile: linked_dir/Dockerfile.service\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(BundleAuthorError, match="dockerfile_unread"):
+        resolve_environment_plan(
+            tmp_path,
+            job(),
+            contract_modality="chat",
+            contract_interface_kind="http",
+            contract_runtime={
+                "execution": "compose",
+                "compose_file": "compose.yaml",
+                "service": "agent_service",
+            },
+        )

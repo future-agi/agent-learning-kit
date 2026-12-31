@@ -28,7 +28,7 @@ import json
 import logging
 import re
 import time
-from collections import defaultdict
+import uuid
 from collections.abc import Callable
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -67,7 +67,7 @@ def spoken_to(contract: AgentContract) -> bool:
 
 
 def new_run_id() -> str:
-    return datetime.now(timezone.utc).strftime("run-%Y%m%d-%H%M%S")
+    return f"{datetime.now(timezone.utc):run-%Y%m%d-%H%M%S-%f}-{uuid.uuid4().hex}"
 
 
 def run_root(destination: Path, run_id: str) -> Path:
@@ -106,6 +106,7 @@ def every_run(destination: Path) -> list[dict[str, Any]]:
                     "finished": False,
                     "scenarios": len(done),
                     "passed": sum(1 for one in done if one.get("passed")),
+                    "unrunnable": sum(bool(one["problems"]) for one in done),
                     "seconds": round(sum(one.get("seconds") or 0 for one in done), 1),
                     "results": done,
                 }
@@ -224,7 +225,7 @@ async def simulate(
         concurrency = 1
     run_id = run_id or new_run_id()
     root = run_root(destination, run_id)
-    root.mkdir(parents=True, exist_ok=True)
+    root.mkdir(parents=True, exist_ok=False)
     roles = for_roles(model)
 
     # Durations must not jump when the host clock is corrected (common on laptops/VMs). Keep the
@@ -297,7 +298,7 @@ async def simulate(
         # A scenario that could not be executed is an infrastructure/harness outcome, not a
         # weak-agent grade.  The CLI and hosted worker use this count to keep those two result
         # classes distinct all the way to the platform.
-        "unrunnable": sum(1 for one in results if one.problems),
+        "unrunnable": sum(one.unrunnable for one in results),
         "spent_usd": round(sum(one.spent_usd for one in results), 4),
         # Averaged across the scenarios that reported them, so a suite has one line per metric
         # rather than a number nobody compares. Only over the runs that actually measured it:
@@ -463,6 +464,7 @@ async def _typed_to(
         judge_suite_evals,
         reconcile_task_completion,
         ungraded_sub_goals,
+        unmeasured_checks,
     )
     from .targets import resolve
 
@@ -482,8 +484,9 @@ async def _typed_to(
     transcript = await converse(
         agent, scenario, contract, world_root=world_root, model=roles["user"]
     )
-    if require_tool_workflow and not transcript.calls:
-        return _missing_tool_evidence(scenario, transcript)
+    ungraded = ungraded_tool_result(scenario, transcript, require_tool_workflow)
+    if ungraded is not None:
+        return ungraded
     catalogue = load_catalogue(world_root)
     settled = grade_sub_goals(world, scenario, catalogue, transcript.calls)
     ending = ", ".join(
@@ -504,10 +507,13 @@ async def _typed_to(
             f"{name} is not in this catalogue, so nothing graded it"
             for name in ungraded_sub_goals(scenario, catalogue)
         ],
-        state_failures=[f"{one.name}: {one.said}" for one in settled if not one.held],
-        conduct=judgements,
+        state_failures=[
+            f"{one.name}: {one.said}"
+            for one in settled
+            if not one.held and not one.unmeasured
+        ],
+        conduct=judgements + unmeasured_checks(settled),
         checkpoints=checkpoints(settled, judgements),
-        crashes=[f"{call.name}: {call.error}" for call in transcript.crashed()],
         ended=transcript.ended,
         turns=len(transcript.exchanges),
         calls=len(transcript.calls),
@@ -523,12 +529,26 @@ async def _typed_to(
     return result
 
 
-def _missing_tool_evidence(scenario: Scenario, transcript: Transcript) -> Result:
+def ungraded_tool_result(
+    scenario: Scenario, transcript: Transcript, require_tool_workflow: bool = False
+) -> Result | None:
+    crashes = [f"{call.name}: {call.error}" for call in transcript.crashed()]
+    if crashes:
+        ended = "world_failed"
+        problems = [f"world_failed: {crash}" for crash in crashes]
+    elif require_tool_workflow and not transcript.calls:
+        ended = "evidence_missing"
+        problems = ["evidence_missing: required tool workflow captured no tool calls"]
+    else:
+        return None
     return Result(
         scenario=scenario.name,
         tests=scenario.tests,
-        problems=["evidence_missing: required tool workflow captured no tool calls"],
-        ended="evidence_missing",
+        problems=problems,
+        ended=ended,
+        crashes=crashes,
+        calls=len(transcript.calls),
+        calls_detail=_calls_of(transcript.calls),
         turns=len(transcript.exchanges),
         spent_usd=transcript.spent_usd,
         transcript=transcript.spoken(),
@@ -551,6 +571,7 @@ def _calls_of(calls: Any) -> list[dict[str, Any]]:
             "refused": call.refused,
             "error": call.error,
             "at": getattr(call, "at", 0.0),
+            **({"truncated": True} if getattr(call, "truncated", False) else {}),
             **{
                 field: getattr(call, field)
                 for field in ("worker_id", "worker_label", "task_id", "task_label")
@@ -613,6 +634,7 @@ async def _spoken_to(
         judge_suite_evals,
         reconcile_task_completion,
         ungraded_sub_goals,
+        unmeasured_checks,
     )
     from .live import wire
     from .tools import configure_source_voice, missing_prerequisites
@@ -758,8 +780,11 @@ async def _spoken_to(
     # In that case the bound world is still exact evidence: setup calls were cleared in prepare,
     # caller hydration uses record=False, and every remaining call arrived through this call's
     # private webhook. Do not erase that evidence merely because the optional trace is absent.
-    if semantic:
-        _keep_world_refusals(semantic, world.calls)
+    # A worker trace cannot overrule a handler exception recorded by the world itself.
+    if semantic and not any(
+        call.error for call in Transcript(calls=list(world.calls)).crashed()
+    ):
+        _carry_refusal_codes(semantic, world.calls)
         world.calls = semantic
     spoken = str(case.get("transcript") or "")
     # Every track that exists, copied in beside the result so a run is self-contained and the
@@ -794,8 +819,9 @@ async def _spoken_to(
         calls=list(world.calls),
         ended=str((case.get("metadata") or {}).get("status") or "finished"),
     )
-    if require_tool_workflow and not world.calls:
-        result = _missing_tool_evidence(scenario, spoken_transcript)
+    ungraded = ungraded_tool_result(scenario, spoken_transcript, require_tool_workflow)
+    if ungraded is not None:
+        result = ungraded
         result.exchanges = _timed_exchanges(
             spoken_transcript.exchanges, spoken_times(case)
         )
@@ -836,8 +862,12 @@ async def _spoken_to(
             f"{name} is not in this catalogue, so nothing graded it"
             for name in ungraded_sub_goals(scenario, catalogue)
         ],
-        state_failures=[f"{one.name}: {one.said}" for one in settled if not one.held],
-        conduct=judgements,
+        state_failures=[
+            f"{one.name}: {one.said}"
+            for one in settled
+            if not one.held and not one.unmeasured
+        ],
+        conduct=judgements + unmeasured_checks(settled),
         checkpoints=checkpoints(settled, judgements),
         spent_usd=judged_cost,
         ended=str((case.get("metadata") or {}).get("status") or "finished"),
@@ -966,27 +996,16 @@ def _voice_attempt_should_retry(
     )
 
 
-def _keep_world_refusals(semantic: list[Call], recorded: list[Call]) -> None:
-    """Carry the world's refusal reason onto this attempt's agent-facing calls."""
-    if not any(call.refusal_code for call in recorded):
-        return
-
-    def by_action(calls: list[Call]) -> dict[tuple[str, str], list[Call]]:
-        groups: dict[tuple[str, str], list[Call]] = defaultdict(list)
-        for call in calls:
-            key = call.name, json.dumps(call.arguments, sort_keys=True)
-            groups[key].append(call)
-        return groups
-
-    traced = by_action(semantic)
-    for key, originals in by_action(recorded).items():
-        matches = traced.get(key, [])
-        # Pair retries in order. If an occurrence is missing, its position is unknown.
-        if len(originals) != len(matches):
-            continue
-        for call, original in zip(matches, originals, strict=True):
-            if call.refused and original.refused and original.refusal_code:
-                call.refusal_code = original.refusal_code
+def _carry_refusal_codes(semantic: list[Call], recorded: list[Call]) -> None:
+    """Pair repeated invocations in order, using only this attempt's world evidence."""
+    remaining = list(recorded)
+    for call in semantic:
+        for index, entry in enumerate(remaining):
+            if entry.name == call.name and entry.arguments == call.arguments:
+                remaining.pop(index)
+                if call.refused and entry.refused:
+                    call.refusal_code = entry.refusal_code
+                break
 
 
 def _semantic_calls(path: Path, *, contract: AgentContract | None = None) -> list[Call]:

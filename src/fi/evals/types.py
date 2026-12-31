@@ -1,8 +1,10 @@
 import warnings
+from concurrent.futures import TimeoutError as FutureTimeout
 from enum import Enum
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Literal, Optional, Union
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_serializer
+from requests.exceptions import Timeout as RequestTimeout
 
 warnings.filterwarnings("ignore", message='Field name "schema" in .* shadows an attribute in parent "BaseModel"')
 
@@ -111,6 +113,12 @@ class EvalResultMetric(BaseModel):
     value: Union[str, int, float, List[Any]]
 
 
+def _exception_failure(exc: Exception) -> Literal["unfinished", "request_error"]:
+    if isinstance(exc, (TimeoutError, FutureTimeout, RequestTimeout)):
+        return "unfinished"
+    return "request_error"
+
+
 class EvalResult(BaseModel):
     """
     Represents the LLM evaluation result.
@@ -137,6 +145,40 @@ class EvalResult(BaseModel):
     status_code: Optional[int] = None  # HTTP status of a refused request
     status: Optional[str] = None
     error: Optional[str] = None
+    usage: Optional[Dict[str, Any]] = None
+    # Internal: why this row has no verdict. A completed verdict can have output=None.
+    poll_failure: Optional[Literal["unfinished", "failed", "invalid", "request_error"]] = Field(
+        default=None, exclude=True, repr=False
+    )
+    error_code: Optional[str] = Field(
+        default=None,
+        description=(
+            "Typed failure code the eval server sent for a failed, refused or "
+            "denied row, so callers can branch on the failure type. None when "
+            "the server sent none (older servers never do). Left out of "
+            "serialised output and repr while None."
+        ),
+    )
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_error_code(self, handler):
+        # A row without a code serialises exactly as it did before the field existed.
+        data = handler(self)
+        if self.error_code is None and isinstance(data, dict):
+            data.pop("error_code", None)
+        return data
+
+    def __repr_args__(self):
+        for name, value in super().__repr_args__():
+            if name != "error_code" or value is not None:
+                yield name, value
+
+    def __eq__(self, other: object) -> bool:
+        # BaseModel compares even excluded fields. Keep row equality based on
+        # the public fields, not the internal failure marker.
+        if isinstance(other, EvalResult) and self.poll_failure != other.poll_failure:
+            other = other.model_copy(update={"poll_failure": self.poll_failure})
+        return super().__eq__(other)
 
 
 class BatchRunResult(BaseModel):
@@ -172,3 +214,39 @@ class Comparator(Enum):
     JARO_WINKLER = "JaroWincklerSimilarity"
     JACCARD = "JaccardSimilarity"
     SORENSEN_DICE = "SorensenDiceSimilarity"
+
+
+# ---------------------------------------------------------------------------
+# Tier Evaluation TypedDict Exports (grouped by tier)
+# ---------------------------------------------------------------------------
+from .llm.tiers import (  # noqa: E402, F401
+    AgentEvalKwargs,
+    AgentHandoffQualityKwargs,
+    ErrorRecoveryKwargs,
+    GoalAchievementUnderSimulationKwargs,
+    IssueResolutionRateKwargs,
+    LlmRubricKwargs,
+    McpToolCorrectnessKwargs,
+    PassAtKAgentKwargs,
+    PhiDetectionKwargs,
+    PipelineCorrectnessKwargs,
+    RbacScopeEnforcementKwargs,
+    SelfRepairAccuracyKwargs,
+    SessionQualityKwargs,
+    SpanQualityKwargs,
+    TraceErrorAnalysisKwargs,
+    VoiceAgentQualityKwargs,
+)
+
+
+class Tier01Kwargs:
+    """TypedDict namespaces for Tier 01 observability Agent evaluations."""
+
+    VoiceAgentQuality = VoiceAgentQualityKwargs
+    McpToolCorrectness = McpToolCorrectnessKwargs
+    ErrorRecovery = ErrorRecoveryKwargs
+    AgentHandoffQuality = AgentHandoffQualityKwargs
+    TraceErrorAnalysis = TraceErrorAnalysisKwargs
+    PipelineCorrectness = PipelineCorrectnessKwargs
+    SpanQuality = SpanQualityKwargs
+    SessionQuality = SessionQualityKwargs

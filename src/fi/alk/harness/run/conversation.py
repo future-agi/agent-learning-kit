@@ -129,7 +129,13 @@ class Transcript:
         lines = []
         for call in self.calls:
             outcome = (
-                "refused" if call.refused else ("crashed" if not call.ok else "ok")
+                "refused"
+                if call.refused
+                else (
+                    "error"
+                    if getattr(call, "db_error", False)
+                    else ("crashed" if not call.ok else "ok")
+                )
             )
             actor = "/".join(
                 part
@@ -142,6 +148,7 @@ class Transcript:
             lines.append(
                 f"{f'[{actor}] ' if actor else ''}{call.name}({call.arguments})"
                 f" -> {outcome}: {call.error or call.result}"
+                + (" [tool record truncated]" if bool(getattr(call, "truncated", False)) else "")
             )
         return "\n".join(lines)
 
@@ -152,7 +159,11 @@ class Transcript:
         over says nothing about the agent, and scoring it as a failure is how a harness invents
         findings.
         """
-        return [call for call in self.calls if not call.ok and not call.refused]
+        return [
+            call
+            for call in self.calls
+            if call.ok is False and not call.refused and not getattr(call, "db_error", False)
+        ]
 
 
 # What the simulated person is asked for on the turn that has no conversation behind it. It says

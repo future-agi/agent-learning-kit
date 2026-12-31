@@ -61,7 +61,9 @@ has already happened. Ask for approval of the design separately.
 **Scope.** The environment's tools act only on its own world: its tables, through handlers you
 write. A capability that needs anything outside it (a real payment provider, a third-party API, a
 live email service) is not supported: say so in the proposal and model what the agent sees instead
-(a refund recorded in a `refunds` table, an email in a `messages` table).
+(a refund recorded in a `refunds` table, an email in a `messages` table). Listing items in
+`dependencies` asks the person whether to simulate or omit them and blocks approval until you apply
+their choice and call `propose_design` again with `dependencies: []`.
 
 When you know enough, call `propose_design`: a one-line description, a summary the person can
 check (who the agent serves, each tool and what it changes, the rules and which kind each is, the
@@ -84,6 +86,10 @@ integer key; never rely on SQLite assigning row ids.
 **Time comes from the world.** Put the current time in a one-row table (`clock(now TEXT)`) and read
 it in handlers, so every scenario starts at the same moment. Never call the system clock or
 generate random values: ids come from the data (`f"R-{1001 + count}"`).
+The clock row also anchors the dates your scenarios fix: once a run's date passes a date a
+scenario's reference fixes, the world's dates, the clock and the scenario's absolute dates all move
+forward together by whole weeks (weekdays stay true), so write dates in the world and the scenarios
+relative to this clock, never to the calendar.
 
 **Tools.** `define_tool` takes the definition (a JSON Schema `parameters` object with `required`,
 `mutates_state`, optionally `returns`) and the handler:

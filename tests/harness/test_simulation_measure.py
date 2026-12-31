@@ -1332,3 +1332,93 @@ def test_current_call_extracts_only_call_execution_id_when_attempt_line_is_prese
     monkeypatch.setenv("FI_SIMULATION_CALL_FILE", str(call_file))
 
     assert simulation_measure._current_call() == "call-1"
+
+
+
+def test_already_imported_instrumentor_marks_partial(
+    measuring, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+
+    module, marked = measuring
+    lines: list[str] = []
+    module.register({}, lines.append, _MARK)
+
+    fake_sdk = types.ModuleType("openai")
+    fake_inst_mod = types.ModuleType("traceai_openai")
+    monkeypatch.setitem(sys.modules, "traceai_openai", fake_inst_mod)
+
+    module._instrument_sdk(fake_sdk, ("traceai_openai", "OpenAIInstrumentor"))
+
+    assert marked == ["partial"]
+    assert any("already imported" in line for line in lines)
+
+
+def test_already_instrumented_sdk_marks_partial(
+    measuring, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+
+    module, marked = measuring
+    lines: list[str] = []
+    module.register({}, lines.append, _MARK)
+
+    class _AlreadyOn:
+        is_instrumented_by_opentelemetry = True
+
+    fake_inst_mod = types.ModuleType("fake_traceai_already_on")
+    fake_inst_mod.FakeInstrumentor = _AlreadyOn  # type: ignore[attr-defined]
+    monkeypatch.delitem(sys.modules, "fake_traceai_already_on", raising=False)
+    monkeypatch.setattr(
+        module.importlib,
+        "import_module",
+        lambda name: fake_inst_mod if name == "fake_traceai_already_on" else importlib.import_module(name),
+    )
+    monkeypatch.setattr(module, "_hidden_content", lambda: object())
+
+    fake_sdk = types.ModuleType("openai")
+    module._instrument_sdk(fake_sdk, ("fake_traceai_already_on", "FakeInstrumentor"))
+
+    assert marked == ["partial"]
+    assert any("already instrumented" in line for line in lines)
+
+
+def test_failed_export_and_full_span_queue_mark_partial_once(
+    measuring, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from opentelemetry.sdk.trace.export import SpanExportResult
+
+    module, marked = measuring
+    lines: list[str] = []
+    module.register({}, lines.append, _MARK)
+
+    provider = module._provider()
+    processors = provider._active_span_processor._span_processors
+    batch_proc = next(
+        p for p in processors if hasattr(p, "_tracked_max_queue_size")
+    )
+    wrapped_exporter = getattr(batch_proc, "span_exporter", None) or getattr(
+        getattr(batch_proc, "_batch_processor", None), "_exporter", None
+    )
+    assert wrapped_exporter is not None
+
+    # 1. Non-SUCCESS export result marks partial once (no recursion on repeated failures).
+    monkeypatch.setattr(
+        wrapped_exporter._exporter,
+        "export",
+        lambda _spans: SpanExportResult.FAILURE,
+    )
+    assert wrapped_exporter.export([]) is SpanExportResult.FAILURE
+    assert wrapped_exporter.export([]) is SpanExportResult.FAILURE
+    assert marked == ["partial"]
+    assert any("export failed" in line for line in lines)
+
+    # 2. Full BatchSpanProcessor queue dropping a span also marks partial.
+    marked.clear()
+    lines.clear()
+    module._state["partial"] = False
+    monkeypatch.setattr(batch_proc, "_tracked_max_queue_size", 0)
+    span = provider.get_tracer("test").start_span("overflow")
+    span.end()
+    assert marked == ["partial"]
+    assert any("queue overflowed" in line for line in lines)

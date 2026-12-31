@@ -18,7 +18,7 @@
  * const openai = new OpenAILLM({ model: 'gpt-4o' });
  *
  * // Use Anthropic
- * const anthropic = new AnthropicLLM({ model: 'claude-3-5-sonnet-20241022' });
+ * const anthropic = new AnthropicLLM({ model: 'claude-sonnet-5-5' });
  *
  * // Use factory for flexible instantiation
  * const llm = LLMFactory.fromString('openai/gpt-4o-mini');

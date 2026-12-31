@@ -35,8 +35,8 @@ from typing import TYPE_CHECKING, Any, Literal
 from .. import features
 from ..adaptation.scratch_postgres import scratch_cluster
 from ..bundle_sql import BundleSqlRefused, bundle_statements, run_bundle_sql
+from ..compose_discovery import COMPOSE_WALK_SKIP_DIRS, walk_contained_files
 from ..container_image.ddl_introspect import (
-    VENDOR_DIR_NAMES,
     is_down_migration_file,
     strip_inline_down_migrations,
 )
@@ -53,7 +53,12 @@ from ..process_runtime import (
 from ..source_folder import recorded_folder
 from ..source_model import SourceModel
 from ..world_door import PINNED_SEARCH_PATH
-from ..world_roles import PG_CATALOG_PLANTS, seed_escalation_queries
+from ..world_roles import (
+    PG_CATALOG_PLANTS,
+    configuration_variable,
+    local_auth_names,
+    seed_escalation_queries,
+)
 from .postgres import inspect_postgres
 
 if sys.version_info >= (3, 11):
@@ -99,9 +104,6 @@ _MAX_PLANS = 3
 _CAPTURE_ROLE = "alk_capture"
 _CAPTURE_DB = "alk_capture"
 _ROUNDTRIP_DB = "alk_roundtrip"
-_EXTRA_VENDOR_DIRS = VENDOR_DIR_NAMES | frozenset(
-    {".venv", "venv", ".tox", "dist", "build"}
-)
 
 
 def _trusted_system_binary(name: str, fallback: str) -> str:
@@ -250,42 +252,6 @@ def _rel_posix(path: Path, root: Path) -> str:
     return rel or "."
 
 
-def _walk_contained_files(
-    root: Path,
-    start: Path,
-    *,
-    extensions: frozenset[str] | None = None,
-    limit: int = 1024,
-) -> list[str]:
-    """Collect relative paths of non-symlink regular files under ``start``, skipping vendor dirs."""
-    if not start.is_dir() or start.is_symlink():
-        return []
-    found: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(start, followlinks=False):
-        current = Path(dirpath)
-        kept_dirs: list[str] = []
-        for dirname in sorted(dirnames):
-            if dirname in _EXTRA_VENDOR_DIRS:
-                continue
-            sub = current / dirname
-            if sub.is_symlink():
-                continue
-            kept_dirs.append(dirname)
-        dirnames[:] = kept_dirs
-        for filename in sorted(filenames):
-            candidate = current / filename
-            if candidate.is_symlink() or not candidate.is_file():
-                continue
-            if extensions is not None and candidate.suffix.lower() not in extensions:
-                continue
-            rel = _rel_posix(candidate, root)
-            if _contained_no_symlink(root, rel) is not None:
-                found.append(rel)
-                if len(found) >= limit:
-                    return sorted(found)
-    return sorted(found)
-
-
 def _natural_sort_key(name: str) -> list[tuple[int, int | str]]:
     return [
         (0, int(part)) if part.isdigit() else (1, part.lower())
@@ -339,6 +305,13 @@ def _declared_env_vars(contract: Mapping[str, Any] | None) -> list[str]:
     if isinstance(data_store, Mapping):
         for key in ("configured_by", "password_from"):
             val = str(data_store.get(key) or "").strip()
+            named = (
+                configuration_variable(data_store, local_auth_names(contract))
+                if key == "configured_by"
+                else None
+            )
+            if named is not None:
+                val = named
             if _ENV_NAME_RE.fullmatch(val):
                 names.add(val)
     base_env = contract.get("base_environment")
@@ -385,7 +358,7 @@ def _detect_alembic(source: Path, base: Path) -> MigrationPlan | None:
         return None
     reads = [ini_rel]
     reads.extend(
-        _walk_contained_files(
+        walk_contained_files(
             source,
             script_dir,
             extensions=frozenset({".py", ".sql", ".ini", ".mako"}),
@@ -412,7 +385,7 @@ def _detect_django(source: Path, base: Path) -> MigrationPlan | None:
         dirnames[:] = [
             d
             for d in sorted(dirnames)
-            if d not in _EXTRA_VENDOR_DIRS and not (current / d).is_symlink()
+            if d not in COMPOSE_WALK_SKIP_DIRS and not (current / d).is_symlink()
         ]
         if (
             current.name == "migrations"
@@ -431,7 +404,7 @@ def _detect_django(source: Path, base: Path) -> MigrationPlan | None:
         return None
     reads = [manage_rel]
     for mdir in migration_dirs:
-        reads.extend(_walk_contained_files(source, mdir, extensions=frozenset({".py"})))
+        reads.extend(walk_contained_files(source, mdir, extensions=frozenset({".py"})))
     return MigrationPlan(
         tool=MigrationTool.DJANGO,
         cwd=_rel_posix(base, source),
@@ -586,7 +559,7 @@ def _detect_knex(source: Path, base: Path) -> MigrationPlan | None:
         mrel = msub if base_rel == "." else f"{base_rel}/{msub}"
         mdir = _contained_no_symlink(source, mrel)
         if mdir is not None and mdir.is_dir():
-            reads.extend(_walk_contained_files(source, mdir))
+            reads.extend(walk_contained_files(source, mdir))
     return MigrationPlan(
         tool=MigrationTool.KNEX,
         cwd=base_rel,
@@ -645,7 +618,7 @@ def _detect_typeorm(source: Path, base: Path) -> MigrationPlan | None:
         dirnames[:] = [
             d
             for d in sorted(dirnames)
-            if d not in _EXTRA_VENDOR_DIRS and not (current / d).is_symlink()
+            if d not in COMPOSE_WALK_SKIP_DIRS and not (current / d).is_symlink()
         ]
         for filename in sorted(filenames):
             if filename in ("data-source.js", "data-source.ts"):
@@ -668,7 +641,7 @@ def _detect_typeorm(source: Path, base: Path) -> MigrationPlan | None:
         mrel = msub if base_rel == "." else f"{base_rel}/{msub}"
         mdir = _contained_no_symlink(source, mrel)
         if mdir is not None and mdir.is_dir():
-            reads.extend(_walk_contained_files(source, mdir))
+            reads.extend(walk_contained_files(source, mdir))
     return MigrationPlan(
         tool=MigrationTool.TYPEORM,
         cwd=base_rel,
@@ -721,7 +694,7 @@ def _detect_boot(
     if not any(DB_URL_NAME.match(name) for name in env_vars):
         return None
     base_rel = _rel_posix(base, source)
-    reads = _walk_contained_files(
+    reads = walk_contained_files(
         source, base, extensions=_BOOT_READ_EXTENSIONS, limit=_MAX_BOOT_READS
     )
     return MigrationPlan(
@@ -1807,6 +1780,7 @@ def _resolve_control_process(
         contract_modality=contract_modality,
         contract_interface_kind=contract_interface_kind,
         contract_runtime=(runtime if runtime else None),
+        contract_model=contract_body.get("model"),
         runtime_dependencies=contract_body.get("runtime_dependencies"),
         tool_entrypoints=contract_body.get("tool_entrypoints"),
         dependencies=contract_body.get("dependencies"),

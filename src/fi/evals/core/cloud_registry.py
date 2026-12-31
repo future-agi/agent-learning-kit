@@ -24,8 +24,9 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 log = logging.getLogger(__name__)
 
 
-# Module-level cache: {(base_url, api_key_prefix): {eval_name: info_dict}}
-_CACHE: Dict[Tuple[str, str], Dict[str, Dict[str, Any]]] = {}
+# Module-level cache: {(base_url, api_key, secret_key): {eval_name: info_dict}}
+# The full credential pair is the key, so two pairs never share an entry.
+_CACHE: Dict[Tuple[str, str, str], Dict[str, Dict[str, Any]]] = {}
 _CACHE_LOCK = threading.Lock()
 
 # Aliases user kwargs can use → canonical backend keys.
@@ -61,8 +62,10 @@ _KEY_ALIASES: Dict[str, Tuple[str, ...]] = {
 }
 
 
-def _cache_key(base_url: str, api_key: Optional[str]) -> Tuple[str, str]:
-    return (base_url.rstrip("/"), (api_key or "")[:12])
+def _cache_key(
+    base_url: str, api_key: Optional[str], secret_key: Optional[str] = None
+) -> Tuple[str, str, str]:
+    return base_url.rstrip("/"), api_key or "", secret_key or ""
 
 
 def load_registry(
@@ -73,7 +76,7 @@ def load_registry(
     force_refresh: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
     """Fetch and cache the eval template list. Returns {eval_name: info}."""
-    key = _cache_key(base_url, api_key)
+    key = _cache_key(base_url, api_key, secret_key)
     if not force_refresh:
         with _CACHE_LOCK:
             cached = _CACHE.get(key)

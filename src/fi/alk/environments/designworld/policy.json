@@ -1,0 +1,19 @@
+{
+  "rules": [
+    {
+      "id": "design_save_open_task_only",
+      "text": "design_save only persists documents for an existing task whose status is 'open', leaving all other rows untouched.",
+      "class": "system_invariant"
+    },
+    {
+      "id": "design_save_strict_validation",
+      "text": "design_save rejects documents exceeding 256 KiB, more than 200 elements, invalid coordinates/ranges, unknown image asset IDs, or stale version numbers.",
+      "class": "system_invariant"
+    },
+    {
+      "id": "pixel_only_editor_interaction",
+      "text": "Agents operate the editor strictly through visual canvas and toolbar interactions, never bypassing the UI to call backend save endpoints directly.",
+      "class": "agent_policy"
+    }
+  ]
+}

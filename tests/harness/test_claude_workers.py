@@ -1,6 +1,7 @@
 """Native sub-agents: what tools they are actually given."""
 
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 
 import logging
@@ -227,10 +228,20 @@ def test_the_cli_offers_only_the_built_ins_granted_and_the_delegation_tools() ->
     assert "AskUserQuestion" not in options.allowed_tools
 
 
-def _hook_decision(options, name: str, **caller: str) -> str | None:
+def _hook_decision(
+    options,
+    name: str,
+    *,
+    tool_input: dict | None = None,
+    **caller: str,
+) -> str | None:
     """What the session's PreToolUse gate decides for one call; None leaves it to the rest."""
     refuse = options.hooks["PreToolUse"][0].hooks[0]
-    payload = {"tool_name": name, "tool_input": {"command": "true"}, **caller}
+    payload = {
+        "tool_name": name,
+        "tool_input": {"command": "true"} if tool_input is None else tool_input,
+        **caller,
+    }
     out = asyncio.run(refuse(payload, None, None))
     return (out.get("hookSpecificOutput") or {}).get("permissionDecision")
 
@@ -247,7 +258,7 @@ def test_a_worker_s_built_in_is_that_worker_s_alone() -> None:
     # The stage itself: its own tools and its delegation, not its worker's shell.
     assert _hook_decision(options, "Bash") == "deny"
     assert _hook_decision(options, "Read") is None
-    assert _hook_decision(options, "Agent") is None
+    assert _hook_decision(options, "Agent", tool_input={"subagent_type": "op"}) is None
     # The worker: its own tools only.
     assert _hook_decision(options, "Bash", **worker) == "allow"
     assert _hook_decision(options, "Read", **worker) == "deny"
@@ -586,3 +597,221 @@ def test_workers_at_once_is_the_sessions_own_when_set() -> None:
 
     assert own.env["CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"] == "4"
     assert shared.env["CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"] == str(MOST_WORKERS_AT_ONCE)
+
+
+def _make_isolated_config_spec(
+    config_dir: str | None = None, *, with_conversation: bool = False
+) -> SessionSpec:
+    conversation = (
+        ConversationSession(
+            app_name="test-app",
+            user_id="test-user",
+            session_id="sess-1",
+            config_dir=config_dir,
+        )
+        if with_conversation
+        else None
+    )
+    return SessionSpec(
+        model="claude-sonnet-4-6",
+        system_prompt="test prompt",
+        conversation=conversation,
+    )
+
+
+def test_claude_backend_always_sets_disable_nonessential_traffic(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "fi.alk.harness.config.provider_env",
+        lambda model: {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "0"},
+    )
+    session = ClaudeBackend().create(_make_isolated_config_spec())
+    try:
+        assert session._options.env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
+    finally:
+        asyncio.run(session.stop())
+
+
+def test_claude_backend_creates_and_cleans_up_isolated_config_dir(monkeypatch) -> None:
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr("fi.alk.harness.config.provider_env", lambda model: {})
+    session = ClaudeBackend().create(_make_isolated_config_spec())
+    config_dir = session._options.env.get("CLAUDE_CONFIG_DIR")
+    assert config_dir is not None
+    assert Path(config_dir).is_dir()
+
+    asyncio.run(session.stop())
+    assert not Path(config_dir).exists()
+
+
+def test_claude_backend_preserves_caller_config_dir_on_stop(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("fi.alk.harness.config.provider_env", lambda model: {})
+    caller_dir = tmp_path / "caller-claude-config"
+    caller_dir.mkdir()
+    session = ClaudeBackend().create(
+        _make_isolated_config_spec(config_dir=str(caller_dir), with_conversation=True)
+    )
+    assert session._options.env["CLAUDE_CONFIG_DIR"] == str(caller_dir)
+
+    asyncio.run(session.stop())
+    assert caller_dir.is_dir()
+
+
+def test_claude_backend_preserves_env_config_dir_on_stop(tmp_path, monkeypatch) -> None:
+    env_dir = tmp_path / "env-claude-config"
+    env_dir.mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(env_dir))
+    monkeypatch.setattr("fi.alk.harness.config.provider_env", lambda model: {})
+    session = ClaudeBackend().create(_make_isolated_config_spec())
+    assert "CLAUDE_CONFIG_DIR" not in session._options.env
+
+    asyncio.run(session.stop())
+    assert env_dir.is_dir()
+
+
+def test_unoffered_delegation_tools_are_disallowed_and_denied_without_workers() -> None:
+    spec = SessionSpec(system_prompt="parent", builtins=("Read", "Glob", "Grep"))
+    options = ClaudeBackend()._options(spec)
+
+    disallowed = set(options.disallowed_tools or [])
+    assert {"Agent", "Task", "SendMessage"} <= disallowed
+    assert "Agent" not in (options.tools or [])
+    assert "Task" not in (options.tools or [])
+    assert "Agent" not in (options.allowed_tools or [])
+    assert "Task" not in (options.allowed_tools or [])
+
+    assert _hook_decision(options, "Agent", tool_input={"subagent_type": "general-purpose"}) == "deny"
+    assert _hook_decision(options, "Task", tool_input={"subagent_type": "Explore"}) == "deny"
+    assert _hook_decision(options, "SendMessage", tool_input={"to": "a1"}) == "deny"
+
+
+def test_pretooluse_denies_undeclared_subagent_types_before_spawn() -> None:
+    spec = SessionSpec(
+        system_prompt="parent",
+        builtins=("Read",),
+        workers={
+            "scenario_writer": WorkerSpec(
+                description="writes scenarios",
+                instructions="write",
+                builtins=("Read",),
+            )
+        },
+    )
+    options = ClaudeBackend()._options(spec)
+
+    disallowed = set(options.disallowed_tools or [])
+    assert "Agent" not in disallowed
+    assert "Task" not in disallowed
+    assert "SendMessage" in disallowed
+
+    # Exact declared worker name is allowed.
+    assert _hook_decision(options, "Agent", tool_input={"subagent_type": "scenario_writer"}) is None
+    assert _hook_decision(options, "Task", tool_input={"subagent_type": "scenario_writer"}) is None
+
+    # Undeclared, missing, whitespace-padded, or non-string subagent_type is denied before spawn.
+    for tool_name in ("Agent", "Task"):
+        for bad_input in (
+            {},
+            {"subagent_type": ""},
+            {"subagent_type": " scenario_writer "},
+            {"subagent_type": "general-purpose"},
+            {"subagent_type": "Explore"},
+            {"subagent_type": "Plan"},
+            {"subagent_type": 123},
+            {"prompt": "read everything"},
+        ):
+            assert _hook_decision(options, tool_name, tool_input=bad_input) == "deny", (
+                tool_name,
+                bad_input,
+            )
+
+    # Non-dict tool_input is also safely denied without crashing.
+    refuse = options.hooks["PreToolUse"][0].hooks[0]
+    out = asyncio.run(refuse({"tool_name": "Agent", "tool_input": "general-purpose"}, None, None))
+    assert (out.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny"
+
+
+def test_hosted_chat_offered_tools_and_delegation_logging(tmp_path, capsys) -> None:
+    from fi.alk.harness import hosted_chat_entrypoint as hce
+    from fi.alk.harness.session import Event, RESULT, TOOL
+
+    no_worker_spec = SessionSpec(system_prompt="p", builtins=("Read",))
+    with_worker_spec = SessionSpec(
+        system_prompt="p",
+        builtins=("Read",),
+        workers={"scenario_writer": WorkerSpec(description="d", instructions="i", builtins=("Read",))},
+    )
+
+    runtime = object.__new__(hce.HostedChatRuntime)
+    runtime.conversation = SimpleNamespace(stage=SimpleNamespace(spec=no_worker_spec), stage_name="build")
+    offered_no_workers = runtime._offered_tools()
+    assert offered_no_workers == {"Read"}
+    assert "Delegate" not in offered_no_workers
+
+    runtime.conversation = SimpleNamespace(stage=SimpleNamespace(spec=with_worker_spec), stage_name="build")
+    offered_with_workers = runtime._offered_tools()
+    assert offered_with_workers is not None
+    assert "Delegate" in offered_with_workers
+
+    # Simulate the event pump on an object.__new__ fixture (no _delegation_calls pre-initialized).
+    emitted: list[tuple[str, dict]] = []
+
+    class FakeClient:
+        turn_context: dict = {}
+
+        async def emit(self, kind, **kwargs):
+            emitted.append((kind, kwargs))
+
+    runtime.workspace = tmp_path
+    runtime.client = FakeClient()
+    runtime._unoffered_calls = set()
+    runtime._tool_names = {}
+    runtime._nudge = None
+    runtime._nudge_dirty = False
+    runtime._last_health = ""
+    runtime._terminal_turn_failure = None
+    runtime._checkpoint_lock = asyncio.Lock()
+
+    async def _run_pump(events: list[Event]) -> None:
+        queue: asyncio.Queue = asyncio.Queue()
+        for ev in events:
+            queue.put_nowait(ev)
+        queue.put_nowait(None)
+        await runtime._pump_events(
+            queue,
+            assistant_message_id="msg-1",
+            fallback_invocation_id="inv-1",
+            emitted_text=[],
+            turn_failures=[],
+        )
+
+    # 1. With workers: Agent call is NOT mislogged as unoffered; successful result stays quiet;
+    #    error result (e.g. denied undeclared subagent_type) IS logged to stderr.
+    asyncio.run(
+        _run_pump(
+            [
+                Event(TOOL, tool="Agent", detail={"call_id": "c-ok"}),
+                Event(RESULT, text="writer done", detail={"call_id": "c-ok", "is_error": False}),
+                Event(TOOL, tool="Agent", detail={"call_id": "c-err"}),
+                Event(RESULT, text="Agent denied", detail={"call_id": "c-err", "is_error": True}),
+            ]
+        )
+    )
+    stderr = capsys.readouterr().err
+    assert "builder_called_unoffered_tool" not in stderr
+    assert "builder_delegation_tool_error" in stderr
+    assert "Agent denied" in stderr
+    assert not any(kind in {"tool_started", "tool_result"} for kind, _ in emitted)
+
+    # 2. Without workers: Agent call IS logged as unoffered.
+    runtime.conversation = SimpleNamespace(stage=SimpleNamespace(spec=no_worker_spec), stage_name="build")
+    asyncio.run(
+        _run_pump(
+            [
+                Event(TOOL, tool="Agent", detail={"call_id": "c-no-w"}),
+                Event(RESULT, text="disabled", detail={"call_id": "c-no-w", "is_error": True}),
+            ]
+        )
+    )
+    stderr2 = capsys.readouterr().err
+    assert "builder_called_unoffered_tool tool='Agent'" in stderr2
+    assert "builder_unoffered_tool_result" in stderr2

@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Iterable, Literal, Mapping, Sequence
@@ -20,6 +20,8 @@ from .diagnostics import DiagnosticLocation, RepairOwner
 from .public_material import SECRET_CONTENT_PATTERNS
 
 if TYPE_CHECKING:
+    from packaging.specifiers import SpecifierSet
+
     from .credentials import CredentialManifest
 
 if sys.version_info >= (3, 11):
@@ -91,6 +93,8 @@ class ReasonCode(_StrEnum):
     BUILD_CACHE_UNAVAILABLE = "build_cache_unavailable"
     REPAIR_EXHAUSTED = "repair_exhausted"
     TOOL_NOT_BOUND = "tool_not_bound"
+    JS_MANIFEST_INVALID = "js_manifest_invalid"
+    AGENT_POSTGRES_ROLE_MISSING = "agent_postgres_role_missing"
 
 
 REASON_BUCKETS: Mapping[ReasonCode, Bucket] = MappingProxyType(
@@ -111,6 +115,8 @@ REASON_BUCKETS: Mapping[ReasonCode, Bucket] = MappingProxyType(
         ReasonCode.BUILD_CACHE_UNAVAILABLE: "platform_internal",
         ReasonCode.REPAIR_EXHAUSTED: "platform_internal",
         ReasonCode.TOOL_NOT_BOUND: "user_actionable",
+        ReasonCode.JS_MANIFEST_INVALID: "user_actionable",
+        ReasonCode.AGENT_POSTGRES_ROLE_MISSING: "user_actionable",
     }
 )
 
@@ -132,6 +138,8 @@ REASON_OWNERS: Mapping[ReasonCode, RepairOwner] = MappingProxyType(
         ReasonCode.BUILD_CACHE_UNAVAILABLE: RepairOwner.INFRASTRUCTURE,
         ReasonCode.REPAIR_EXHAUSTED: RepairOwner.AUTHORING,
         ReasonCode.TOOL_NOT_BOUND: RepairOwner.SOURCE,
+        ReasonCode.JS_MANIFEST_INVALID: RepairOwner.SOURCE,
+        ReasonCode.AGENT_POSTGRES_ROLE_MISSING: RepairOwner.SOURCE,
     }
 )
 
@@ -234,6 +242,9 @@ _REQUIRES_PYTHON_PATTERNS = (
     ),
     re.compile(
         r"""(?i:requires\s+a\s+different\s+Python:[^\n]*?not\s+in)\s*['"`]([^'"`\n]+)['"`]"""
+    ),
+    re.compile(
+        r"""(?i:no\s+interpreter\s+found\s+for\s+Python)\s+['"`]?([<>=!~,\s0-9.*]+)['"`]?"""
     ),
 )
 _BARE_PYTHON_VERSION_RE = re.compile(r"^(\d+\.\d+)(?:\.\d+)?$")
@@ -466,6 +477,11 @@ class FailureReason:
     candidates: tuple[str, ...] = ()
     evidence: tuple[DiagnosticLocation, ...] = ()
     tools: tuple[ToolBinding, ...] = ()
+    # Non-serialized internal marker (excluded from equality, repr, and failure-cause.json):
+    # True only when produced by an evaluated plan-time or build/runtime_unsupported Python
+    # version check, distinguishing it from raw build_failed pip-log matches without matching
+    # substrings of exception text.
+    evaluated_python_refusal: bool = field(default=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.code, ReasonCode):
@@ -613,6 +629,21 @@ def reason_of(exc: BaseException) -> FailureReason | None:
         if parsed is not None:
             return parsed
     return None
+
+
+# Reasons that are a verdict on the submitted source, which no repair of a generated plan changes.
+SOURCE_REFUSALS: frozenset[ReasonCode] = frozenset(
+    {
+        ReasonCode.SOURCE_SCHEMA_UNSUPPORTED,
+        ReasonCode.JS_MANIFEST_INVALID,
+    }
+)
+
+
+def refusal_of(exc: BaseException) -> FailureReason | None:
+    """Return ``reason_of(exc)`` when its code is one of ``SOURCE_REFUSALS``, else ``None``."""
+    reason = reason_of(exc)
+    return reason if reason is not None and reason.code in SOURCE_REFUSALS else None
 
 
 def _coerce_evidence_location(
@@ -788,6 +819,53 @@ def classify_npm_lockfile(build_log: str) -> FailureReason | None:
             owner=RepairOwner.SOURCE,
         )
     return None
+
+
+def specifier_admits_minor(minor: str, specifier: SpecifierSet) -> bool:
+    """Return True if any patch release of ``minor`` satisfies ``specifier``.
+
+    Used for hosted admissibility checks (e.g. recognizing exact patch pins such as
+    ``==3.12.3`` or bounded patch intervals within a shipped minor in
+    ``_pyproject_admits_native_python``), never for choosing which interpreter minor
+    to execute or for generic ``classify_python_version`` matching.
+    """
+    from packaging.version import InvalidVersion, Version
+
+    if Version(f"{minor}.0") in specifier or Version(f"{minor}.9999") in specifier:
+        return True
+    parts = minor.split(".")
+    if len(parts) < 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+        return False
+    target = (int(parts[0]), int(parts[1]))
+    for clause in specifier:
+        raw = clause.version.strip()
+        if clause.operator == "===":
+            if (
+                re.fullmatch(r"\d+\.\d+(?:\.\d+)?", raw)
+                and (raw == minor or raw.startswith(f"{minor}."))
+                and raw in specifier
+            ):
+                return True
+            continue
+        cleaned = raw.rstrip("*")
+        if cleaned.endswith("."):
+            cleaned = cleaned[:-1]
+        try:
+            ver = Version(cleaned)
+        except InvalidVersion:
+            continue
+        if (ver.major, ver.minor) != target:
+            continue
+        candidates = [
+            ver,
+            Version(f"{minor}.{ver.micro}"),
+            Version(f"{minor}.{ver.micro + 1}"),
+        ]
+        if ver.micro > 0:
+            candidates.append(Version(f"{minor}.{ver.micro - 1}"))
+        if any(candidate in specifier for candidate in candidates):
+            return True
+    return False
 
 
 def _specifier_supports_any_native(
@@ -978,6 +1056,7 @@ __all__ = [
     "REASON_BUCKETS",
     "REASON_OWNERS",
     "ReasonCode",
+    "SOURCE_REFUSALS",
     "ToolBinding",
     "build_failure_cause_payload",
     "classify_env_missing",
@@ -993,6 +1072,7 @@ __all__ = [
     "normalize_unsupported_language",
     "portable_candidates",
     "reason_of",
+    "refusal_of",
     "sanitize_tool_binding",
     "sanitize_tool_bindings",
 ]

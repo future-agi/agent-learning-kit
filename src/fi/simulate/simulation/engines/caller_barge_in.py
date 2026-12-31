@@ -400,7 +400,11 @@ class CallerBargeIn:
             raise
         except Exception as exc:  # Optional behavior must not fail the call.
             self._count("preparation_error")
-            logger.warning("caller interjection preparation failed: %s", type(exc).__name__)
+            logger.warning(
+                "caller interjection preparation failed: %s status=%s",
+                type(exc).__name__,
+                getattr(exc, "status_code", None),
+            )
 
     def target_started(
         self, *, wait_for_text: bool = False, wait_for_audio: bool = False

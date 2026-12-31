@@ -11,6 +11,7 @@ workspace, so a checkpoint holds the schema, the rows and the handlers.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import shutil
@@ -55,14 +56,14 @@ from ..releases import (
 )
 from ..tools import schema
 from ..world.runtime import GeneratedWorld
-from ..world.snapshot import DATABASE, HANDLERS, read_manifest, save, saved
+from ..world.snapshot import DATABASE, HANDLERS, WORLD_MODULE, read_manifest, save, saved
 from ..world.tools import DRAFT
 from .contract import write_contract
 from .edits import Answer, DesignEditError, apply_edits, describe_changes
 from .handlers import ALLOWED_IMPORTS, behaviour_problems, source_problems
 from .proof import ViewProof
 from ..source_grounding import INDEPENDENT_SCENARIO_GUIDANCE, SOURCE_OUTCOME_GUIDANCE, action_code_guidance, record_role_problem, reveals_source_answer
-from .reviewed_sources import REVIEW_REQUIRED, load_evidence
+from .reviewed_sources import EVIDENCE, REVIEW_REQUIRED, load_evidence
 from .workspace import (
     RESULT,
     Design,
@@ -109,7 +110,70 @@ MODALITY_OPTIONS = [
     {"id": "voice", "label": "Voice call", "description": "People speak to the agent on a call"},
 ]
 
+# Asked in place of APPROVAL_OPTIONS while external dependencies remain unresolved:
+# "Build this" must never be offered until dependencies are resolved and cleared.
+DEPENDENCY_OPTIONS = [
+    {
+        "id": "simulate",
+        "label": "Simulate in world tables",
+        "description": "Model these integrations in the environment's own tables and tools",
+    },
+    {
+        "id": "omit",
+        "label": "Omit them",
+        "description": "Drop these integrations from the environment scope",
+    },
+]
+
 Approve = Callable[[str, list[dict[str, str]]], Awaitable[str | Answer]]
+
+
+def _proposal_options(proposal: Proposal) -> list[dict[str, str]]:
+    if not proposal.modality:
+        return MODALITY_OPTIONS
+    if proposal.dependencies:
+        return DEPENDENCY_OPTIONS
+    return APPROVAL_OPTIONS
+
+
+def _type_answer(answer: str) -> str:
+    if chosen := chosen_option(answer, MODALITY_OPTIONS):
+        return (
+            f"\nThe person's answer is the agent type: {chosen}. Propose again with "
+            f"modality {chosen}."
+        )
+    return (
+        "\nThe agent type (chat or voice) is not set: ask how people reach this agent, "
+        "then propose again with modality."
+    )
+
+
+def proposal_rejection_note(proposal: Proposal | None, answer: str) -> str:
+    """Guidance appended when a proposal is not approved because modality or dependencies block it."""
+    if proposal is None:
+        return ""
+    if not proposal.modality:
+        return _type_answer(answer)
+    if proposal.dependencies:
+        deps = ", ".join(proposal.dependencies)
+        choice = chosen_option(answer, DEPENDENCY_OPTIONS)
+        if choice == "simulate":
+            return (
+                f"\nThe person chose to simulate the listed dependencies ({deps}) in world "
+                "tables/tools. Update the design to model them in world tables and tools, "
+                "then call propose_design again with dependencies=[]."
+            )
+        if choice == "omit":
+            return (
+                f"\nThe person chose to omit the listed dependencies ({deps}). Remove them "
+                "from the design, then call propose_design again with dependencies=[]."
+            )
+        return (
+            f"\nThe design cannot be approved while dependencies remain listed ({deps}). "
+            "Apply the person's choice above for each dependency (simulate in world "
+            "tables/tools or omit), then call propose_design again with dependencies=[]."
+        )
+    return ""
 
 
 def chosen_option(answer: str, options: list[dict[str, str]]) -> str | None:
@@ -148,6 +212,11 @@ def approval_question(name: str, proposal: Proposal) -> str:
         items = getattr(proposal, section)
         if items:
             question += f"\n\n{section.capitalize()}:\n- " + "\n- ".join(items)
+    if proposal.modality and proposal.dependencies:
+        question += (
+            "\n\nUnresolved external dependencies must be simulated in world tables or "
+            "omitted before this design can be built. How should these be handled?"
+        )
     return question
 
 
@@ -314,6 +383,10 @@ class DesignTools:
         # Set when the session has to be opened again: the world was saved (the scenario tools
         # open), or the contract the writers were given changed.
         self.reopen = False
+        # Consecutive check_design failure tracking so a stuck builder cannot loop indefinitely.
+        self._last_check_failure: tuple[str, str, str] | None = None
+        self._same_check_failures = 0
+        self._consecutive_check_failures = 0
 
     # --- state --------------------------------------------------------------------------------
 
@@ -488,7 +561,7 @@ class DesignTools:
         )
         answer = await self.approve(
             approval_question(design.name, proposal),
-            APPROVAL_OPTIONS if proposal.modality else MODALITY_OPTIONS,
+            _proposal_options(proposal),
         )
         if (self.workspace / PENDING_QUESTION).is_file():
             return _err(PARKED)
@@ -501,24 +574,12 @@ class DesignTools:
             return _ok(
                 fixed + f"Not approved. The person said: {said or '(nothing)'}\n"
                 "Change the design accordingly and propose it again; ask if it is unclear."
-                + ("" if proposal.modality else self._type_answer(said))
+                + proposal_rejection_note(proposal, said)
             )
         if edits and edits.get("edits"):
             built = self.design().proposal or proposal
             return _ok(fixed + approved_with_changes(design.name, proposal, built, edits))
         return _ok(fixed + "Approved. " + BUILD_IT_NOW)
-
-    @staticmethod
-    def _type_answer(answer: str) -> str:
-        if chosen := chosen_option(answer, MODALITY_OPTIONS):
-            return (
-                f"\nThe person's answer is the agent type: {chosen}. Propose again with "
-                f"modality {chosen}."
-            )
-        return (
-            "\nThe agent type (chat or voice) is not set: ask how people reach this agent, "
-            "then propose again with modality."
-        )
 
     def answer_proposal(self, answer: str, edits: dict[str, Any] | None = None) -> bool:
         approved = settle_proposal(self.workspace, answer, edits)
@@ -878,13 +939,139 @@ class DesignTools:
             )
         return ""
 
+    # Deterministic workspace-content errors that cannot resolve unless workspace files change.
+    _DETERMINISTIC_CHECK_ERRORS = frozenset(
+        {
+            "design_check_files_invalid",
+            "suite_check_files_invalid",
+            "design_suite_incomplete",
+            "design_world_missing",
+            "design_world_unsafe",
+            "design_output_exists",
+            "suite_scenario_invalid",
+            "suite_policy_profile_invalid",
+            "suite_release_invalid",
+        }
+    )
+
+    def _workspace_fingerprint(self) -> str:
+        """Content digest of every workspace input that seal_design reads."""
+        digest = hashlib.sha256()
+        root = self.workspace
+        for name in (
+            "design.json",
+            TOOLS,
+            POLICY,
+            SERVERS,
+            "sub_goals.json",
+            "simulator_prompt.md",
+            "manifest.json",
+            WORLD_MODULE,
+            DATABASE,
+            f"{DATABASE}-wal",
+            f"{DATABASE}-shm",
+            EVIDENCE,
+        ):
+            path = root / name
+            if not path.is_file():
+                continue
+            digest.update(f"F:{name}\0".encode("utf-8"))
+            try:
+                with path.open("rb") as handle:
+                    while chunk := handle.read(65536):
+                        digest.update(chunk)
+            except OSError:
+                digest.update(b"<unreadable>")
+            digest.update(b"\0")
+        for directory in (HANDLERS, "scenarios", ATTACHED):
+            base = root / directory
+            if not base.is_dir():
+                continue
+            for path in sorted(one for one in base.rglob("*") if one.is_file()):
+                rel = path.relative_to(root).as_posix()
+                digest.update(f"F:{rel}\0".encode("utf-8"))
+                try:
+                    with path.open("rb") as handle:
+                        while chunk := handle.read(65536):
+                            digest.update(chunk)
+                except OSError:
+                    digest.update(b"<unreadable>")
+                digest.update(b"\0")
+        return digest.hexdigest()
+
+    def _format_check_design_error(
+        self, code: str, detail: str, *, unchanged: bool, skipped: bool = False
+    ) -> str:
+        message = f"Would not seal. {code}: {detail}"
+        if code == "design_check_files_invalid":
+            message += (
+                "\nCheck files under scenarios/*/checks/ are generated from sub_goals.json "
+                "and must match it byte-for-byte. Re-submit the affected sub-goal with "
+                "add_sub_goal or call save_scenarios to rewrite checks/*.py from "
+                "sub_goals.json, then re-prove affected scenarios."
+            )
+        if skipped and unchanged and self._same_check_failures >= 3:
+            message += (
+                f"\nThis is refusal {self._same_check_failures} with the exact same error "
+                "and no workspace changes; sealing was skipped. Fix the named issue using "
+                "the design or scenario tools before calling check_design again, or call "
+                "stop_design with the reason."
+            )
+        elif self._same_check_failures >= 3:
+            message += (
+                f"\nThis is refusal {self._same_check_failures} for the same error ({code}). "
+                "Do not keep calling check_design in a loop: diagnose and fix the failing "
+                "scenario or check with try_check/prove_scenarios/add_sub_goal/edit_scenario "
+                "first, or call stop_design with the reason."
+            )
+        elif self._consecutive_check_failures >= 8:
+            message += (
+                f"\ncheck_design has failed {self._consecutive_check_failures} times in a row. "
+                "Stop retrying check_design until you have verified the failing scenarios "
+                "with try_check or prove_scenarios, or call stop_design with the reason."
+            )
+        return message
+
     async def check_design(self, _args: dict[str, Any]) -> dict[str, Any]:
         if refused := self._not_ready():
             return _err(refused)
+        fp_before = self._workspace_fingerprint()
+        if (
+            self._last_check_failure is not None
+            and self._last_check_failure[0] == fp_before
+            and self._last_check_failure[1] in self._DETERMINISTIC_CHECK_ERRORS
+            and self._same_check_failures >= 3
+        ):
+            self._same_check_failures += 1
+            self._consecutive_check_failures += 1
+            _, code, detail = self._last_check_failure
+            return _err(
+                self._format_check_design_error(
+                    code, detail, unchanged=True, skipped=True
+                )
+            )
         try:
             _environment, suite = await self._seal(None)
         except ReleaseError as exc:
-            return _err(f"Would not seal. {exc.code}: {exc.detail}")
+            fp_after = self._workspace_fingerprint()
+            same_error = (
+                self._last_check_failure is not None
+                and self._last_check_failure[1:] == (exc.code, exc.detail)
+            )
+            unchanged = same_error and self._last_check_failure[0] == fp_before
+            self._same_check_failures = (
+                self._same_check_failures + 1 if same_error else 1
+            )
+            self._consecutive_check_failures += 1
+            self._last_check_failure = (fp_after, exc.code, exc.detail)
+            return _err(
+                self._format_check_design_error(
+                    exc.code, exc.detail, unchanged=unchanged
+                )
+            )
+        self._last_check_failure = None
+        self._same_check_failures = 0
+        self._consecutive_check_failures = 0
         unused = sorted(
             {tool.name for tool in self._tools()}
             - {
@@ -1102,6 +1289,20 @@ class DesignTools:
             )
         return _ok("Stopped. Tell the person why, in a line or two.")
 
+    def fail_design(self, code: str, message: str) -> bool:
+        """Record a terminal runtime failure (spend cap, repeated turn failures, or stall)
+        so the hosted design control process exits promptly instead of looping."""
+        if self._finished():
+            self.done = True
+            return False
+        self._finish(
+            {
+                "status": "failed",
+                "failure": {"code": code, "message": message},
+            }
+        )
+        return True
+
     def _finish(self, result: dict[str, Any]) -> None:
         self.output.mkdir(parents=True, exist_ok=True)
         if self.attempt_id is not None:
@@ -1209,7 +1410,7 @@ class DesignTools:
                     "tool and what it changes, the rules, the data, what failure looks like) and "
                     "the use cases every scenario belongs to. List the proposed records (tables, not real personal data), "
                     "tools, rules and people (roles, not names), one readable line per item. Use empty lists "
-                    "where none are needed. When directly proposing an approved public document rule, keep its wording so its source page can be linked. Never copy private content. List unsupported external integrations in dependencies so the person can choose to simulate or omit each. Set modality (chat or voice) with modality_reason when the cues settle it; leave it out when not. Waits for their answer.",
+                    "where none are needed. When directly proposing an approved public document rule, keep its wording so its source page can be linked. Never copy private content. List unsupported external integrations in dependencies so the person can choose to simulate or omit each — note that a non-empty dependencies list blocks approval until you apply their choice and call propose_design again with dependencies: []. Set modality (chat or voice) with modality_reason when the cues settle it; leave it out when not. Waits for their answer.",
                     schema(
                         {
                             "one_liner": str,

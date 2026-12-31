@@ -28,7 +28,12 @@ from .config import (
 from .contract import AgentContract, runtime_owns_tools
 from .session import Stage
 from .world.snapshot import saved as world_saved
-from .world.tools import WORLD_SERVER, _requires_simulated_site, world_tools
+from .world.tools import (
+    WORLD_SERVER,
+    _requires_simulated_site,
+    ignored_filesystem_base_data_note,
+    world_tools,
+)
 
 SKILL = "build-environment"
 
@@ -78,6 +83,13 @@ def blockers(
         )
 
     problems: list[str] = []
+    if contract.runtime and contract.runtime.execution == "compose":
+        problems.append(
+            "runtime.execution='compose' requires managed Compose execution, which is not "
+            "enabled in this local session; re-run `understand` for native startup or "
+            "enable managed Compose"
+        )
+        return problems
     if contract.tools and not source_root:
         problems.append(
             "the agent source path was not preserved; reopen the session with the repository "
@@ -97,6 +109,7 @@ def blockers(
                 from .tool_certification import (
                     adk_agent_tool_lookup,
                     framework_coordination,
+                    mcp_framework_tool,
                     traced_framework_tool,
                 )
 
@@ -110,6 +123,9 @@ def blockers(
                     continue
                 if entry is not None and traced_framework_tool(entry, source_path):
                     # The agent runs it; bundle_author_v2's source bindings trace its calls.
+                    continue
+                if entry is not None and mcp_framework_tool(entry, source_path):
+                    # Registered on an MCP/FastMCP server inside a method/factory; observed at runtime.
                     continue
             problems.append(
                 f"{tool.name}: no runnable shipped entrypoint was identified; expose the real "
@@ -256,6 +272,7 @@ def open_stage(
     catalogue: Catalogue | None = None,
     native_runtime: bool = False,
     isolate_source: bool | None = None,
+    keep_contract_tools: bool = False,
 ) -> tuple[Stage, Path]:
     """A live build-the-world stage, and where it will write."""
     native_runtime = native_runtime or uses_native_runtime(contract, source_root)
@@ -293,6 +310,8 @@ def open_stage(
                 if entry.mode in ("import", "construct")
             ]
         )
+        from .provision import redact_url_password
+
         environment_note = (
             "\n\n## Already provisioned from the agent's repository\n\n"
             f"Compose project: {provisioned.project}\n"
@@ -300,7 +319,7 @@ def open_stage(
             "Point the agent at these endpoints by changing only these settings:\n"
             + (
                 "\n".join(
-                    f"- {name}={value}"
+                    f"- {name}={redact_url_password(value)}"
                     for name, value in sorted(provisioned.overrides.items())
                 )
                 or (
@@ -435,6 +454,8 @@ def open_stage(
                 "database state via `world.state()` or author `judged` sub-goals (per-scenario "
                 "URL/DOM/DB/file verifiers are attached via `surface_task` in the scenario stage)."
             )
+    if ignored_fs_note := ignored_filesystem_base_data_note(contract):
+        environment_note += f"\n\n{ignored_fs_note}"
     server, _world = world_tools(
         contract,
         destination,
@@ -445,6 +466,7 @@ def open_stage(
         native_runtime=native_runtime,
         include_site_tools=bool(contract.environment_needs),
         isolate_source=isolate_source,
+        keep_contract_tools=keep_contract_tools,
     )
     spec = SessionSpec(
         system_prompt=(

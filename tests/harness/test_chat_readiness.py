@@ -768,6 +768,246 @@ def test_response_path_must_select_chat_content_not_message_envelope(tmp_path, p
     assert len(state["calls"]) == 2
 
 
+def test_json_template_refusal_path_sync():
+    from fi.simulate.agent.wrappers.http import HTTPAgentWrapper
+
+    wrapper = HTTPAgentWrapper(
+        endpoint="http://127.0.0.1:8080/chat",
+        protocol="json_template",
+        request_template={"question": "{{new_message_content}}"},
+        response_path="answer",
+        refusal_path="refused",
+    )
+    assert (
+        wrapper._agent_response_from_payload(
+            {"answer": "", "refused": "Personal data is not available."}
+        ).content
+        == "Personal data is not available."
+    )
+    # Non-empty primary response_path is preferred over refusal_path.
+    assert (
+        wrapper._agent_response_from_payload(
+            {"answer": "42 orgs", "refused": "ignored"}
+        ).content
+        == "42 orgs"
+    )
+    # Non-string values at refusal_path are ignored.
+    for non_string in (False, True, 0, 123, {"reason": "x"}, ["x"]):
+        assert (
+            wrapper._agent_response_from_payload(
+                {"answer": "", "refused": non_string}
+            ).content
+            == ""
+        )
+    # Omitted response_path key (e.g. Pydantic exclude_none=True) falls back to refusal_path.
+    assert (
+        wrapper._agent_response_from_payload(
+            {"refused": "Cannot share PII."}
+        ).content
+        == "Cannot share PII."
+    )
+    # Missing response_path still raises ValueError when refusal_path is absent, empty, or non-string.
+    for broken_body in (
+        {"other": "x"},
+        {"refused": ""},
+        {"refused": False},
+    ):
+        with pytest.raises(ValueError, match="response_path segment not found"):
+            wrapper._agent_response_from_payload(broken_body)
+
+    # Arbitrary field name and nested path work with zero hard-coded key names.
+    nested = HTTPAgentWrapper(
+        endpoint="http://127.0.0.1:8080/chat",
+        protocol="json_template",
+        request_template={"question": "{{new_message_content}}"},
+        response_path="data.answer",
+        refusal_path="data.blocked_reason",
+    )
+    assert (
+        nested._agent_response_from_payload(
+            {"data": {"answer": "", "blocked_reason": "Policy violation."}}
+        ).content
+        == "Policy violation."
+    )
+
+    # Without refusal_path declared, sibling fields are never guessed.
+    plain = HTTPAgentWrapper(
+        endpoint="http://127.0.0.1:8080/chat",
+        protocol="json_template",
+        request_template={"question": "{{new_message_content}}"},
+        response_path="answer",
+    )
+    assert (
+        plain._agent_response_from_payload({"answer": "", "refused": "false"}).content
+        == ""
+    )
+
+
+def test_json_template_refusal_path_async():
+    from fi.simulate.agent.wrappers.http import (
+        _extract_async_text,
+        _launch_response_needs_completion,
+    )
+
+    # B2: final_output stays ahead of refusal_path on async responses.
+    assert (
+        _extract_async_text(
+            {"answer": "", "refusal": "none", "final_output": "The total is 42."},
+            response_path="answer",
+            refusal_path="refusal",
+            run_id=None,
+        )
+        == "The total is 42."
+    )
+
+    # B3: running / in_progress + null answer + refused (bool or string) keeps polling.
+    for status in ("running", "in_progress"):
+        assert (
+            _launch_response_needs_completion(
+                {"status": status, "answer": None, "refused": False},
+                "answer",
+                run_id="run-1",
+                refusal_path="refused",
+            )
+            is True
+        )
+        assert (
+            _launch_response_needs_completion(
+                {"status": status, "answer": None, "refused": "false"},
+                "answer",
+                run_id="run-1",
+                refusal_path="refused",
+            )
+            is True
+        )
+
+    # Completed async response with empty answer + non-empty refusal string completes cleanly.
+    completed_refusal = {
+        "status": "completed",
+        "answer": "",
+        "refused": "PII is not available.",
+    }
+    assert (
+        _launch_response_needs_completion(
+            completed_refusal,
+            "answer",
+            run_id="run-1",
+            refusal_path="refused",
+        )
+        is False
+    )
+    assert (
+        _extract_async_text(
+            completed_refusal,
+            response_path="answer",
+            refusal_path="refused",
+            run_id="run-1",
+        )
+        == "PII is not available."
+    )
+
+    # Async detail-fetch payload still in progress with refusal text does not return early text.
+    in_progress_detail = {
+        "status": "running",
+        "answer": "",
+        "refused": "Still checking policy.",
+    }
+    assert (
+        _extract_async_text(
+            in_progress_detail,
+            response_path="answer",
+            refusal_path="refused",
+            run_id="run-1",
+        )
+        == ""
+    )
+
+    # Omitted response_path key on async completed vs running refusal payloads.
+    completed_omitted_reply = {
+        "status": "completed",
+        "refused": "PII is not available.",
+    }
+    assert (
+        _launch_response_needs_completion(
+            completed_omitted_reply,
+            "answer",
+            run_id="run-1",
+            refusal_path="refused",
+        )
+        is False
+    )
+    assert (
+        _extract_async_text(
+            completed_omitted_reply,
+            response_path="answer",
+            refusal_path="refused",
+            run_id="run-1",
+        )
+        == "PII is not available."
+    )
+    running_omitted_reply = {
+        "status": "running",
+        "refused": "Still checking policy.",
+    }
+    assert (
+        _launch_response_needs_completion(
+            running_omitted_reply,
+            "answer",
+            run_id="run-1",
+            refusal_path="refused",
+        )
+        is True
+    )
+    assert (
+        _extract_async_text(
+            running_omitted_reply,
+            response_path="answer",
+            refusal_path="refused",
+            run_id="run-1",
+        )
+        == ""
+    )
+
+
+def test_json_template_refusal_path_probe(tmp_path, profile_app):
+    url, state = profile_app
+    target = interface(
+        protocol="json_template",
+        request_template={"question": "{{new_message_content}}"},
+        response_path="answer",
+        refusal_path="refused",
+    )
+
+    # Passes readiness when refusal string at refusal_path is non-empty (present or omitted answer key).
+    for refusal_body in (
+        {"answer": "", "refused": "Personal data is not available."},
+        {"refused": "Personal data is not available."},
+    ):
+        state.update(profile=True, body=refusal_body)
+        asyncio.run(probe(tmp_path, url, interface=target))
+
+    # Real-empty-answer agent (empty string or boolean refused) still fails readiness.
+    for empty_body in (
+        {"answer": "", "refused": ""},
+        {"answer": "", "refused": False},
+    ):
+        state.update(profile=True, body=empty_body)
+        with pytest.raises(RuntimeValidationError) as error:
+            asyncio.run(probe(tmp_path, url, interface=target))
+        assert error.value.diagnostics[0].code == "chat_ingress_failed"
+
+    # Without refusal_path, a string status field does not pass readiness.
+    no_refusal_target = interface(
+        protocol="json_template",
+        request_template={"question": "{{new_message_content}}"},
+        response_path="answer",
+    )
+    state.update(profile=True, body={"answer": "", "refused": "false"})
+    with pytest.raises(RuntimeValidationError) as error:
+        asyncio.run(probe(tmp_path, url, interface=no_refusal_target))
+    assert error.value.diagnostics[0].code == "chat_ingress_failed"
+
+
 def test_receipt_redaction_preserves_controller_identity(tmp_path, profile_app):
     url, state = profile_app
     with pytest.raises(RuntimeValidationError):
@@ -2378,6 +2618,65 @@ export function createTools(backend: unknown, state: unknown) {
     assert typed.candidates == ("src/tools.ts",)
 
 
+def test_secret_named_tool_error_is_not_swallowed_by_field_redactor():
+    """Bug #37: a tool whose name contains a _SECRET_FIELD keyword (e.g. get_secret, verify_token)
+    must not trigger _FIELD in sanitize_diagnostic and wipe out its error detail and trailing
+    guidance, while still redacting real secrets inside the error text."""
+    from fi._diagnostics import sanitize_diagnostic
+    from fi.alk.harness.chat_readiness import _tool_not_bound_failure
+    from fi.alk.harness.contract import AgentContract, Runtime, ToolEntry, ToolSpec
+    from fi.alk.harness.world.runtime import Call
+
+    contract = AgentContract(
+        agent="password-agent",
+        one_liner="Password game",
+        modality="chat",
+        tools=[
+            ToolSpec(name="get_secret", args=["password"], description="Return secret word"),
+            ToolSpec(name="verify_token", args=["token"], description="Verify token"),
+        ],
+        tool_entrypoints=[
+            ToolEntry(
+                tool="get_secret",
+                mode="import",
+                module="server_agents.password_agent",
+                callable="get_secret",
+            ),
+        ],
+        runtime=Runtime(language="python", command=["python", "agent_server.py"]),
+    )
+
+    # Branch 1: CALL_FAILED (detail contains both real error and a secret value that must still redact).
+    raw_call_failed, _ = _tool_not_bound_failure(
+        contract,
+        [
+            Call(
+                name="get_secret",
+                arguments={"password": "apple"},
+                ok=False,
+                error="ValueError: Incorrect password (token sk-secret-value-9999 rejected)",
+            )
+        ],
+        source=None,
+    )
+    sanitized_call_failed = sanitize_diagnostic(
+        raw_call_failed, {"OPENAI_API_KEY": "sk-secret-value-9999"}
+    )
+    assert "get_secret -> ValueError: Incorrect password" in sanitized_call_failed
+    assert "Inspect how the agent's tools are bound to the world." in sanitized_call_failed
+    assert "sk-secret-value-9999" not in sanitized_call_failed
+
+    # Branch 2: NO_ENTRYPOINT (no entrypoint declared for verify_token).
+    raw_no_entry, _ = _tool_not_bound_failure(
+        contract,
+        [Call(name="verify_token", arguments={}, ok=False, error="unreached")],
+        source=None,
+    )
+    sanitized_no_entry = sanitize_diagnostic(raw_no_entry, {})
+    assert "verify_token -> no implementation entrypoint was found" in sanitized_no_entry
+    assert "The world binds a Python agent's tools" in sanitized_no_entry
+
+
 def test_private_workflow_bound_tool_failure_keeps_cause_none_and_surfaces_error(
     tmp_path, profile_app, monkeypatch
 ):
@@ -3201,3 +3500,377 @@ def test_chat_workflow_sends_scenario_request_variables_and_surfaces_tool_error(
         server.shutdown()
         thread.join()
         server.server_close()
+
+
+def test_bug26_probe_chat_ingress_rejects_raw_jsonrpc_error_and_allows_prose(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug #26: probe_chat_ingress must fail loud on HTTP 200 raw JSON-RPC 2.0 error envelopes."""
+    from fi.alk.harness import chat_readiness
+    from fi.alk.harness.authoring_runtime_validation import RuntimeValidationError
+    from fi.alk.harness.contract import RuntimeInterface
+
+    acp_error = (
+        '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,'
+        '"message":"Invalid request","data":"first ACP message must be an initialize request"}}'
+    )
+
+    class _FakeWrapper:
+        def __init__(self, reply_text: str) -> None:
+            self._reply_text = reply_text
+
+        async def call(self, _agent_input):
+            return SimpleNamespace(
+                content=self._reply_text,
+                tool_calls=[],
+                metadata={"external_agent": {"success": True, "status_code": 200}},
+            )
+
+    interface = RuntimeInterface(kind="command")
+    monkeypatch.setattr(
+        chat_readiness, "create_chat_wrapper", lambda *_a, **_kw: _FakeWrapper(acp_error)
+    )
+    with pytest.raises(RuntimeValidationError) as exc_info:
+        asyncio.run(
+            chat_readiness.probe_chat_ingress(
+                interface=interface,
+                endpoint="http://127.0.0.1:8080",
+                authoring=tmp_path,
+                candidate_hash="cand-1",
+                bundle_digest="bundle-1",
+                secret_values={},
+                redaction_values={},
+            )
+        )
+    assert exc_info.value.diagnostics[0].code == "chat_ingress_failed"
+    assert "JSON-RPC 2.0 protocol error" in str(exc_info.value)
+
+    # Prose quoting JSON-RPC passes ingress cleanly.
+    prose = f"Here is a JSON-RPC example:\n{acp_error}"
+    monkeypatch.setattr(
+        chat_readiness, "create_chat_wrapper", lambda *_a, **_kw: _FakeWrapper(prose)
+    )
+    asyncio.run(
+        chat_readiness.probe_chat_ingress(
+            interface=interface,
+            endpoint="http://127.0.0.1:8080",
+            authoring=tmp_path,
+            candidate_hash="cand-1",
+            bundle_digest="bundle-1",
+            secret_values={},
+            redaction_values={},
+        )
+    )
+
+    # Workflow transcript detector catches all-JSON-RPC-error transcripts and allows mixed/prose transcripts.
+    bad_transcript = json.dumps(
+        {
+            "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": acp_error},
+                {"role": "user", "content": "Retry?"},
+                {"role": "assistant", "content": acp_error},
+            ]
+        }
+    )
+    assert chat_readiness._jsonrpc_protocol_workflow_error(bad_transcript) is not None
+    good_transcript = json.dumps(
+        {
+            "messages": [
+                {"role": "user", "content": "Show JSON-RPC error"},
+                {"role": "assistant", "content": prose},
+            ]
+        }
+    )
+    assert chat_readiness._jsonrpc_protocol_workflow_error(good_transcript) is None
+
+
+@pytest.mark.parametrize(
+    ("status", "excerpt", "expected"),
+    [
+        # Exact fastapi-with-fatmcp-agent Bug #42 incident payload
+        (
+            503,
+            '{"detail": "无法连接到MCP SSE服务器: Failed to connect using <SSE(url=\'http://localhost:8001/sse\')>: unhandled errors in a TaskGroup (1 sub-exception)"}',
+            "local_companion_service_unavailable",
+        ),
+        (
+            502,
+            "httpx.ConnectError: All connection attempts failed (http://127.0.0.1:8001/sse)",
+            "local_companion_service_unavailable",
+        ),
+        (
+            503,
+            "ConnectionError: Failed to connect to http://127.0.1.1:8001/mcp",
+            "local_companion_service_unavailable",
+        ),
+        (
+            503,
+            "Failed to connect using <SSE(url='http://[::1]:8001/sse')>",
+            "local_companion_service_unavailable",
+        ),
+        (
+            503,
+            "Error: connect ECONNREFUSED ::1:8001",
+            "local_companion_service_unavailable",
+        ),
+        (
+            504,
+            "Unable to connect to http://0.0.0.0:8001/sse",
+            "local_companion_service_unavailable",
+        ),
+        (
+            503,
+            "Connection refused: http://host.docker.internal:8001/sse",
+            "local_companion_service_unavailable",
+        ),
+        (
+            503,
+            'connection to server at "127.0.0.1", port 8001 failed: Connection refused',
+            "local_companion_service_unavailable",
+        ),
+        (
+            503,
+            "Connect call failed ('127.0.0.1', 8001)",
+            "local_companion_service_unavailable",
+        ),
+        # Real external hosts and spoofed loopback-prefix domains MUST remain external_service_unavailable
+        (
+            503,
+            "Failed to connect using <SSE(url='https://api.example.com/sse')>",
+            "external_service_unavailable",
+        ),
+        (
+            503,
+            "Failed to connect to https://localhost.example.com/sse",
+            "external_service_unavailable",
+        ),
+        (
+            503,
+            "Failed to connect to https://evil-localhost.com/sse",
+            "external_service_unavailable",
+        ),
+        (
+            503,
+            "Failed to connect to http://127.0.0.1.evil.com:8001/sse",
+            "external_service_unavailable",
+        ),
+        (
+            503,
+            "Connection refused: 2001:db8::1",
+            "external_service_unavailable",
+        ),
+        (
+            503,
+            "Connection refused: ::1:abcd",
+            "external_service_unavailable",
+        ),
+        # Proxy errors through ALK's loopback egress proxy MUST remain external_service_unavailable
+        (
+            502,
+            "ProxyError: Cannot connect to proxy http://127.0.0.1:41234",
+            "external_service_unavailable",
+        ),
+        (
+            502,
+            "Tunnel connection failed: 502 via 127.0.0.1:41234",
+            "external_service_unavailable",
+        ),
+        # Unrelated loopback mention on a different line from an external failure MUST remain external_service_unavailable
+        (
+            503,
+            "Failed to connect to https://api.openai.com/v1\nListening on http://127.0.0.1:8080",
+            "external_service_unavailable",
+        ),
+    ],
+)
+def test_failure_code_classifies_local_companion_vs_external_outage(
+    status: int, excerpt: str, expected: str
+) -> None:
+    trace = {
+        "status_code": status,
+        "failure_stage": "http",
+        "network_error": False,
+        "error": f"HTTP {status}",
+        "response_excerpt": excerpt,
+    }
+    assert _failure_code(trace) == expected
+
+
+def test_failure_code_excludes_harness_owned_loopback_ports() -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness import chat_readiness
+    from fi.alk.harness.process_runtime import (
+        EnvironmentRuntime,
+        RuntimeEndpoint,
+        RuntimeState,
+    )
+
+    runtime = EnvironmentRuntime(
+        runtime_id="rt-1",
+        world_index=0,
+        bundle_digest="d" * 64,
+        state=RuntimeState.READY,
+        endpoints={
+            "postgres": RuntimeEndpoint(
+                capability="postgres",
+                protocol="tcp",
+                address="postgresql://postgres:pw@127.0.0.1:14002/world",
+                tool_address="postgresql://tool:pw@127.0.0.1:14002/world",
+                door_address="postgresql://door:pw@127.0.0.1:14003/world",
+            ),
+            "door": RuntimeEndpoint(
+                capability="door",
+                protocol="http",
+                address="http://127.0.0.1:15010",
+            ),
+            "mock_api": RuntimeEndpoint(
+                capability="mock_api",
+                protocol="http",
+                address="http://127.0.0.1:15011",
+            ),
+            "agent": RuntimeEndpoint(
+                capability="agent",
+                protocol="http",
+                address="http://127.0.0.1:15001",
+            ),
+        },
+    )
+    runtime._egress_proxy = SimpleNamespace(
+        server=SimpleNamespace(server_address=("127.0.0.1", 41234))
+    )
+
+    excluded = chat_readiness._runtime_harness_loopback_ports(
+        runtime,
+        endpoint="http://127.0.0.1:15001/api/agent/process",
+        interface=SimpleNamespace(port=8080),
+    )
+    assert {14002, 14003, 15010, 15011, 15001, 41234, 8080} <= excluded
+
+    # Harness-owned Postgres (psycopg & asyncpg formats), door, proxy, and agent ports stay retryable.
+    for excerpt in (
+        'connection to server at "127.0.0.1", port 14002 failed: Connection refused',
+        "Connect call failed ('127.0.0.1', 14002)",
+        "Connection refused: http://127.0.0.1:15010/call",
+        "Cannot connect to host 127.0.0.1:41234",
+        "Connection refused to 127.0.0.1",  # portless ambiguous error fails safe when excluded non-empty
+    ):
+        trace = {
+            "status_code": 503,
+            "failure_stage": "http",
+            "network_error": False,
+            "response_excerpt": excerpt,
+        }
+        assert _failure_code(trace, excluded_ports=excluded) == "external_service_unavailable", (
+            excerpt
+        )
+
+    # Unmanaged companion MCP server on port 8001 routes to local_companion_service_unavailable
+    # (retried first for slow-starting companions, then escalated to runtime repair!).
+    companion_trace = {
+        "status_code": 503,
+        "failure_stage": "http",
+        "network_error": False,
+        "response_excerpt": (
+            "Failed to connect using <SSE(url='http://localhost:8001/sse')>: "
+            "unhandled errors in a TaskGroup"
+        ),
+    }
+    assert (
+        _failure_code(companion_trace, excluded_ports=excluded)
+        == "local_companion_service_unavailable"
+    )
+
+    # network_error=True and stage='tool_events' remain external_service_unavailable even for port 8001.
+    assert (
+        _failure_code(
+            {**companion_trace, "network_error": True}, excluded_ports=excluded
+        )
+        == "external_service_unavailable"
+    )
+    assert (
+        _failure_code(
+            {**companion_trace, "failure_stage": "tool_events"}, excluded_ports=excluded
+        )
+        == "external_service_unavailable"
+    )
+
+
+def test_local_companion_service_unavailable_retries_then_escalates_to_runtime_repair() -> None:
+    """Bug #42 P1-2: slow-starting companion retries first, then escalates to runtime repair."""
+    from fi.alk.harness.authoring_runtime_validation import _needs_runtime_plan_repair
+    from fi.alk.harness.diagnostics import HarnessDiagnostic
+    from fi.alk.harness.job import HarnessStage
+    from fi.alk.harness.repair_controller import (
+        CandidateObservation,
+        RepairAction,
+        RepairBudgets,
+        RepairController,
+        RepairPhase,
+    )
+
+    diag = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="chat_ingress",
+        code="local_companion_service_unavailable",
+        message="Failed to connect using <SSE(url='http://localhost:8001/sse')>",
+    )
+    assert diag.retryable is True
+    assert _needs_runtime_plan_repair((diag,)) is True
+
+    controller = RepairController(
+        RepairBudgets(infrastructure_retries_per_candidate=2, environment_patches=4)
+    )
+    obs = CandidateObservation(
+        candidate_hash="cand-companion",
+        phase=RepairPhase.ENVIRONMENT,
+        diagnostics=(diag,),
+    )
+    # First two failures retry infrastructure (allows a slow-starting companion to boot).
+    assert controller.decide(obs).action is RepairAction.RETRY_INFRASTRUCTURE
+    assert controller.decide(obs).action is RepairAction.RETRY_INFRASTRUCTURE
+    # Third failure (retries exhausted) escalates to runtime repair instead of rejecting.
+    decision = controller.decide(obs)
+    assert decision.action is RepairAction.PATCH_ENVIRONMENT
+
+
+def test_probe_chat_workflow_handler_child_abort_before_runner_assignment_no_unbound_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug #42 P1-1: CallAborted from handler_child_for before runner init raises RuntimeValidationError."""
+    from types import SimpleNamespace
+
+    from fi.alk.harness import chat_readiness
+    from fi.alk.harness.authoring_runtime_validation import RuntimeValidationError
+    from fi.alk.harness.call_runner import CallAborted
+
+    def _boom(*_a, **_kw):
+        raise CallAborted("handler child could not start", code="handler_world_unscoped")
+
+    monkeypatch.setattr("fi.alk.harness.chat_call_runner.handler_child_for", _boom)
+
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    scenario = SimpleNamespace(scenario_key="sc-1", name="sc-1")
+    job = SimpleNamespace(require_tool_workflow=False)
+    runtime = SimpleNamespace(endpoints={}, _egress_proxy=None)
+
+    with pytest.raises(RuntimeValidationError, match="handler child could not start"):
+        asyncio.run(
+            chat_readiness.probe_chat_workflow(
+                job=job,
+                source=tmp_path,
+                bundle=bundle,
+                authoring=authoring,
+                work_directory=tmp_path,
+                scenario=scenario,
+                runtime=runtime,
+                candidate_hash="cand-1",
+                bundle_digest="bundle-1",
+                secret_values={},
+                redaction_values={},
+            )
+        )

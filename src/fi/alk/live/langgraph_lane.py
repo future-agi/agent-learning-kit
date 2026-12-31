@@ -88,6 +88,30 @@ def _turn_check(turn: Mapping[str, Any], reply: str) -> bool:
     return bool(reply.strip())
 
 
+def _exception_layer(exc: Exception) -> str:
+    """Classify an interrupted invocation without importing a provider or framework."""
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    if (
+        isinstance(status, int) and 400 <= status < 600
+        or isinstance(exc, (ConnectionError, TimeoutError))
+        or type(exc).__name__ in {
+            "APIConnectionError", "APITimeoutError", "AuthenticationError", "RateLimitError",
+        }
+    ):
+        return "provider"
+
+    tb = exc.__traceback__
+    if tb is not None:
+        while tb.tb_next is not None:
+            tb = tb.tb_next
+        module = tb.tb_frame.f_globals.get("__name__", "").split(".")[0]
+        if module in {"langgraph", "langchain", "langchain_core"}:
+            return "framework_runtime"
+    return "lane_infra"
+
+
 def _workflow_state(
     events: Sequence[Mapping[str, Any]], *, execution_model: str
 ) -> dict[str, Any]:
@@ -287,11 +311,13 @@ def run_langgraph_lane(
                     "worker_error",
                     {"traceback": _traceback.format_exc()},
                 )
+                detail = f"graph execution raised {type(exc).__name__}"
                 row.update(
-                    passed=False,
-                    score=0.0,
-                    failure_layer="framework_runtime",
-                    detail=f"graph invoke raised: {exc}",
+                    passed=None,
+                    score=None,
+                    failure_layer=_exception_layer(exc),
+                    detail=detail,
+                    void_reason=detail,
                     step_signature=step_signature_from_events(transcript.events),
                 )
                 return row

@@ -50,7 +50,7 @@ from fi.simulate.agent.wrappers.http_stream import HTTPStreamSpec
 
 from ..providers.agent import _redact
 from ..providers.secret_shapes import credential_in, credential_named_arg_values_refusal
-from .observations import HttpObservation
+from .observations import HttpObservation, HttpStateSnapshotContract
 
 # How a person reaches an agent. This decides how it is later run — voice goes out as a live
 # call, everything else runs locally — so it is defined once and referenced, never retyped.
@@ -560,7 +560,10 @@ class PromptSource(BaseModel):
 
 
 class DeclaredWorker(BaseModel):
-    """An agent the app hands work to, as its source declares it.
+    """An agent or orchestration node the app delegates or routes work through, as its source declares it.
+
+    A node that only routes work between other nodes, with no model, prompt, or tools, is still a worker:
+    record it with empty ``tools`` and ``instructions``, and with ``transitions`` naming its downstream nodes.
 
     Declared is not observed: a run shows whether the worker actually took part, from the spans the app exports.
     ``name`` is the name the app gives the agent, because that is the name its spans carry.
@@ -583,7 +586,7 @@ class DeclaredWorker(BaseModel):
     prompt_from: list[PromptSource] = Field(default_factory=list)
     # Optional parent worker id (empty or "main" for a direct child of the coordinator).
     parent: str = ""
-    # Optional downstream worker ids this worker delegates or transfers control to.
+    # Optional downstream worker/node ids this worker delegates, routes, or transfers control to.
     transitions: list[str] = Field(default_factory=list)
 
     @model_serializer(mode="wrap")
@@ -635,6 +638,35 @@ class ModelSource(BaseModel):
         return data
 
 
+_VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+class StoreConfiguration(BaseModel):
+    """Where the agent's code takes its connection from, exactly. The platform reads this shape."""
+
+    source: Literal["environment", "file", "provider_field", "system_prompt"]
+    # The exact variable name for `environment`, the path for `file`.
+    ref: str = Field(min_length=1)
+    section: str | None = None
+
+
+def configured_variable(data_store: Any) -> str:
+    """The environment variable a data store's structured `configuration` names, "" when it names none."""
+    configuration = (
+        data_store.get("configuration")
+        if isinstance(data_store, collections.abc.Mapping)
+        else getattr(data_store, "configuration", None)
+    )
+    if isinstance(configuration, StoreConfiguration):
+        configuration = configuration.model_dump()
+    if not isinstance(configuration, collections.abc.Mapping):
+        return ""
+    ref = configuration.get("ref")
+    if configuration.get("source") != "environment" or not isinstance(ref, str):
+        return ""
+    return ref if _VARIABLE_NAME.fullmatch(ref) else ""
+
+
 class DataStore(BaseModel):
     """What the agent's tools read and write, and how to be there instead of it.
 
@@ -659,6 +691,8 @@ class DataStore(BaseModel):
     # connection string. Set it at launch and nothing else matters.
     configured_by: str = ""
     config_key: str = ""
+    # The same seam named exactly, for code to read: `configured_by` stays the prose for people.
+    configuration: StoreConfiguration | None = None
 
     # What the agent expects to find, whether it reads these from config or has them written into
     # its source. A hardcoded host is not an obstacle: a network alias makes that name resolve to
@@ -690,6 +724,14 @@ class DataStore(BaseModel):
     loader_module: str = ""
     # When the loader runs: "start" (once, as the agent starts) or "each_call"; empty when unknown.
     loads: str = ""
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_configuration(self, handler: Any) -> dict[str, Any]:
+        # A store read with no configuration writes the same bytes as before the field existed.
+        data = handler(self)
+        if data.get("configuration") is None:
+            data.pop("configuration", None)
+        return data
 
     def has_seam(self) -> bool:
         """Whether there is any way to point this agent at our store.
@@ -863,8 +905,13 @@ class LocalHttpAuth(BaseModel):
     server_environment: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
     template_variable: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 
+    @property
+    def kept_names(self) -> frozenset[str]:
+        """The two names this credential owns, which nothing else may set."""
+        return frozenset({self.server_environment, self.template_variable})
+
     def reject_collisions(self, names) -> None:
-        if {self.server_environment, self.template_variable} & set(names):
+        if self.kept_names & set(names):
             raise ValueError("runtime_local_auth_name_collision")
 
 
@@ -925,25 +972,33 @@ class RuntimeInterface(BaseModel):
         default="",
         description="Generated chat supports http, callable, command, or mcp. Use callable "
         "for a source-exported agent_callback or an explicit module:callable entrypoint "
-        "(e.g. pkg.mod:func or pkg.mod:Class.method), or for a langgraph.json that declares "
+        "(e.g. pkg.mod:func, pkg.mod:Class, or pkg.mod:Class.method), or for a langgraph.json that declares "
         "exactly one graph with runtime.command left empty. Use command only for a noninteractive "
         "entrypoint consuming JSON stdin, plain text stdin, an argv prompt "
         "({{new_message_content}}), a file path argument ({{input_file}}), or "
         "ALK_USER_MESSAGE/ALK_MESSAGES_JSON and returning the chat response on stdout. "
-        "Use mcp for an MCP stdio server command invoked via JSON-RPC tools/call. Interactive "
-        "CLIs, startup commands, ACP, and WebSocket are not supported generated chat ingress.",
+        "Use command with mode='persistent' for a long-running process that reads one JSON "
+        "line per turn on stdin and writes its reply on stdout (ended by end_marker or by "
+        "frames; one of the two is required). Use mcp for an MCP stdio server command invoked "
+        "via JSON-RPC tools/call. Use websocket for an existing WebSocket chat endpoint: "
+        "protocol fi.alk, or json_template with request_template and frames or "
+        "response_path for the agent's own messages. Startup commands and ACP are not "
+        "supported generated chat ingress.",
     )
     protocol: str = Field(
         default="fi.alk",
         description="HTTP supports fi.alk, openai_chat, or json_template. Callable, "
         "command, and mcp bridges require fi.alk. Use command_input to declare stdin_json, "
-        "stdin_text, argv, or temp_file delivery for command bridges. Use json_template only "
-        "for a source-owned HTTP JSON API, not ACP or WebSocket.",
+        "stdin_text, argv, or temp_file delivery for command bridges. Use json_template for a "
+        "source-owned HTTP JSON API, or for a WebSocket that speaks its own JSON messages; "
+        "never for ACP.",
     )
     entrypoint: str = Field(
         default="",
-        description="For callable only: optional 'module:function' or 'pkg.mod:Class.method' "
-        "Python import target. Omit to auto-discover a module-level agent_callback.",
+        description="For callable only: optional 'module:function', 'pkg.mod:Class' (preferred "
+        "for Hayhooks BasePipelineWrapper subclasses so multi-turn run_chat_completion* is "
+        "selected when fillable), or 'pkg.mod:Class.method' Python import target. Omit to "
+        "auto-discover a module-level agent_callback.",
     )
     mcp_tool: str = Field(
         default="",
@@ -974,6 +1029,12 @@ class RuntimeInterface(BaseModel):
         description="For json_template only: optional dot-separated object keys and numeric "
         "list-index segments selecting assistant text. Negative indexes are supported, "
         "e.g. output.-1.content.0.text. Bracket indexing and JSONPath expressions are not supported.",
+    )
+    refusal_path: str = Field(
+        default="",
+        description="For json_template only (non-SSE): optional dot-separated object keys and numeric "
+        "list-index segments selecting decline or refusal text when response_path resolves to empty text. "
+        "Only non-empty string values are read. Bracket indexing and JSONPath expressions are not supported.",
     )
     sse: HTTPStreamSpec | None = Field(
         default=None,
@@ -1021,6 +1082,30 @@ class RuntimeInterface(BaseModel):
         default=None,
         description="For kind='command' only: how each turn's input is passed to the command "
         "(stdin_json default, stdin_text, argv with {{new_message_content}}, or temp_file with {{input_file}}).",
+    )
+    mode: Literal["", "persistent"] = Field(
+        default="",
+        description="For kind='command' only: 'persistent' starts the command once per "
+        "conversation and writes each turn to its stdin as one JSON line, instead of "
+        "starting it again for every turn. Omit for one run per turn.",
+    )
+    end_marker: str = Field(
+        default="",
+        max_length=128,
+        description="For mode='persistent' only: a stdout line exactly equal to this marker "
+        "ends the reply. A persistent command must declare end_marker or frames.",
+    )
+    frames: HTTPStreamSpec | None = Field(
+        default=None,
+        description="For a persistent command's stdout JSON lines or a json_template "
+        "WebSocket's messages: completion, optional failure and text rules like sse. Paths "
+        "select from {data} where data is one decoded line or message.",
+    )
+    session_path: str = Field(
+        default="",
+        max_length=512,
+        description="For a json_template WebSocket only: path into {data} of a message that "
+        "carries the agent's session or conversation id; it is sent back as {{session_id}}.",
     )
 
     @field_validator("headers_template")
@@ -1094,6 +1179,28 @@ class RuntimeInterface(BaseModel):
     def _complete(self) -> "RuntimeInterface":
         if self.command_input is not None and self.kind != "command":
             raise ValueError("runtime_command_input_requires_command_interface")
+        if self.mode and self.kind != "command":
+            raise ValueError("runtime_persistent_mode_requires_command_interface")
+        if self.mode == "persistent" and self.command_input is not None and (
+            self.command_input.mode is not CommandInputMode.STDIN_JSON
+        ):
+            raise ValueError("runtime_persistent_mode_requires_stdin_json")
+        if self.mode == "persistent" and not self.end_marker and self.frames is None:
+            raise ValueError("runtime_persistent_mode_requires_end_marker_or_frames")
+        if self.end_marker and (
+            self.mode != "persistent"
+            or "\n" in self.end_marker
+            or "\r" in self.end_marker
+            or self.end_marker != self.end_marker.strip()
+        ):
+            raise ValueError("runtime_end_marker_requires_persistent_single_line")
+        custom_websocket = self.kind == "websocket" and self.protocol == "json_template"
+        if self.frames is not None and not (
+            custom_websocket or self.mode == "persistent"
+        ):
+            raise ValueError("runtime_frames_require_websocket_or_persistent_command")
+        if self.session_path and not custom_websocket:
+            raise ValueError("runtime_session_path_requires_websocket_json_template")
         if self.local_auth:
             if len(self.setup_secrets) >= 16:
                 raise ValueError("runtime_local_auth_setup_secret_limit")
@@ -1167,6 +1274,10 @@ class RuntimeInterface(BaseModel):
                 raise ValueError("runtime_json_template_requires_request_template")
             if self.sse is not None and self.protocol != "json_template":
                 raise ValueError("runtime_sse_requires_json_template")
+            if self.refusal_path and self.protocol != "json_template":
+                raise ValueError("runtime_refusal_path_requires_json_template")
+            if self.refusal_path and self.sse is not None:
+                raise ValueError("runtime_refusal_path_unsupported_with_sse")
             available = set(_RUNTIME_TEMPLATE_INPUTS) | set(self.request_variables)
             if self.local_auth:
                 available.add(self.local_auth.template_variable)
@@ -1225,10 +1336,16 @@ class RuntimeInterface(BaseModel):
                         "runtime_http_request_variable_unused: "
                         + ", ".join(sorted(unused))
                     )
-        if self.kind == "websocket" and self.protocol != "fi.alk":
-            raise ValueError("runtime_websocket_protocol_unsupported: expected fi.alk")
+        if self.kind == "websocket" and self.protocol not in {"fi.alk", "json_template"}:
+            raise ValueError(
+                "runtime_websocket_protocol_unsupported: expected fi.alk or json_template"
+            )
+        if custom_websocket and self.request_template is None:
+            raise ValueError("runtime_json_template_requires_request_template")
         if self.sse is not None and self.kind != "http":
             raise ValueError("runtime_sse_requires_http")
+        if self.refusal_path and self.kind != "http":
+            raise ValueError("runtime_refusal_path_requires_json_template")
         if self.entrypoint:
             if self.kind != "callable":
                 raise ValueError("runtime_callable_entrypoint_requires_callable")
@@ -1240,8 +1357,8 @@ class RuntimeInterface(BaseModel):
                 or not re.fullmatch(ident_chain, attr_part)
             ):
                 raise ValueError(
-                    "runtime_callable_entrypoint_invalid: expected module:callable "
-                    "or pkg.mod:Class.method"
+                    "runtime_callable_entrypoint_invalid: expected module:callable, "
+                    "pkg.mod:Class, or pkg.mod:Class.method"
                 )
             self.entrypoint = f"{module_part}:{attr_part}"
         if self.mcp_tool or self.mcp_arg_name:
@@ -1257,11 +1374,21 @@ class RuntimeInterface(BaseModel):
     @model_serializer(mode="wrap")
     def _omit_empty_optional_fields(self, handler: Any) -> dict[str, Any]:
         data = handler(self)
-        for field_name in ("entrypoint", "mcp_tool", "mcp_arg_name", "request_variables"):
+        for field_name in (
+            "entrypoint",
+            "mcp_tool",
+            "mcp_arg_name",
+            "request_variables",
+            "refusal_path",
+            "mode",
+            "end_marker",
+            "session_path",
+        ):
             if not data.get(field_name):
                 data.pop(field_name, None)
-        if data.get("command_input") is None:
-            data.pop("command_input", None)
+        for field_name in ("command_input", "frames"):
+            if data.get(field_name) is None:
+                data.pop(field_name, None)
         if data.get("content_type") is None:
             data.pop("content_type", None)
         return data
@@ -1465,7 +1592,8 @@ class Runtime(BaseModel):
         "manager version). Node installs without lifecycle scripts, runs on the image's Node 22 "
         "whatever version the source asks for, and supports node (including node --import tsx), "
         "a package.json script via npm/pnpm/yarn, or a local package binary (including npx tsx "
-        "and pnpm exec tsx).",
+        "and pnpm exec tsx). Use the TypeScript runner the project installs: npx ts-node when "
+        "ts-node is the one it declares.",
     )
     version: str = Field(
         default="",
@@ -1489,6 +1617,10 @@ class Runtime(BaseModel):
         default_factory=dict,
         max_length=32,
         description="Source-reviewed fixed HTTP read operations with bounded scalar parameters. Server read-only semantics require source evidence.",
+    )
+    observation_state: HttpStateSnapshotContract | None = Field(
+        default=None,
+        description="Optional provider-owned state snapshot and restore contract for native HTTP observations. When present, read-only observe() compares the provider state digest before and after each observation and restores on mismatch.",
     )
     workspaces: dict[str, str] = Field(
         default_factory=dict,
@@ -1587,6 +1719,8 @@ class Runtime(BaseModel):
         # A runtime with no tools server of its own writes the same bytes as before the field existed.
         if data.get("tool_service") is None:
             data.pop("tool_service", None)
+        if data.get("observation_state") is None:
+            data.pop("observation_state", None)
         return data
 
     @model_validator(mode="after")
@@ -1785,7 +1919,7 @@ def generated_chat_interface_problem(runtime: Runtime | None) -> str | None:
         f"{code}: inspect the source and declare runtime.interface.kind. Generated chat "
         "supports http with fi.alk, openai_chat, or json_template, and callable, command, "
         "or mcp with fi.alk. Callable supports a source-exported agent_callback or an explicit "
-        "module:function / pkg.mod:Class.method entrypoint, or a langgraph.json declaring exactly "
+        "module:function / pkg.mod:Class / pkg.mod:Class.method entrypoint, or a langgraph.json declaring exactly "
         "one graph with runtime.command left empty. Declare command only for a proven "
         "noninteractive entrypoint consuming JSON/text stdin, an argv prompt "
         "({{new_message_content}} with command_input.mode='argv'), a file path argument "
@@ -2550,9 +2684,12 @@ KEPT_AS_WRITTEN = (
     "ModelSource",
     "Reached",
     "DataStore",
+    "StoreConfiguration",
     "Runtime",
     "HttpObservation",
     "ObservationParameter",
+    "HttpStateSnapshotContract",
+    "HttpStateSnapshotOperation",
     "RuntimeSecretFile",
     "RuntimeConfigFile",
     "RuntimeInterface",
@@ -2829,25 +2966,41 @@ def is_data_free_conversation(contract: AgentContract) -> bool:
     return bool(contract.conversational and holds_no_business_state(contract))
 
 
+NON_RELATIONAL_STORES = frozenset({"none", "in_process", "in_memory", "filesystem"})
+# Found anywhere in a store kind in lower case with "_" for each "-" and space: the store is one the agent embeds.
+EMBEDDED_STORE_MARKERS = NON_RELATIONAL_STORES | {
+    "memory",
+    "sqlite",
+    "file_store",
+    "local_state",
+}
+
+
 def holds_no_business_state(contract: AgentContract) -> bool:
     """Whether the contract names no tool, dependency, schema, base data or data store: nothing a world could
     hold for the agent, whether or not it converses (a crew that turns one request into a file is not
-    conversational, and has no more state than a chat agent)."""
+    conversational, and has no more state than a chat agent).
+
+    A data store declared as one of `NON_RELATIONAL_STORES` says where the agent keeps its data, so a dependency
+    no tool uses adds none, and what the contract notes of the agent's own files or memory is no baseline."""
+    if contract.tools or contract.tool_entrypoints:
+        return False
     store = (
         contract.data_store.model_dump(exclude_defaults=True)
         if contract.data_store
         else {}
     )
-    if store.get("kind") in {"", "none", "in_process"}:
-        store.pop("kind", None)
-    return not (
-        contract.tools
-        or contract.tool_entrypoints
-        or contract.dependencies
-        or contract.data_schema
-        or contract.base_environment
-        or store
-    )
+    kind = str(store.pop("kind", "")).strip().lower()
+    # Naming the seam exactly adds no state: the answer is the same with or without it.
+    store.pop("configuration", None)
+    non_relational = kind in NON_RELATIONAL_STORES
+    if kind and not non_relational:
+        return False
+    if any(one.used_by or not non_relational for one in contract.dependencies):
+        return False
+    if non_relational and kind != "none":
+        return not store.keys() - {"configured_by", "config_key", "version"}
+    return not (contract.data_schema or contract.base_environment or store)
 
 
 def has_executable_tool_workflow(

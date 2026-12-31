@@ -146,6 +146,8 @@ def test_vapi_polling_window_matches_caller_and_callee_numbers(tmp_path: Path) -
     requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/phone-number":
+            return httpx.Response(403)
         requests.append(request)
         return httpx.Response(
             200,
@@ -198,6 +200,79 @@ def test_vapi_polling_window_matches_caller_and_callee_numbers(tmp_path: Path) -
     assert requests[0].url.path == "/call"
     assert "createdAtGt" in str(requests[0].url)
     assert "createdAtLt" in str(requests[0].url)
+
+
+@pytest.mark.parametrize(
+    ("callee", "expected_call_id"),
+    [("+14155550200", "call-1"), ("+14155550202", None)],
+    ids=["saved-number", "unlisted-number"],
+)
+def test_vapi_polling_window_requires_a_confirmed_callee(
+    tmp_path: Path, callee: str, expected_call_id: str | None
+) -> None:
+    caller = "+14155550100"
+    lookups = 0
+    calls = [
+        {
+            "id": f"call-{i}",
+            "customer": {"number": caller},
+            "phoneNumberId": f"number-{i}",
+            "createdAt": f"2026-07-30T10:00:0{i}Z",
+        }
+        for i in (1, 2)
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal lookups
+        if request.url.path == "/phone-number":
+            lookups += 1
+            return httpx.Response(
+                200,
+                json=[
+                    {"id": "number-2", "number": "+14155550201"},
+                    {"id": "number-1", "number": "+1 (415) 555-0200"},
+                ],
+            )
+        if request.url.path == "/call/call-1":
+            return httpx.Response(200, json={"status": "ended"})
+        assert request.url.path == "/call"
+        return httpx.Response(200, json=calls)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(
+            base_url="https://api.vapi.ai", transport=httpx.MockTransport(handler)
+        ) as client:
+            source = VapiEvidenceSource(
+                ProviderEvidenceConfig(
+                    provider="vapi",
+                    call_id_source="polling_window",
+                    polling_window_seconds=60,
+                    poll_deadline_seconds=0.01,
+                    poll_interval_seconds=0.01,
+                ),
+                api_key="test-key",
+                client=client,
+            )
+            await source.connect(
+                EvidenceContext(
+                    run_id="run-vapi",
+                    test_case_id="case-vapi",
+                    case_directory=tmp_path,
+                    started_at=datetime(2026, 7, 30, 10, 0, tzinfo=timezone.utc),
+                    caller_phone=caller,
+                    callee_phone=callee,
+                )
+            )
+            result = await source.fetch_final()
+            if expected_call_id is None:
+                assert not result.summary.available
+                assert result.summary.metadata["reason"] == "vapi_call_not_matched"
+            else:
+                assert result.summary.available
+                assert result.summary.metadata["call_id"] == expected_call_id
+
+    asyncio.run(run())
+    assert lookups == 1
 
 
 def test_vapi_teardown_evidence_keeps_raw_reason_and_marks_sdk_source(
@@ -624,3 +699,260 @@ def test_an_auto_mode_emit_is_recorded_and_forget_names_the_account_copy(
     capsys.readouterr()
     assert main(["runs", "forget", third.run_id[:8], "--content", "--yes"]) == 0
     assert "synced to your account" in capsys.readouterr().out
+
+
+def test_vapi_websocket_connect_enables_heartbeat(monkeypatch) -> None:
+    import asyncio
+
+    from fi.simulate.simulation.bridge import vapi
+    from fi.simulate.simulation.bridge.connector import ConnectorConfig
+    from fi.simulate.simulation.bridge.vapi import VapiWebSocketConnector
+
+    captured: dict[str, object] = {}
+
+    class _Response:
+        status = 201
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def json(self):
+            return {
+                "id": "call_hb_1",
+                "transport": {"websocketCallUrl": "wss://vapi.example/call"},
+            }
+
+    class _WS:
+        closed = False
+        close_code = 1000
+
+        async def close(self) -> None:
+            self.closed = True
+
+    class _Session:
+        closed = False
+
+        def post(self, _url, *, headers, json):
+            return _Response()
+
+        async def ws_connect(self, url, *, heartbeat=None):
+            captured["url"] = url
+            captured["heartbeat"] = heartbeat
+            return _WS()
+
+        async def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(vapi.aiohttp, "ClientSession", lambda: _Session())
+    connector = VapiWebSocketConnector(
+        ConnectorConfig(
+            api_key="test-key",
+            assistant_id="assistant_123",
+            api_url="https://api.vapi.ai/call",
+        )
+    )
+
+    async def run() -> None:
+        await connector.connect()
+        await connector.disconnect()
+
+    asyncio.run(run())
+    assert captured["url"] == "wss://vapi.example/call"
+    assert captured["heartbeat"] == vapi._WS_HEARTBEAT_SECONDS
+
+
+def test_vapi_websocket_close_codes_distinguish_clean_end_from_media_loss() -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from fi.simulate.simulation.bridge import vapi
+    from fi.simulate.simulation.bridge.connector import ConnectorConfig
+    from fi.simulate.simulation.bridge.vapi import VapiWebSocketConnector
+    from fi.simulate.simulation.engines.livekit import (
+        _classify_bridge_end_cause,
+        _conversation_outcome,
+    )
+
+    class _StreamWS:
+        closed = False
+
+        def __init__(self, close_code: int | None) -> None:
+            self.close_code = close_code
+
+        def __aiter__(self):
+            self._iter = iter(
+                [SimpleNamespace(type=vapi.aiohttp.WSMsgType.BINARY, data=b"audio")]
+            )
+            return self
+
+        async def __anext__(self):
+            try:
+                return next(self._iter)
+            except StopIteration as exc:
+                raise StopAsyncIteration from exc
+
+    async def drain(conn: VapiWebSocketConnector) -> list[tuple[bytes, int]]:
+        return [chunk async for chunk in conn.recv_audio()]
+
+    # Abnormal closes (1006 / None) classify as retryable provider_media_lost
+    for abnormal_code in (1006, None):
+        connector = VapiWebSocketConnector(
+            ConnectorConfig(api_key="k", assistant_id="a", api_url="https://api/call")
+        )
+        connector._ws = _StreamWS(abnormal_code)
+        connector._connected = True
+        assert asyncio.run(drain(connector)) == [(b"audio", vapi.VAPI_SAMPLE_RATE)]
+        assert connector.is_connected is False
+        assert connector.end_cause == "media_closed"
+        stop_reason = _classify_bridge_end_cause(connector.end_cause)
+        assert stop_reason == "provider_media_lost"
+        outcome = _conversation_outcome(
+            stop_reason,
+            [{"role": "assistant", "content": "Hello, how can I help?"}],
+            min_turn_messages=4,
+            bridge_end_cause=connector.end_cause,
+        )
+        assert outcome.failure is not None
+        assert outcome.failure.code == "provider_media_lost"
+        assert outcome.failure.retryable is True
+        assert outcome.failure.details == {"bridge_end_cause": "media_closed"}
+
+    # Clean provider closes (1000 / 1001) classify as provider_disconnected
+    for clean_code, expected_cause in (
+        (1000, "provider_ended:normal_close"),
+        (1001, "provider_ended:going_away"),
+    ):
+        connector = VapiWebSocketConnector(
+            ConnectorConfig(api_key="k", assistant_id="a", api_url="https://api/call")
+        )
+        connector._ws = _StreamWS(clean_code)
+        connector._connected = True
+        assert asyncio.run(drain(connector)) == [(b"audio", vapi.VAPI_SAMPLE_RATE)]
+        assert connector.end_cause == expected_cause
+        assert (
+            _classify_bridge_end_cause(connector.end_cause) == "provider_disconnected"
+        )
+
+
+def test_vapi_websocket_errors_and_control_events_set_end_cause() -> None:
+    import asyncio
+    import json
+    from types import SimpleNamespace
+
+    from fi.simulate.simulation.bridge import vapi
+    from fi.simulate.simulation.bridge.connector import ConnectorConfig
+    from fi.simulate.simulation.bridge.vapi import VapiWebSocketConnector
+    from fi.simulate.simulation.engines.livekit import _classify_bridge_end_cause
+
+    async def drain(conn: VapiWebSocketConnector) -> list[tuple[bytes, int]]:
+        return [chunk async for chunk in conn.recv_audio()]
+
+    # WSMsgType.ERROR -> media_failed
+    conn_err = VapiWebSocketConnector(
+        ConnectorConfig(api_key="k", assistant_id="a", api_url="https://api/call")
+    )
+
+    class _ErrorWS:
+        closed = False
+        close_code = None
+
+        def __aiter__(self):
+            self._iter = iter(
+                [SimpleNamespace(type=vapi.aiohttp.WSMsgType.ERROR, data=None)]
+            )
+            return self
+
+        async def __anext__(self):
+            try:
+                return next(self._iter)
+            except StopIteration as exc:
+                raise StopAsyncIteration from exc
+
+    conn_err._ws = _ErrorWS()
+    conn_err._connected = True
+    assert asyncio.run(drain(conn_err)) == []
+    assert conn_err.end_cause == "media_failed"
+    assert _classify_bridge_end_cause(conn_err.end_cause) == "provider_media_lost"
+
+    # Recv transport exception -> media_failed
+    conn_exc = VapiWebSocketConnector(
+        ConnectorConfig(api_key="k", assistant_id="a", api_url="https://api/call")
+    )
+
+    class _RaisingWS:
+        closed = False
+        close_code = None
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise ConnectionResetError("peer reset")
+
+    conn_exc._ws = _RaisingWS()
+    conn_exc._connected = True
+    assert asyncio.run(drain(conn_exc)) == []
+    assert conn_exc.end_cause == "media_failed"
+
+    # Explicit Vapi control event -> provider_ended:<reason> -> provider_disconnected
+    conn_ctrl = VapiWebSocketConnector(
+        ConnectorConfig(api_key="k", assistant_id="a", api_url="https://api/call")
+    )
+
+    class _ReasonWS:
+        closed = False
+        close_code = 1000
+
+        def __aiter__(self):
+            self._iter = iter(
+                [
+                    SimpleNamespace(
+                        type=vapi.aiohttp.WSMsgType.TEXT,
+                        data=json.dumps(
+                            {
+                                "type": "status-update",
+                                "status": "ended",
+                                "endedReason": "assistant-ended-call",
+                            }
+                        ),
+                    ),
+                ]
+            )
+            return self
+
+        async def __anext__(self):
+            try:
+                return next(self._iter)
+            except StopIteration as exc:
+                raise StopAsyncIteration from exc
+
+    conn_ctrl._ws = _ReasonWS()
+    conn_ctrl._connected = True
+    assert asyncio.run(drain(conn_ctrl)) == []
+    assert conn_ctrl.end_cause == "provider_ended:assistant-ended-call"
+    assert _classify_bridge_end_cause(conn_ctrl.end_cause) == "provider_disconnected"
+
+    # send_audio transport error -> marks media_failed and closes socket cleanly
+    conn_send = VapiWebSocketConnector(
+        ConnectorConfig(api_key="k", assistant_id="a", api_url="https://api/call")
+    )
+
+    class _BrokenSendWS:
+        closed = False
+
+        async def send_bytes(self, _data: bytes) -> None:
+            raise ConnectionResetError("socket broken")
+
+        async def close(self) -> None:
+            self.closed = True
+
+    broken_ws = _BrokenSendWS()
+    conn_send._ws = broken_ws
+    conn_send._connected = True
+    asyncio.run(conn_send.send_audio(b"\x00\x00" * 160, 16000))
+    assert conn_send.is_connected is False
+    assert conn_send.end_cause == "media_failed"
+    assert broken_ws.closed is True

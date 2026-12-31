@@ -21,6 +21,7 @@ from . import session
 from .agent_type_check import EXIT_REFUSED
 from .backends import READ_LOOP, CallBudgetSpent, StageDone
 from .cli import guidance_text
+from .config import reading_effort_for_model
 from .failure_file import FAILURE_FILE
 from .job import (
     FailureDomain,
@@ -67,6 +68,7 @@ _DEFAULT_SOFT_LIMIT_SECONDS = 1800.0
 # Model calls one reading may make, its readers' included, set by the platform. The default is a
 # first number: readings so far took 13 to 24 calls, and a real repository will need more.
 CALL_LIMIT_ENV = "ALK_READING_MAX_MODEL_CALLS"
+HOSTED_CALL_LIMIT_ENV = "ALK_HOSTED_READING_MAX_MODEL_CALLS"
 DEFAULT_CALL_LIMIT = 60
 # A reader's own turns in a reading. Readers measured so far used 4 to 8 calls; one that wanders
 # is stopped and reports what it has, and the reading keeps calls to save. A build's keeps its own.
@@ -92,24 +94,32 @@ def _soft_limit() -> float:
     return limit_seconds(_LIMIT_ENV, _DEFAULT_SOFT_LIMIT_SECONDS)
 
 
+def _explicit_call_limit() -> int | None:
+    for env_name in (CALL_LIMIT_ENV, HOSTED_CALL_LIMIT_ENV):
+        raw = os.environ.get(env_name, "").strip()
+        if not raw:
+            continue
+        try:
+            calls = int(raw)
+        except ValueError:
+            calls = 0
+        if calls > 0:
+            return calls
+        logger.warning(
+            "%s is not a positive whole number; using %d", env_name, DEFAULT_CALL_LIMIT
+        )
+        return None
+    return None
+
+
 def call_limit_setting() -> int:
     """The calls ``ALK_READING_MAX_MODEL_CALLS`` names when a positive whole number, else 60.
 
     Anything else falls back to the default rather than to no limit, so a mistyped setting never
     lets a reading run unbounded.
     """
-    raw = os.environ.get(CALL_LIMIT_ENV, "").strip()
-    try:
-        calls = int(raw)
-    except ValueError:
-        calls = 0
-    if calls > 0:
-        return calls
-    if raw:
-        logger.warning(
-            "%s is not a positive whole number; using %d", CALL_LIMIT_ENV, DEFAULT_CALL_LIMIT
-        )
-    return DEFAULT_CALL_LIMIT
+    explicit = _explicit_call_limit()
+    return explicit if explicit is not None else DEFAULT_CALL_LIMIT
 
 
 def _hosted(job: HarnessJob) -> bool:
@@ -319,9 +329,36 @@ async def _converse(
     *,
     on_event: Any = None,
 ) -> None:
+    from .backends import is_trailing_model_turn_error
+
     # The session lives inside this task, so cancelling the task closes it.
     async with stage:
         await stage.say(message, on_event=on_event)
+        if (
+            not saved_file(output)
+            and not stopping.is_set()
+            and not stage.budget_reached.is_set()
+            and stage.done
+            and is_trailing_model_turn_error(
+                stage.done[-1].errors, stage.done[-1].api_error_status
+            )
+        ):
+            total_budget = int(stage.spec.call_budget or 0)
+            if total_budget > 0:
+                remaining_calls = total_budget - stage.calls_made()
+                can_retry = remaining_calls > 0
+                next_budget = remaining_calls
+            else:
+                can_retry = True
+                next_budget = 0
+            if can_retry:
+                logger.warning(
+                    "reading hit Vertex trailing-model-turn HTTP 400; retrying once in a fresh "
+                    "stateless session (remaining_call_budget=%d)",
+                    next_budget,
+                )
+                await stage.reset_stateless_session(call_budget=next_budget)
+                await stage.say(message, on_event=on_event)
         if _reminder_due(stage, output, stopping):
             logger.info("reading: prompting model to submit contract")
             await stage.say(SUBMIT_REMINDER, on_event=on_event)
@@ -443,11 +480,17 @@ async def _reading(
     # contract saved here is one the build's gate would have kept.
     opened, _ = open_stage(agent_source, out=output, **reading_settings(job))
     # One budget for the whole reading, its readers' calls and the reminder's included.
-    opened.spec.call_budget = call_limit_setting()
+    explicit_limit = _explicit_call_limit()
+    opened.spec.call_budget = (
+        explicit_limit if explicit_limit is not None else DEFAULT_CALL_LIMIT
+    )
+    if explicit_limit is not None and explicit_limit > opened.spec.max_turns:
+        opened.spec.max_turns = explicit_limit
     opened.spec.workers_at_once = READERS_AT_ONCE
     # Unattended reading ends as soon as submit_contract saves cleanly, skipping an extra full-
     # context closing turn.
     opened.spec.extra_terminal_save_tools = frozenset({"mcp__contract__submit_contract"})
+    opened.spec.effort = reading_effort_for_model(opened.spec.model)
     reader = opened.spec.workers.get(READER)
     if reader is not None:
         reader.max_turns = READER_CALL_LIMIT

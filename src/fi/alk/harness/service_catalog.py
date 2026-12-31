@@ -94,4 +94,48 @@ def address(protocol: str, host: str, port: int) -> str:
     return f"{scheme}://{host}:{port}"
 
 
-__all__ = ["ServiceProfile", "address", "profile_for"]
+_IMAGE_BASENAMES: dict[str, frozenset[str]] = {
+    "postgres": frozenset(
+        {"postgres", "postgresql", "postgis", "pgvector", "timescaledb"}
+    ),
+    "mysql": frozenset({"mysql", "mariadb", "percona-server"}),
+    "clickhouse": frozenset({"clickhouse", "clickhouse-server"}),
+    "redis": frozenset(
+        {"redis", "redis-stack", "redis-stack-server", "valkey", "dragonfly"}
+    ),
+    "mongodb": frozenset({"mongo", "mongodb", "mongodb-community-server"}),
+    "rabbitmq": frozenset({"rabbitmq"}),
+    "kafka": frozenset({"kafka", "cp-kafka", "redpanda"}),
+    "nats": frozenset({"nats"}),
+    "minio": frozenset({"minio"}),
+    "elasticsearch": frozenset({"elasticsearch", "opensearch"}),
+    "qdrant": frozenset({"qdrant"}),
+    "neo4j": frozenset({"neo4j"}),
+    "livekit": frozenset({"livekit-server", "livekit"}),
+}
+
+
+def _image_repository_basename(image: str) -> str:
+    """Return the lowercased repository basename of a Docker image reference."""
+    ref = image.strip().split("@", 1)[0]
+    if not ref:
+        return ""
+    tail = ref.rsplit("/", 1)[-1]
+    return tail.split(":", 1)[0].strip().lower()
+
+
+def default_ports_for(service: str, image: str) -> tuple[int, ...]:
+    """Return conventional container ports only when the image itself is a known store."""
+    del service
+    basename = _image_repository_basename(image)
+    if not basename:
+        return ()
+    ports: list[int] = []
+    for profile in _PROFILES:
+        allowed = _IMAGE_BASENAMES.get(profile.kind)
+        if allowed and basename in allowed and profile.port not in ports:
+            ports.append(profile.port)
+    return tuple(ports)
+
+
+__all__ = ["ServiceProfile", "address", "default_ports_for", "profile_for"]

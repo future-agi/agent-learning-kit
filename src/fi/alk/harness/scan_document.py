@@ -92,6 +92,16 @@ _OPTIONAL_AGENT_KEYS = (
     "required_env_choices",
     "entry_options",
     "instrumentation",
+    "code_project",
+    "tools",
+    "tool_names",
+    "prompt",
+    "run_mode",
+    "install_command",
+    "start_command",
+    "framework_version",
+    "secondary_frameworks",
+    "env_names_truncated",
 )
 _INSTRUMENTATIONS = ("traceai", "opentelemetry", "none")
 _ENTRY_OPTION_KEYS = ("path", "reason")
@@ -111,8 +121,10 @@ MODEL_PROVIDER_KEYS = frozenset(
 )
 _KEYLESS_GOOGLE = _VERTEX_FLAGS | {"GOOGLE_APPLICATION_CREDENTIALS"}
 MAX_ENV_CHOICES = 8
+MAX_TOOLS_KEPT = 200
 _FRAMEWORK_KEYS = ("name", "version", "label")
 _ESTIMATE_KEYS = ("tools", "prompt_files")
+_OPTIONAL_ESTIMATE_KEYS = ("tools_counted",)
 _ERROR_KEYS = ("code", "message")
 
 # Removed from names: control, format, surrogate and private-use characters. None of them shows
@@ -165,6 +177,7 @@ _FRAMEWORK_TITLES = {
     "crewai": "CrewAI",
     "pipecat": "Pipecat",
     "deepagents": "Deep Agents",
+    "omega": "Omega",
 }
 # Line numbers past this are a broken fact, and would eat the room the path needs.
 _LINE_SHOWN_BELOW = 10_000_000
@@ -177,8 +190,19 @@ class Row:
     finished: bool
     found_by_ai: bool
     required_env_names: tuple[str, ...] = ()
+    required_env_choices: tuple[tuple[str, ...], ...] = ()
     entry_options: tuple[tuple[str, str], ...] = ()
     instrumentation: str = "none"
+    code_project: str | None = None
+    tools: tuple[dict[str, Any], ...] | None = None
+    tool_names: tuple[str, ...] | None = None
+    prompt: dict[str, Any] | None = None
+    run_mode: dict[str, Any] | str | None = None
+    install_command: str | None = None
+    start_command: str | None = None
+    framework_version: str | None = None
+    secondary_frameworks: tuple[str, ...] | None = None
+    tools_counted: bool | None = None
 
 
 class ScanResultInvalid(Exception):
@@ -285,13 +309,19 @@ def _sentence(kind: str, path: Any = "", line: Any = 0) -> str | None:
     if "{where}" in template:
         at_line = (
             f", line {line}"
-            if isinstance(line, int) and not isinstance(line, bool) and 0 < line < _LINE_SHOWN_BELOW
+            if isinstance(line, int)
+            and not isinstance(line, bool)
+            and 0 < line < _LINE_SHOWN_BELOW
             else ""
         )
         fixed = len(template.format(**words)) + len(at_line)
         words["where"] = _shown_path(path, EVIDENCE_MAX - fixed) + at_line
     sentence = template.format(**words)
-    return sentence if len(sentence) <= EVIDENCE_MAX else sentence[: EVIDENCE_MAX - 1] + "…"
+    return (
+        sentence
+        if len(sentence) <= EVIDENCE_MAX
+        else sentence[: EVIDENCE_MAX - 1] + "…"
+    )
 
 
 def _framework_name(row: Row) -> str:
@@ -369,7 +399,11 @@ def _evidence(row: Row, shares: bool) -> list[str]:
     return list(dict.fromkeys(ordered))[:EVIDENCE_KEPT]
 
 
-def _env_rank(candidate: Candidate, required: frozenset[str]) -> Callable[[str], int]:
+def _env_rank(
+    candidate: Candidate,
+    required: frozenset[str],
+    choice_members: frozenset[str] = frozenset(),
+) -> Callable[[str], int]:
     unclear = frozenset(candidate.unclear_env)
     read = frozenset(
         name
@@ -380,7 +414,7 @@ def _env_rank(candidate: Candidate, required: frozenset[str]) -> Callable[[str],
     def rank(name: str) -> int:
         if name in required:
             return _read_rank("required")
-        if name in unclear:
+        if name in choice_members or name in unclear:
             return _read_rank("unclear")
         if name in read:
             return _read_rank("optional")
@@ -399,20 +433,60 @@ def _wire_row(row: Row, *, name: str, shares: bool) -> dict[str, Any]:
             *(env for env in row.required_env_names if env in read),
         ]
     )
-    merged_env = _kept_by_rank(
-        list(dict.fromkeys([*candidate.env_names, *required])),
-        _env_rank(candidate, frozenset(required)),
+    static_groups: list[tuple[str, ...]] = []
+    for raw_group in row.required_env_choices:
+        cleaned_group = tuple(dict.fromkeys(sanitize_required_env_names(raw_group)))[
+            :20
+        ]
+        if len(cleaned_group) >= 2:
+            static_groups.append(cleaned_group)
+    choice_members = [env for grp in static_groups for env in grp]
+    raw_merged_env = list(
+        dict.fromkeys([*candidate.env_names, *required, *choice_members])
     )
+    merged_env = _kept_by_rank(
+        raw_merged_env,
+        _env_rank(candidate, frozenset(required), frozenset(choice_members)),
+    )
+    env_names_truncated = bool(
+        getattr(candidate, "env_names_truncated", False)
+    ) or len(raw_merged_env) > len(merged_env)
     kept_env = set(merged_env)
     required = tuple(name for name in required if name in kept_env)
-    model_keys = _model_keys_read(candidate, kept_env)
+    required_set = set(required)
     choices: list[list[str]] = []
-    if model_keys and not set(model_keys) & set(required):
+    seen_groups: set[tuple[str, ...]] = set()
+    for grp in static_groups:
+        if set(grp) & required_set:
+            continue
+        kept_grp = [env for env in grp if env in kept_env]
+        if len(kept_grp) < 2:
+            continue
+        key = tuple(sorted(kept_grp))
+        if key in seen_groups:
+            continue
+        seen_groups.add(key)
+        choices.append(kept_grp)
+        if len(choices) >= MAX_ENV_CHOICES:
+            break
+    chosen_choice_names = {env for grp in choices for env in grp}
+    model_keys = _model_keys_read(candidate, kept_env)
+    if (
+        model_keys
+        and not (set(model_keys) & required_set)
+        and not (set(model_keys) & chosen_choice_names)
+    ):
         if len(model_keys) == 1:
             required = (*required, *model_keys)
-        else:
+        elif len(choices) < MAX_ENV_CHOICES:
             choices.append(list(model_keys))
-    return {
+    estimates: dict[str, Any] = {
+        "tools": candidate.tools,
+        "prompt_files": candidate.prompt_files,
+    }
+    if row.tools_counted is not None:
+        estimates["tools_counted"] = bool(row.tools_counted)
+    payload: dict[str, Any] = {
         "name": name,
         "subfolder": candidate.subfolder,
         "entry": candidate.entry,
@@ -420,6 +494,7 @@ def _wire_row(row: Row, *, name: str, shares: bool) -> dict[str, Any]:
         "confidence": _confidence(row, shares),
         "evidence": _evidence(row, shares),
         "env_names": merged_env,
+        **({"env_names_truncated": True} if env_names_truncated else {}),
         "required_env_names": list(required),
         **({"required_env_choices": choices} if choices else {}),
         **(
@@ -427,9 +502,32 @@ def _wire_row(row: Row, *, name: str, shares: bool) -> dict[str, Any]:
             if row.instrumentation in ("traceai", "opentelemetry")
             else {}
         ),
-        "estimates": {"tools": candidate.tools, "prompt_files": candidate.prompt_files},
+        "estimates": estimates,
         "entry_options": _entry_options(row),
     }
+    if row.tools is not None:
+        payload["tools"] = [dict(t) if isinstance(t, Mapping) else t for t in row.tools]
+    if row.tool_names is not None:
+        payload["tool_names"] = list(row.tool_names)
+    if row.prompt is not None:
+        payload["prompt"] = (
+            dict(row.prompt) if isinstance(row.prompt, Mapping) else row.prompt
+        )
+    if row.run_mode is not None:
+        payload["run_mode"] = (
+            dict(row.run_mode) if isinstance(row.run_mode, Mapping) else row.run_mode
+        )
+    if row.install_command is not None:
+        payload["install_command"] = row.install_command
+    if row.start_command is not None:
+        payload["start_command"] = row.start_command
+    if row.framework_version is not None:
+        payload["framework_version"] = row.framework_version
+    if row.secondary_frameworks is not None:
+        payload["secondary_frameworks"] = list(row.secondary_frameworks)
+    if row.code_project is not None:
+        payload["code_project"] = row.code_project
+    return payload
 
 
 def _entry_options(row: Row) -> list[dict[str, str]]:
@@ -451,7 +549,11 @@ def _entry_options(row: Row) -> list[dict[str, str]]:
 
 
 def _model_keys_read(candidate: Candidate, kept_env: set[str]) -> tuple[str, ...]:
-    code_reads = {name for name, kind, _, line in candidate.env_reads if line > 0 or kind == "required"}
+    code_reads = {
+        name
+        for name, kind, _, line in candidate.env_reads
+        if line > 0 or kind == "required"
+    }
     read = {
         name
         for name in (*candidate.required_env, *candidate.unclear_env, *code_reads)
@@ -533,7 +635,13 @@ def finish(
         name = _base_name(row.candidate.subfolder, root)[:NAME_MAX]
         alone = _wire_row(row, name=name, shares=False)
         problems = wire_problems(
-            _document(status="found", commit_sha=None, agents=[alone], truncated=False, error=None)
+            _document(
+                status="found",
+                commit_sha=None,
+                agents=[alone],
+                truncated=False,
+                error=None,
+            )
         )
         if problems:
             logger.warning("agent scan: row left out, problem=%s", problems[0])
@@ -543,12 +651,15 @@ def finish(
 
     folders = Counter(row.candidate.subfolder for row in kept)
     shares = [folders[row.candidate.subfolder] > 1 for row in kept]
-    order = sorted(range(len(kept)), key=lambda index: _order_key(kept[index], shares[index]))
+    order = sorted(
+        range(len(kept)), key=lambda index: _order_key(kept[index], shares[index])
+    )
     kept = [kept[index] for index in order]
     shares = [shares[index] for index in order]
     names = _names(kept, root)
     agents = [
-        _wire_row(row, name=name, shares=shared) for row, name, shared in zip(kept, names, shares)
+        _wire_row(row, name=name, shares=shared)
+        for row, name, shared in zip(kept, names, shares)
     ]
 
     if rows and error is not None:
@@ -569,11 +680,56 @@ def finish(
     problems = wire_problems(document)
     if problems:
         raise ScanResultInvalid(problems[0])
-    body = json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    body = _encode_document(document)
+    if len(body) > MAX_BYTES:
+        body = _shed_optional_enrichment(document)
+        problems = wire_problems(document)
+        if problems:
+            raise ScanResultInvalid(problems[0])
     if len(body) > MAX_BYTES:
         raise ScanResultInvalid("document.too_large")
-    logger.info("agent scan: rows written=%d left out=%d", len(agents), len(rows) - len(agents))
+    logger.info(
+        "agent scan: rows written=%d left out=%d", len(agents), len(rows) - len(agents)
+    )
     return body, dropped
+
+
+def _encode_document(document: dict[str, Any]) -> bytes:
+    return json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode(
+        "utf-8"
+    )
+
+
+def _shed_optional_enrichment(document: dict[str, Any]) -> bytes:
+    agents = document.get("agents")
+    if not isinstance(agents, list) or not agents:
+        return _encode_document(document)
+    stages: tuple[Callable[[dict[str, Any]], Any], ...] = (
+        lambda a: a.pop("tools", None),
+        lambda a: (
+            a["prompt"].__setitem__("prompt_text", "")
+            if isinstance(a.get("prompt"), dict) and a["prompt"].get("prompt_text")
+            else None
+        ),
+        lambda a: a.pop("tool_names", None),
+        lambda a: a.pop("prompt", None),
+        lambda a: a.pop("run_mode", None),
+        lambda a: (
+            a.pop("install_command", None),
+            a.pop("start_command", None),
+            a.pop("framework_version", None),
+            a.pop("secondary_frameworks", None),
+        ),
+    )
+    body = _encode_document(document)
+    for shed in stages:
+        if len(body) <= MAX_BYTES:
+            return body
+        for agent in agents:
+            if isinstance(agent, dict):
+                shed(agent)
+        body = _encode_document(document)
+    return body
 
 
 def _at(where: str, key: str) -> str:
@@ -639,13 +795,20 @@ def _count_problems(value: Any, where: str) -> list[str]:
 
 
 def _texts_problems(
-    value: Any, where: str, *, most: int, longest: int, pattern: re.Pattern[str] | None = None
+    value: Any,
+    where: str,
+    *,
+    most: int,
+    longest: int,
+    pattern: re.Pattern[str] | None = None,
 ) -> list[str]:
     if not isinstance(value, list):
         return [f"{where}.not_a_list"]
     problems = [f"{where}.too_many"] if len(value) > most else []
     for index, item in enumerate(value):
-        problems += _text_problems(item, f"{where}[{index}]", longest=longest, pattern=pattern)
+        problems += _text_problems(
+            item, f"{where}[{index}]", longest=longest, pattern=pattern
+        )
     return problems
 
 
@@ -656,9 +819,13 @@ def _framework_problems(value: Any, where: str) -> list[str]:
     if "name" in value:
         problems += _choice_problems(value["name"], f"{where}.name", FRAMEWORK_NAMES)
     if "version" in value:
-        problems += _text_problems(value["version"], f"{where}.version", longest=64, nullable=True)
+        problems += _text_problems(
+            value["version"], f"{where}.version", longest=64, nullable=True
+        )
     if "label" in value:
-        problems += _text_problems(value["label"], f"{where}.label", longest=128, nullable=True)
+        problems += _text_problems(
+            value["label"], f"{where}.label", longest=128, nullable=True
+        )
     if not problems and (value["name"] == "other") != (value["label"] is not None):
         problems.append(f"{where}.label.other_only")
     return problems
@@ -682,10 +849,15 @@ def _agent_problems(agent: Any, where: str) -> list[str]:
     if "framework" in agent:
         problems += _framework_problems(agent["framework"], f"{where}.framework")
     if "confidence" in agent:
-        problems += _choice_problems(agent["confidence"], f"{where}.confidence", _CONFIDENCES)
+        problems += _choice_problems(
+            agent["confidence"], f"{where}.confidence", _CONFIDENCES
+        )
     if "evidence" in agent:
         problems += _texts_problems(
-            agent["evidence"], f"{where}.evidence", most=EVIDENCE_KEPT, longest=EVIDENCE_MAX
+            agent["evidence"],
+            f"{where}.evidence",
+            most=EVIDENCE_KEPT,
+            longest=EVIDENCE_MAX,
         )
     if "env_names" in agent:
         problems += _texts_problems(
@@ -695,6 +867,10 @@ def _agent_problems(agent: Any, where: str) -> list[str]:
             longest=128,
             pattern=_ENV_NAME_PATTERN,
         )
+    if "env_names_truncated" in agent and not isinstance(
+        agent["env_names_truncated"], bool
+    ):
+        problems.append(f"{where}.env_names_truncated.type")
     if "required_env_names" in agent:
         problems += _texts_problems(
             agent["required_env_names"],
@@ -717,15 +893,140 @@ def _agent_problems(agent: Any, where: str) -> list[str]:
         problems += _choice_problems(
             agent["instrumentation"], f"{where}.instrumentation", _INSTRUMENTATIONS
         )
+    if "code_project" in agent and agent["code_project"] is not None:
+        problems += _text_problems(
+            agent["code_project"], f"{where}.code_project", longest=200
+        )
     if "entry_options" in agent:
         problems += _entry_options_problems(agent, where)
     if "estimates" in agent:
         estimates = agent["estimates"]
-        problems += _keys_problems(estimates, f"{where}.estimates", _ESTIMATE_KEYS)
+        problems += _keys_problems(
+            estimates,
+            f"{where}.estimates",
+            _ESTIMATE_KEYS,
+            optional=_OPTIONAL_ESTIMATE_KEYS,
+        )
         if isinstance(estimates, dict):
             for key in _ESTIMATE_KEYS:
                 if key in estimates:
-                    problems += _count_problems(estimates[key], f"{where}.estimates.{key}")
+                    problems += _count_problems(
+                        estimates[key], f"{where}.estimates.{key}"
+                    )
+            if "tools_counted" in estimates:
+                counted = estimates["tools_counted"]
+                if counted is not None and not isinstance(counted, bool):
+                    problems.append(f"{where}.estimates.tools_counted.type")
+    if "tools" in agent:
+        problems += _tools_problems(agent["tools"], f"{where}.tools")
+    if "tool_names" in agent:
+        problems += _texts_problems(
+            agent["tool_names"], f"{where}.tool_names", most=200, longest=128
+        )
+    if "prompt" in agent:
+        if not isinstance(agent["prompt"], (dict, str)):
+            problems.append(f"{where}.prompt.type")
+        else:
+            problems += _unsafe_text_problems(agent["prompt"], f"{where}.prompt")
+    if "run_mode" in agent:
+        if not isinstance(agent["run_mode"], (dict, str)):
+            problems.append(f"{where}.run_mode.type")
+        else:
+            problems += _unsafe_text_problems(agent["run_mode"], f"{where}.run_mode")
+    if "install_command" in agent:
+        problems += _text_problems(
+            agent["install_command"],
+            f"{where}.install_command",
+            longest=512,
+            nullable=True,
+            blank=True,
+        )
+    if "start_command" in agent:
+        problems += _text_problems(
+            agent["start_command"],
+            f"{where}.start_command",
+            longest=512,
+            nullable=True,
+            blank=True,
+        )
+    if "framework_version" in agent:
+        problems += _text_problems(
+            agent["framework_version"],
+            f"{where}.framework_version",
+            longest=64,
+            nullable=True,
+        )
+    if "secondary_frameworks" in agent:
+        problems += _texts_problems(
+            agent["secondary_frameworks"],
+            f"{where}.secondary_frameworks",
+            most=20,
+            longest=64,
+        )
+    return problems
+
+
+def _unsafe_text_problems(value: Any, where: str, *, depth: int = 0) -> list[str]:
+    if depth > 6:
+        return []
+    if isinstance(value, str):
+        problems: list[str] = []
+        if "\x00" in value:
+            problems.append(f"{where}.null_byte")
+        if any(0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+            problems.append(f"{where}.surrogate")
+        return problems
+    if isinstance(value, dict):
+        problems = []
+        for k, v in value.items():
+            if isinstance(k, str):
+                problems += _unsafe_text_problems(k, where, depth=depth + 1)
+                problems += _unsafe_text_problems(v, f"{where}.{k}", depth=depth + 1)
+        return problems
+    if isinstance(value, list):
+        problems = []
+        for index, item in enumerate(value):
+            problems += _unsafe_text_problems(
+                item, f"{where}[{index}]", depth=depth + 1
+            )
+        return problems
+    return []
+
+
+def _tools_problems(tools: Any, where: str) -> list[str]:
+    if not isinstance(tools, list):
+        return [f"{where}.not_a_list"]
+    problems = [f"{where}.too_many"] if len(tools) > MAX_TOOLS_KEPT else []
+    for index, item in enumerate(tools):
+        at = f"{where}[{index}]"
+        if not isinstance(item, dict):
+            problems.append(f"{at}.not_an_object")
+            continue
+        if "name" in item:
+            problems += _text_problems(item["name"], f"{at}.name", longest=128)
+        else:
+            problems.append(f"{at}.name.missing")
+        if "file" in item:
+            problems += _text_problems(
+                item["file"], f"{at}.file", longest=512, nullable=True, blank=True
+            )
+        if "kind" in item:
+            problems += _text_problems(
+                item["kind"], f"{at}.kind", longest=64, nullable=True, blank=True
+            )
+        if "description" in item:
+            problems += _text_problems(
+                item["description"],
+                f"{at}.description",
+                longest=512,
+                nullable=True,
+                blank=True,
+            )
+        if "line" in item and item["line"] is not None:
+            problems += _count_problems(item["line"], f"{at}.line")
+        for key, val in item.items():
+            if key not in ("name", "file", "kind", "description", "line"):
+                problems += _unsafe_text_problems(val, f"{at}.{key}")
     return problems
 
 
@@ -739,11 +1040,15 @@ def _choices_problems(agent: dict[str, Any], where: str) -> list[str]:
     required = agent.get("required_env_names") or []
     for index, choice in enumerate(choices):
         at = f"{where}[{index}]"
-        found = _texts_problems(choice, at, most=20, longest=128, pattern=_ENV_NAME_PATTERN)
+        found = _texts_problems(
+            choice, at, most=20, longest=128, pattern=_ENV_NAME_PATTERN
+        )
         if not found and len(choice) < 2:
             found.append(f"{at}.too_few")
-        if not found and isinstance(env_names, list) and any(
-            name not in env_names for name in choice
+        if (
+            not found
+            and isinstance(env_names, list)
+            and any(name not in env_names for name in choice)
         ):
             found.append(f"{at}.not_in_env_names")
         if not found and isinstance(required, list) and set(choice) & set(required):
@@ -789,7 +1094,9 @@ def _error_problems(error: Any) -> list[str]:
     if not isinstance(error, dict):
         return problems
     if "code" in error:
-        problems += _text_problems(error["code"], "error.code", longest=64, pattern=_CODE_PATTERN)
+        problems += _text_problems(
+            error["code"], "error.code", longest=64, pattern=_CODE_PATTERN
+        )
     if "message" in error:
         problems += _text_problems(error["message"], "error.message", longest=2000)
     return problems
@@ -849,19 +1156,20 @@ def write_agents_json(output: Path, body: bytes) -> Path:
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     path = output / AGENTS_FILE
-    temporary = tempfile.NamedTemporaryFile(
+    with tempfile.NamedTemporaryFile(
         "wb", dir=output, prefix=".agents-", suffix=".tmp", delete=False
-    )
+    ) as temporary:
+        temp_name = temporary.name
     try:
-        with temporary:
-            temporary.write(body)
-            temporary.flush()
-            os.fsync(temporary.fileno())
-        os.chmod(temporary.name, 0o644)
-        os.replace(temporary.name, path)
+        with open(temp_name, "wb") as handle:
+            handle.write(body)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_name, 0o644)
+        os.replace(temp_name, path)
     except BaseException:
         try:
-            os.unlink(temporary.name)
+            os.unlink(temp_name)
         except OSError:
             pass
         raise

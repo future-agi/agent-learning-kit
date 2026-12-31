@@ -17,6 +17,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+from ..provider_import import _prompt_texts
 from ..releases import BindingMode
 from .errors import AdaptationFailure
 from .workbench import Workbench
@@ -106,10 +107,11 @@ async def _complete(messages: list[dict[str, str]]) -> str:
     from ..config import chosen_model, refuse_a_model_we_cannot_afford
     from ..session import record_turn
 
-    configured = agentcc.gateway()
+    configured = agentcc.authoring_gateway()
     if configured is None:
         raise AdaptationFailure(
-            "adaptation_model_unavailable", "AGENTCC_API_KEY is not set"
+            "adaptation_model_unavailable",
+            "No gateway key is set (ALK_AUTHORING_GATEWAY_API_KEY or AGENTCC_API_KEY)",
         )
     model = chosen_model()
     refuse_a_model_we_cannot_afford(model)
@@ -181,7 +183,11 @@ def _quoted(workbench: Workbench, items: Any) -> list[dict[str, str]]:
     dropped rather than failing the run."""
     rules = {rule.id for rule in workbench.policy.rules}
     target = workbench.profile.target
-    said = _normal(" ".join(_strings([target.get(key) for key in _INSTRUCTIONS])))
+    texts = _strings([target.get(key) for key in _INSTRUCTIONS])
+    if target.get("provider") == "vapi":
+        texts.extend(_strings(_prompt_texts(target)))
+    # A quote belongs to one instruction, not the end of one message and the start of another.
+    said = "\n".join(_normal(text) for text in texts)
     kept: list[dict[str, str]] = []
     for item in items if isinstance(items, list) else []:
         if not isinstance(item, Mapping):
@@ -200,9 +206,15 @@ async def adapt(workbench: Workbench) -> None:
     if workbench.mode is not BindingMode.TOOL_ROUTED:
         try:
             answer = await _ask(_conflicts_prompt(workbench))
-        except AdaptationFailure:
-            answer = {}
-        workbench.report_conflicts(_quoted(workbench, answer.get("conflicts")))
+        except AdaptationFailure as exc:
+            if workbench.mode is BindingMode.CANONICAL:
+                return workbench.fail(exc.code, exc.message)
+            workbench.alignment.update(
+                conflicts_checked=False, conflicts_check_error=exc.code
+            )
+            workbench.report_conflicts([])
+        else:
+            workbench.report_conflicts(_quoted(workbench, answer.get("conflicts")))
         return await _finish(workbench)
     if workbench.pairing is None:
         raise AdaptationFailure(

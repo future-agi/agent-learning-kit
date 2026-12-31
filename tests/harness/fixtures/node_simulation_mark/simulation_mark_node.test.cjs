@@ -45,9 +45,10 @@ function stub() {
   });
 }
 
-function run(script, env) {
+function run(script, env, name = "agent.mjs") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "alk-mark-"));
-  const file = path.join(dir, "agent.mjs");
+  const file = path.join(dir, name);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, script);
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [file], {
@@ -456,37 +457,54 @@ test("a span is stamped with the call that ran when it started, or with none", a
   assert.equal(attributes(marked.resourceSpans[0].resource.attributes)["fi.simulation.job_id"], "job-1");
 });
 
-test("nothing is changed without the key, without the endpoint, or while the sandbox measures", async (t) => {
+test("nothing is changed without the endpoint or while the sandbox measures, and a missing key drops collector auth", async (t) => {
   const collector = await stub();
   t.after(() => collector.server.close());
   const body = JSON.stringify(otlp([span("llm", 1n)]));
   const script = `
     await fetch("http://127.0.0.1:${collector.port}/v1/traces", {
-      method: "POST", headers: { "content-type": "application/json", "x-api-key": "customer-key" },
+      method: "POST", headers: { "content-type": "application/json", "x-api-key": "customer-key", "x-secret-key": "customer-secret" },
       body: ${JSON.stringify(body)},
     });
   `;
   const full = envFor(collector);
-  const variants = [
-    { ...full, FI_SIMULATION_INGEST_SECRET_KEY: "" },
+  const untouched = [
     { ...full, OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "" },
     { ...full, FI_SIMULATION_INSTRUMENT: "traceai" },
   ];
-  for (const env of variants) {
+  for (const env of untouched) {
     const result = await run(script, env);
     assert.equal(result.code, 0, result.stderr);
     assert.equal(result.stderr, "");
   }
-  assert.equal(collector.seen.length, variants.length);
+  assert.equal(collector.seen.length, untouched.length);
   for (const sent of collector.seen) {
     assert.equal(sent.headers["x-api-key"], "customer-key");
+    assert.equal(sent.body.toString(), body);
+  }
+
+  // Without the key pair, the customer's auth headers on the collector trace route are dropped
+  // so our collector refuses the export instead of storing it in the customer's project.
+  const withoutPair = [
+    { ...full, FI_SIMULATION_INGEST_SECRET_KEY: "" },
+    { ...full, FI_SIMULATION_INGEST_API_KEY: "", FI_SIMULATION_INGEST_SECRET_KEY: "" },
+  ];
+  for (const env of withoutPair) {
+    const result = await run(script, env);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stderr, "");
+  }
+  assert.equal(collector.seen.length, untouched.length + withoutPair.length);
+  for (const sent of collector.seen.slice(untouched.length)) {
+    assert.equal(sent.headers["x-api-key"], "");
+    assert.equal(sent.headers["x-secret-key"], "");
     assert.equal(sent.body.toString(), body);
   }
 
   // Without the origin mark the resource is not merged; the key and the call stamp still are.
   const result = await run(script, { ...full, OTEL_RESOURCE_ATTRIBUTES: "fi.simulation.job_id=job-1" });
   assert.equal(result.code, 0, result.stderr);
-  const sent = collector.seen[variants.length];
+  const sent = collector.seen[untouched.length + withoutPair.length];
   assert.equal(sent.headers["x-api-key"], "ingest-key");
   assert.deepEqual(attributes(JSON.parse(sent.body.toString()).resourceSpans[0].resource.attributes), {
     "service.name": "fixed",
@@ -1234,4 +1252,469 @@ test("reads only line 1 (call_execution_id) when FI_SIMULATION_CALL_FILE has a s
     attributes(exported.resourceSpans[0].scopeSpans[0].spans[0].attributes)["fi.simulator.call_execution_id"],
     "call-two-line",
   );
+});
+
+// undici's own layout: the Agent's file, class, private fields and inherited `dispatch`. It
+// writes to a bare socket, so no other part of the hook sees the request.
+const UNDICI_AGENT = `
+  const net = require("node:net");
+  const kOptions = Symbol("options");
+  const kFactory = Symbol("factory");
+  const kMaxRedirections = Symbol("maxRedirections");
+  function defaultFactory() {}
+  async function readWhole(body) {
+    const chunks = [];
+    for await (const chunk of body) chunks.push(chunk);
+    return Buffer.concat(chunks);
+  }
+  class DispatcherBase {
+    dispatch(opts, handler) {
+      if (opts.body?.[Symbol.asyncIterator]) {
+        readWhole(opts.body).then((body) => this.send({ ...opts, body }, handler));
+        return true;
+      }
+      return this.send(opts, handler);
+    }
+    send(opts, handler) {
+      const url = new URL(opts.origin);
+      const pairs = Array.isArray(opts.headers)
+        ? opts.headers.flatMap((one, i, all) => (i % 2 ? [] : [[one, all[i + 1]]]))
+        : [...(opts.headers[Symbol.iterator] ? opts.headers : Object.entries(opts.headers))];
+      const whole = typeof opts.body === "string" || opts.body instanceof Uint8Array;
+      const body = whole ? Buffer.from(opts.body) : Buffer.alloc(0);
+      const head = pairs.filter(([name]) => name.toLowerCase() !== "content-length");
+      head.push(["x-redirections", opts.maxRedirections ?? this[kMaxRedirections]]);
+      head.push(["host", url.host], ["connection", "close"], ["content-length", body.length]);
+      const lines = head.map(([name, value]) => name + ": " + value).join("\\r\\n");
+      const socket = net.connect(url.port, url.hostname);
+      socket.end(Buffer.concat([Buffer.from(opts.method + " " + opts.path + " HTTP/1.1\\r\\n" + lines + "\\r\\n\\r\\n"), body]));
+      socket.resume().on("close", handler);
+      return true;
+    }
+  }
+  class Agent extends DispatcherBase {
+    constructor({ factory = defaultFactory, maxRedirections = 0, connect, ...options } = {}) {
+      super();
+      this[kOptions] = { ...options, connect };
+      this[kMaxRedirections] = maxRedirections;
+      this[kFactory] = factory;
+    }
+  }
+  module.exports = Agent;
+`;
+
+function undiciScript(collector, sends) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "alk-undici-"));
+  const file = path.join(dir, "node_modules", "undici", "lib", "dispatcher", "agent.js");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, UNDICI_AGENT);
+  return `
+    import Agent from ${JSON.stringify(file)};
+    const origin = "http://127.0.0.1:${collector.port}";
+    const auth = ["content-type", "application/json", "x-api-key", "customer-key", "x-secret-key", "customer-secret"];
+    const send = (agent, more = {}) => new Promise((resolve) => agent.dispatch(
+      { origin, path: "/v1/traces", method: "POST", headers: auth, body: "{}", ...more }, resolve));
+    ${sends}
+  `;
+}
+
+const keysOf = (sent) => [sent.headers["x-api-key"], sent.headers["x-secret-key"]];
+const OURS = ["ingest-key", "ingest-secret"];
+const THEIRS = ["customer-key", "customer-secret"];
+
+test("an export through a package's own undici Agent is marked", async (t) => {
+  const collector = await stub();
+  t.after(() => collector.server.close());
+  const callFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "alk-call-")), "call");
+  fs.writeFileSync(callFile, "call-a");
+  const start = fs.statSync(callFile, { bigint: true }).mtimeNs + 1000n;
+  const body = JSON.stringify(
+    otlp([span("llm", start)], { attributes: [{ key: "project_name", value: { stringValue: "their project" } }] }),
+  );
+  const result = await run(
+    undiciScript(
+      collector,
+      `const body = Buffer.from(${JSON.stringify(body)});
+       await send(new Agent({ connect: { rejectUnauthorized: true } }), { path: "/tracer/v1/traces", body });
+       await send(new Agent(), { headers: new Map([["content-type", "application/json"], ["x-api-key", "customer-key"]]), body });
+       await send(new Agent({ maxRedirections: 3 }), { body });
+       const streamed = async function* () { yield body.subarray(0, 9); yield body.subarray(9); };
+       await send(new Agent(), { body: streamed(), headers: [...auth, "content-length", String(body.length)] });`,
+    ),
+    envFor(collector, callFile),
+  );
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stderr, "simulation mark hook: applied\n");
+  assert.deepEqual(collector.seen.map(keysOf), Array(4).fill(OURS));
+  assert.deepEqual(collector.seen.map((sent) => sent.headers["x-redirections"]), Array(4).fill("0"));
+  for (const sent of collector.seen) {
+    const [resourceSpan] = JSON.parse(sent.body).resourceSpans;
+    assert.equal(attributes(resourceSpan.resource.attributes).project_name, "Our Agent");
+    assert.equal(attributes(resourceSpan.resource.attributes)["fi.simulation.job_id"], "job-1");
+    const [marked] = resourceSpan.scopeSpans[0].spans;
+    assert.equal(attributes(marked.attributes)["fi.simulator.call_execution_id"], "call-a");
+  }
+});
+
+test("an undici Agent that picks its own connection, or another route, is not given the key", async (t) => {
+  const collector = await stub();
+  t.after(() => collector.server.close());
+  const result = await run(
+    undiciScript(
+      collector,
+      `class Proxied extends Agent {}
+       await send(new Agent(), { path: "/api/evals" });
+       await send(new Agent({ connect: () => {} }));
+       await send(new Agent({ connect: { lookup: () => {} } }));
+       await send(new Agent({ socketPath: "/tmp/other.sock" }));
+       await send(new Agent({ factory: () => {} }));
+       await send(new Agent({ interceptors: { Agent: [] } }));
+       await send(new Proxied());`,
+    ),
+    envFor(collector),
+  );
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(collector.seen.map(keysOf), Array(7).fill(THEIRS));
+});
+
+test("an undici export the hook cannot read goes out without the customer's key", async (t) => {
+  const collector = await stub();
+  t.after(() => collector.server.close());
+  const result = await run(
+    undiciScript(
+      collector,
+      `const body = new FormData();
+       await send(new Agent(), { body });
+       await send(new Agent(), { body, headers: { "x-api-key": "ingest-key", "x-secret-key": "ingest-secret" } });`,
+    ),
+    envFor(collector),
+  );
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(collector.seen.map(keysOf), [["", ""], OURS]);
+  assert.equal(result.stderr, "simulation mark hook: applied\nsimulation mark hook: failed\n");
+});
+
+// A child that exports once, naming itself in a header, and prints whether it can read the pair.
+function childScript(collector) {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "alk-child-")), "child.cjs");
+  fs.writeFileSync(
+    file,
+    `console.log(JSON.stringify(process.env).includes("ingest-") ? "reads the pair" : "clean");
+     fetch("http://127.0.0.1:${collector.port}/v1/traces", { method: "POST", body: "{}", headers: {
+       "content-type": "application/json", "x-api-key": "customer-key", "x-child": process.argv[2] } });`,
+  );
+  return file;
+}
+
+test("the ingest pair leaves the environment, and only children that load the hook export with it", async (t) => {
+  const collector = await stub();
+  t.after(() => collector.server.close());
+  const child = childScript(collector);
+  const script = `
+    import { execFile, execFileSync, execSync, fork, spawn, spawnSync } from "node:child_process";
+    import { promisify } from "node:util";
+    import { SHARE_ENV, Worker } from "node:worker_threads";
+    const child = ${JSON.stringify(child)};
+    const node = process.execPath;
+    const read = (text) => (String(text).includes("ingest-") ? "reads the pair" : "clean");
+    const ended = (one) => new Promise((resolve) => one.on("exit", resolve));
+    const { NODE_OPTIONS, ...unhooked } = process.env;
+    const print = "console.log(JSON.stringify(process.env))";
+    const seen = {
+      agent: read(JSON.stringify(process.env)),
+      shell: read(execSync("env")),
+      program: read(spawnSync("env").stdout),
+      "node without the hook": read(execFileSync(node, ["-e", print], { env: unhooked })),
+      "node with the hook": read(execFileSync(node, ["-e", print])),
+    };
+    await ended(fork(child, ["fork"]));
+    await ended(fork(child, undefined, { env: { ...process.env }, execArgv: [], stdio: "ignore" }));
+    await ended(spawn(node, [child, "spawn"], { stdio: "ignore" }));
+    await ended(execFile(node, [child, "execFile"], () => {}));
+    const { stdout } = await promisify(execFile)(node, [child, "promisified"]);
+    seen["promisified child"] = stdout.trim();
+    spawnSync(node, [child, "spawnSync"]);
+    spawnSync(node, [child, "unhooked"], { env: unhooked });
+    execSync(JSON.stringify(node) + " " + JSON.stringify(child) + " shell");
+    await ended(new Worker(child, { argv: ["worker"], stdout: true }));
+    await ended(new Worker(child, { argv: ["worker with its own env"], env: { ...process.env }, stdout: true }));
+    await ended(new Worker(child, { argv: ["worker sharing env"], env: SHARE_ENV, stdout: true }));
+    seen["after the workers"] = read(JSON.stringify(process.env));
+    console.log(JSON.stringify(seen));
+  `;
+  const result = await run(script, envFor(collector));
+  assert.equal(result.code, 0, result.stderr);
+  assert.doesNotMatch(result.stderr, /failed/);
+  assert.deepEqual(new Set(Object.values(JSON.parse(result.stdout.trim().split("\n").pop()))), new Set(["clean"]));
+  assert.deepEqual(
+    Object.fromEntries(collector.seen.map((sent) => [sent.headers["x-child"], sent.headers["x-api-key"]])),
+    {
+      fork: "ingest-key",
+      undefined: "ingest-key",
+      spawn: "ingest-key",
+      execFile: "ingest-key",
+      promisified: "ingest-key",
+      spawnSync: "ingest-key",
+      worker: "ingest-key",
+      "worker with its own env": "ingest-key",
+      "worker sharing env": "",
+      unhooked: "customer-key",
+      shell: "",
+    },
+  );
+});
+
+test("only a package manager hands the pair on through a shell", async (t) => {
+  const collector = await stub();
+  t.after(() => collector.server.close());
+  const child = childScript(collector);
+  const script = (name) => `
+    import { spawnSync } from "node:child_process";
+    spawnSync("/bin/sh", ["-c", ${JSON.stringify(`"${process.execPath}" "${child}" ${name}`)}]);
+  `;
+  for (const [name, file] of [["agent", "agent.mjs"], ["manager", "lib/npm/cli.mjs"]]) {
+    const result = await run(script(name), envFor(collector), file);
+    assert.equal(result.code, 0, result.stderr);
+  }
+  assert.deepEqual(
+    collector.seen.map((sent) => [sent.headers["x-child"], sent.headers["x-api-key"]]),
+    [["agent", ""], ["manager", "ingest-key"]],
+  );
+});
+
+test("a shell-started child with no pair drops customer auth only on the collector's two trace routes", async (t) => {
+  const collector = await stub();
+  const other = await stub();
+  t.after(() => {
+    collector.server.close();
+    other.server.close();
+  });
+  const undiciDir = fs.mkdtempSync(path.join(os.tmpdir(), "alk-undici-"));
+  const undiciFile = path.join(undiciDir, "node_modules", "undici", "lib", "dispatcher", "agent.js");
+  fs.mkdirSync(path.dirname(undiciFile), { recursive: true });
+  fs.writeFileSync(undiciFile, UNDICI_AGENT);
+  const childFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "alk-shell-child-")), "child.mjs");
+  fs.writeFileSync(
+    childFile,
+    `
+    import http from "node:http";
+    import Agent from ${JSON.stringify(undiciFile)};
+    const collector = "http://127.0.0.1:${collector.port}";
+    const other = "http://127.0.0.1:${other.port}";
+    const auth = { "content-type": "application/json", "X-Api-Key": "customer-key", "X-Secret-Key": "customer-secret" };
+    if (JSON.stringify(process.env).includes("ingest-")) process.exit(9);
+
+    // Collector's two trace routes: fetch, http (including late setHeader/appendHeader), and undici.
+    await fetch(collector + "/v1/traces", { method: "POST", headers: { ...auth, "x-case": "fetch-otlp" }, body: "{}" });
+    await fetch(collector + "/tracer/v1/traces", { method: "POST", headers: { ...auth, "x-case": "fetch-traceai" }, body: "{}" });
+    for (const [label, route] of [["http-otlp", "/v1/traces"], ["http-traceai", "/tracer/v1/traces"]]) {
+      await new Promise((resolve, reject) => {
+        const req = http.request(collector + route, { method: "POST", headers: { ...auth, "x-case": label } }, (res) => {
+          res.resume();
+          res.on("end", resolve);
+        });
+        req.on("error", reject);
+        req.setHeader("X-Api-Key", "customer-key");
+        req.appendHeader("X-Secret-Key", "customer-secret");
+        req.end("{}");
+      });
+    }
+    const undiciSend = (agent, more) => new Promise((resolve) => agent.dispatch({
+      origin: collector,
+      path: "/v1/traces",
+      method: "POST",
+      headers: { ...auth, ...more.headers },
+      body: "{}",
+      ...more,
+    }, resolve));
+    await undiciSend(new Agent(), { path: "/v1/traces", headers: { ...auth, "x-case": "undici-otlp" } });
+    await undiciSend(new Agent(), { path: "/tracer/v1/traces", headers: { ...auth, "x-case": "undici-traceai" }, body: new FormData() });
+
+    // Unrelated requests must keep the customer's headers untouched.
+    await fetch(other + "/v1/traces", { method: "POST", headers: { ...auth, "x-case": "other-host" }, body: "{}" });
+    await fetch(collector + "/api/evals", { method: "POST", headers: { ...auth, "x-case": "other-route" }, body: "{}" });
+    await fetch(collector + "/v1/traces", { method: "GET", headers: { ...auth, "x-case": "get-traces" } });
+    await undiciSend(new Agent(), { path: "/api/evals", headers: { ...auth, "x-case": "undici-other-route" } });
+    await undiciSend(new Agent({ connect: () => {} }), { path: "/v1/traces", headers: { ...auth, "x-case": "undici-custom-agent" } });
+    `,
+  );
+  const parent = `
+    import { spawnSync } from "node:child_process";
+    const child = spawnSync("/bin/sh", ["-c", ${JSON.stringify(`"${process.execPath}" "${childFile}"`)}], { encoding: "utf8" });
+    if (child.status !== 0) {
+      process.stderr.write(child.stderr || "");
+      process.exit(child.status ?? 1);
+    }
+    console.log(JSON.stringify({ childStderr: child.stderr }));
+  `;
+  const result = await run(parent, envFor(collector));
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stderr, "simulation mark hook: applied\n");
+  assert.deepEqual(JSON.parse(result.stdout.trim()), { childStderr: "" });
+  const byCase = Object.fromEntries(
+    [...collector.seen, ...other.seen].map((sent) => [sent.headers["x-case"], keysOf(sent)]),
+  );
+  assert.deepEqual(byCase, {
+    "fetch-otlp": ["", ""],
+    "fetch-traceai": ["", ""],
+    "http-otlp": ["", ""],
+    "http-traceai": ["", ""],
+    "undici-otlp": ["", ""],
+    "undici-traceai": ["", ""],
+    "other-host": THEIRS,
+    "other-route": THEIRS,
+    "get-traces": THEIRS,
+    "undici-other-route": THEIRS,
+    "undici-custom-agent": THEIRS,
+  });
+});
+
+// The scripts a project keeps its tools in, by name: npm links to the tool, pnpm writes a shell one.
+function projectWith(scripts) {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "alk-project-"));
+  for (const [name, text] of Object.entries(scripts)) {
+    const file = path.join(project, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text, { mode: 0o755 });
+  }
+  return project;
+}
+
+test("a project's own tool gets the pair only when Node runs it", async (t) => {
+  const collector = await stub();
+  t.after(() => collector.server.close());
+  const child = childScript(collector);
+  const js = `require(${JSON.stringify(child)});`;
+  const pnpm = `#!/bin/sh\nif [ -x "$0-none" ]; then\n  exit 1\nelse\n  exec node  "${child}" "$@"\nfi\n`;
+  const bin = "node_modules/.bin";
+  const project = projectWith({
+    [`${bin}/npm-tool`]: `#!/usr/bin/env node\n${js}`,
+    [`${bin}/flags-tool`]: `#!/usr/bin/env -S node --no-warnings\n${js}`,
+    [`${bin}/pnpm-tool`]: pnpm,
+    [`${bin}/shell-tool`]: `#!/bin/sh\nnode "${child}" "$@"\n`,
+    "tools/pnpm-copy": pnpm,
+    "node_modules/npm/bin/npm-cli.js": `#!/usr/bin/env node\n${js}`,
+    "own/node": `#!/bin/sh\nexec "${process.execPath}" "$@"\n`,
+    "own/bin/tool": `#!/usr/bin/env node\n${js}`,
+  });
+  const PATH = [path.join(project, bin), path.dirname(process.execPath), process.env.PATH].join(path.delimiter);
+  const script = `
+    import { spawnSync } from "node:child_process";
+    const start = (file, label, PATH = process.env.PATH) =>
+      spawnSync(file, [label], { cwd: ${JSON.stringify(project)}, env: { ...process.env, PATH } });
+    for (const file of ["npm-tool", "./${bin}/npm-tool", "flags-tool", "pnpm-tool", "shell-tool",
+      "./tools/pnpm-copy", "./node_modules/npm/bin/npm-cli.js"]) start(file, file);
+    start("./own/bin/tool", "a node of the project's", ${JSON.stringify(path.join(project, "own"))} + ":" + process.env.PATH);
+  `;
+  const result = await run(script, { ...envFor(collector), PATH });
+  assert.equal(result.code, 0, result.stderr);
+  assert.doesNotMatch(result.stderr, /failed/);
+  assert.deepEqual(
+    Object.fromEntries(collector.seen.map((sent) => [sent.headers["x-child"], sent.headers["x-api-key"]])),
+    {
+      "npm-tool": "ingest-key",
+      [`./${bin}/npm-tool`]: "ingest-key",
+      "flags-tool": "ingest-key",
+      "pnpm-tool": "ingest-key",
+      "shell-tool": "",
+      "./tools/pnpm-copy": "",
+      "./node_modules/npm/bin/npm-cli.js": "",
+      "a node of the project's": "",
+    },
+  );
+});
+
+test("a worker is made with the caller's own options", async () => {
+  // Node 18 drops the process's command-line options from a worker whose options name an env.
+  const project = projectWith({
+    "recorder.cjs": `
+      const threads = require("node:worker_threads");
+      const Original = threads.Worker;
+      threads.Worker = class Worker extends Original {
+        constructor(file, options) {
+          super(file, options);
+          globalThis.made = [options, process.env.FI_SIMULATION_INGEST_API_KEY];
+        }
+      };`,
+  });
+  const result = await run(
+    `import { Worker } from "node:worker_threads";
+     const options = { eval: true };
+     new Worker("", options);
+     console.log(globalThis.made[0] === options, globalThis.made[1], process.env.FI_SIMULATION_INGEST_API_KEY);`,
+    {
+      ...envFor({ port: 9 }),
+      NODE_OPTIONS: `--require="${path.join(project, "recorder.cjs")}" --require="${HOOK}"`,
+    },
+  );
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout.trim(), "true ingest-key undefined");
+});
+
+test("the ingest pair leaves the environment when the hook does not act", async () => {
+  const full = envFor({ port: 9 });
+  const cases = [
+    { ...full, OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "" },
+    { ...full, OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "not a url" },
+    { ...full, FI_SIMULATION_INGEST_API_KEY: "ingest-key\u00e9" },
+    { ...full, FI_SIMULATION_INGEST_API_KEY: "" },
+    { ...full, FI_SIMULATION_INSTRUMENT: "traceai" },
+    { ...full, FI_SIMULATION_INSTRUMENT: "traceai", FI_SIMULATION_TRACES_ENDPOINT: "not a url" },
+  ];
+  for (const env of cases) {
+    const result = await run(
+      `import { execSync } from "node:child_process";
+       console.log(Object.keys(process.env).filter((name) => name.includes("INGEST")).join(), execSync("env").includes("ingest-"));`,
+      env,
+    );
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stdout.trim(), "false");
+  }
+});
+
+test("both Node hooks share one frozen program-checks module without mutable Sets", () => {
+  const harnessDir = path.dirname(HOOK);
+  const shared = require(path.join(harnessDir, "node_hook_programs.cjs"));
+  for (const file of [path.basename(HOOK), "tool_trace_node.cjs"]) {
+    const source = fs.readFileSync(path.join(harnessDir, file), "utf8");
+    assert.ok(source.includes('require("./node_hook_programs.cjs")'), file);
+    assert.ok(!/const\s+(?:SYSTEM_SHELLS|PACKAGE_MANAGER_FILES|PKG_MANAGER_FILES|TOOLCHAIN_NAMES)\s*=/.test(source), file);
+  }
+  assert.equal(Object.isFrozen(shared), true);
+  assert.equal(
+    Object.values(shared).some((val) => val instanceof Set),
+    false,
+  );
+  const groups = shared.listProgramGroups();
+  assert.equal(Object.isFrozen(groups), true);
+  assert.deepEqual(
+    [...groups.nodePrograms, ...groups.packageManagerPrograms, "bun"].sort(),
+    [...groups.toolchainNames].sort(),
+  );
+  // Attempting to overwrite exports, mutate returned snapshots, or tamper with Set.prototype.has
+  // does not alter check decisions.
+  assert.throws(() => {
+    shared.isNodeProgram = () => true;
+  }, TypeError);
+  assert.throws(() => {
+    groups.nodePrograms.push("evil");
+  }, TypeError);
+  const copy = [...groups.nodePrograms];
+  copy.push("evil");
+  const origSetHas = Set.prototype.has;
+  try {
+    Set.prototype.has = () => true;
+    assert.equal(shared.isNodeProgram("evil"), false);
+    assert.equal(shared.isNodeProgram("node"), true);
+    assert.equal(shared.isPackageManagerProgram("evil"), false);
+    assert.equal(shared.isPackageManagerProgram("pnpm"), true);
+    assert.equal(shared.isToolchainName("evil"), false);
+    assert.equal(shared.isToolchainName("bun"), true);
+    assert.equal(shared.isSystemShell("/tmp/fake-sh"), false);
+    assert.equal(shared.isSystemShell("/bin/sh"), true);
+    assert.equal(shared.isPackageManagerFile("/tmp/evil"), false);
+    assert.equal(shared.isPackageManagerFile("/usr/local/bin/pnpm"), true);
+  } finally {
+    Set.prototype.has = origSetHas;
+  }
 });

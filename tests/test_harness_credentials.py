@@ -1854,3 +1854,211 @@ def test_the_operating_system_names_are_one_list_shared_with_the_agent_scan() ->
         "PYTHONPATH",
     } <= credentials._OS_ENVIRONMENT
     assert credentials._OS_ENVIRONMENT <= credentials._NON_USER_CONFIGURATION
+
+
+def test_assess_configuration_releases_default_provider_key_when_model_setting_switches_provider(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from fi.alk.harness.contract import Runtime
+    from fi.alk.harness.credentials import assess_configuration
+    from fi.alk.harness.runtime_selection import NativeSelection
+
+    selected = NativeSelection(workdir=tmp_path, command=("python", "agent.py"))
+    runtime = Runtime(
+        execution="native",
+        command=["python", "agent.py"],
+        required_environment={"agent": ["OPENAI_API_KEY"]},
+    )
+
+    with caplog.at_level(logging.INFO, logger="fi.alk.harness.credentials"):
+        admission = assess_configuration(
+            runtime=runtime,
+            selected=selected,
+            supplied_by_process={"agent": {"ANTHROPIC_API_KEY", "COPILOTKIT_AGENT_MODEL"}},
+            model_setting="COPILOTKIT_AGENT_MODEL",
+            model_provider="openai",
+        )
+
+    assert admission.missing == []
+    assert (
+        "plan: OPENAI_API_KEY not required: COPILOTKIT_AGENT_MODEL selects the model and ANTHROPIC_API_KEY is supplied"
+        in caplog.text
+    )
+
+    # Case-insensitive and alias-aware provider matching (e.g. OpenAI, google <-> GEMINI_API_KEY).
+    admission_upper = assess_configuration(
+        runtime=runtime,
+        selected=selected,
+        supplied_by_process={"agent": {"ANTHROPIC_API_KEY", "COPILOTKIT_AGENT_MODEL"}},
+        model_setting="COPILOTKIT_AGENT_MODEL",
+        model_provider="OpenAI",
+    )
+    assert admission_upper.missing == []
+
+    gemini_runtime = Runtime(
+        execution="native",
+        command=["python", "agent.py"],
+        required_environment={"agent": ["GEMINI_API_KEY"]},
+    )
+    admission_google = assess_configuration(
+        runtime=gemini_runtime,
+        selected=selected,
+        supplied_by_process={"agent": {"ANTHROPIC_API_KEY", "AGENT_MODEL"}},
+        model_setting="AGENT_MODEL",
+        model_provider="google",
+    )
+    assert admission_google.missing == []
+
+
+def test_assess_configuration_keeps_provider_key_when_release_conditions_fail(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from fi.alk.harness.contract import Runtime
+    from fi.alk.harness.credentials import assess_configuration
+    from fi.alk.harness.runtime_selection import ComposeSelection, NativeSelection
+
+    selected = NativeSelection(workdir=tmp_path, command=("python", "agent.py"))
+    openai_runtime = Runtime(
+        execution="native",
+        command=["python", "agent.py"],
+        required_environment={"agent": ["OPENAI_API_KEY"]},
+    )
+
+    # 1. No model_setting in contract -> still missing.
+    admission = assess_configuration(
+        runtime=openai_runtime,
+        selected=selected,
+        supplied_by_process={"agent": {"ANTHROPIC_API_KEY", "COPILOTKIT_AGENT_MODEL"}},
+        model_setting="",
+        model_provider="openai",
+    )
+    assert [item.environment_name for item in admission.missing] == ["OPENAI_API_KEY"]
+
+    # 2. model_setting declared but not supplied by customer -> still missing.
+    admission = assess_configuration(
+        runtime=openai_runtime,
+        selected=selected,
+        supplied_by_process={"agent": {"ANTHROPIC_API_KEY"}},
+        model_setting="COPILOTKIT_AGENT_MODEL",
+        model_provider="openai",
+    )
+    assert [item.environment_name for item in admission.missing] == ["OPENAI_API_KEY"]
+
+    # 3. model_setting supplied but no alternative model provider key -> still missing.
+    admission = assess_configuration(
+        runtime=openai_runtime,
+        selected=selected,
+        supplied_by_process={"agent": {"COPILOTKIT_AGENT_MODEL"}},
+        model_setting="COPILOTKIT_AGENT_MODEL",
+        model_provider="openai",
+    )
+    assert [item.environment_name for item in admission.missing] == ["OPENAI_API_KEY"]
+
+    # 4. Non-model keys (OPENAI_BASE_URL, TAVILY_API_KEY) remain required.
+    mixed_runtime = Runtime(
+        execution="native",
+        command=["python", "agent.py"],
+        required_environment={
+            "agent": ["OPENAI_API_KEY", "OPENAI_BASE_URL", "TAVILY_API_KEY"]
+        },
+    )
+    admission = assess_configuration(
+        runtime=mixed_runtime,
+        selected=selected,
+        supplied_by_process={"agent": {"ANTHROPIC_API_KEY", "COPILOTKIT_AGENT_MODEL"}},
+        model_setting="COPILOTKIT_AGENT_MODEL",
+        model_provider="openai",
+    )
+    assert [item.environment_name for item in admission.missing] == [
+        "OPENAI_BASE_URL",
+        "TAVILY_API_KEY",
+    ]
+
+    # 5. Provider mismatch (contract provider does not match the missing key) -> still missing.
+    admission = assess_configuration(
+        runtime=openai_runtime,
+        selected=selected,
+        supplied_by_process={"agent": {"GEMINI_API_KEY", "COPILOTKIT_AGENT_MODEL"}},
+        model_setting="COPILOTKIT_AGENT_MODEL",
+        model_provider="anthropic",
+    )
+    assert [item.environment_name for item in admission.missing] == ["OPENAI_API_KEY"]
+
+    # 6. Process scoping: setting + key on a different process do not release worker's obligation.
+    multi_runtime = Runtime(
+        execution="native",
+        command=["python", "agent.py"],
+        required_environment={"worker": ["OPENAI_API_KEY"]},
+    )
+    admission = assess_configuration(
+        runtime=multi_runtime,
+        selected=selected,
+        supplied_by_process={
+            "agent": {"ANTHROPIC_API_KEY", "COPILOTKIT_AGENT_MODEL"},
+            "worker": set(),
+        },
+        model_setting="COPILOTKIT_AGENT_MODEL",
+        model_provider="openai",
+    )
+    assert [(item.process, item.environment_name) for item in admission.missing] == [
+        ("worker", "OPENAI_API_KEY")
+    ]
+
+    # 7. Compose ${OPENAI_API_KEY:?} stays strict, even when also listed in required_environment.
+    compose_file = tmp_path / "docker-compose.yml"
+    compose_selection = ComposeSelection(
+        compose_file=compose_file,
+        control_service="agent",
+        services={
+            "agent": {
+                "environment": {"OPENAI_API_KEY": "${OPENAI_API_KEY:?required}"}
+            }
+        },
+        document={},
+        source_files=(compose_file,),
+    )
+    compose_runtime = Runtime(
+        execution="compose",
+        compose_file="docker-compose.yml",
+        service="agent",
+        required_environment={"agent": ["OPENAI_API_KEY"]},
+    )
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="fi.alk.harness.credentials"):
+        admission = assess_configuration(
+            runtime=compose_runtime,
+            selected=compose_selection,
+            supplied_by_process={"agent": {"ANTHROPIC_API_KEY", "COPILOTKIT_AGENT_MODEL"}},
+            model_setting="COPILOTKIT_AGENT_MODEL",
+            model_provider="openai",
+        )
+    assert any(
+        item.environment_name == "OPENAI_API_KEY" and item.origin == "compose_required"
+        for item in admission.missing
+    )
+    assert "plan: OPENAI_API_KEY not required" not in caplog.text
+
+    # 8. model_setting that is itself a model provider key cannot release another provider key.
+    admission = assess_configuration(
+        runtime=openai_runtime,
+        selected=selected,
+        supplied_by_process={"agent": {"ANTHROPIC_API_KEY"}},
+        model_setting="ANTHROPIC_API_KEY",
+        model_provider="openai",
+    )
+    assert [item.environment_name for item in admission.missing] == ["OPENAI_API_KEY"]
+
+    # 9. Repo-declared model setting (not supplied by the customer) cannot trigger release.
+    admission = assess_configuration(
+        runtime=openai_runtime,
+        selected=selected,
+        supplied_by_process={"agent": {"DEFAULT_MODEL", "ANTHROPIC_API_KEY"}},
+        customer_supplied_by_process={"agent": {"ANTHROPIC_API_KEY"}},
+        model_setting="DEFAULT_MODEL",
+        model_provider="openai",
+    )
+    assert [item.environment_name for item in admission.missing] == ["OPENAI_API_KEY"]

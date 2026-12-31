@@ -578,6 +578,31 @@ def test_connect_only_phone_does_not_claim_a_customer_target_secret(
         )
 
 
+def test_remote_cua_endpoint_allows_optional_target_provider_token(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_v2 import REMOTE_CUA_PACKAGING
+
+    def mutate(body: dict[str, Any]) -> dict[str, Any]:
+        body["processes"][1]["secret_purposes"] = []
+        body["metadata"] = {"packaging": REMOTE_CUA_PACKAGING}
+        return body
+
+    manifest = _build_bundle(tmp_path, body_overrides=mutate)
+    preflight_bundle(
+        tmp_path,
+        manifest,
+        parallelism=1,
+        secret_refs={"CUA_ENDPOINT_TOKEN": "target_provider"},
+    )
+    preflight_bundle(
+        tmp_path,
+        manifest,
+        parallelism=1,
+        secret_refs={},
+    )
+
+
 def test_customer_process_cannot_claim_simulator_provider_secrets(
     tmp_path: Path,
 ) -> None:
@@ -1218,6 +1243,7 @@ _SECTION_2E_MECHANICAL_CODES = frozenset(
         "resolved_secret_forbidden",
         "capability_slug_invalid",
         "process_name_invalid",  # §0/§2b v1.8: the process-`name` pattern rule.
+        "source_process_node_version_invalid",
     }
 )
 _SECTION_2E_CODES = _SECTION_2E_CONTRACT_RULE_CODES | _SECTION_2E_MECHANICAL_CODES
@@ -1342,6 +1368,7 @@ _SECTION_2F_CODES = frozenset(
         # `environment` stage, `infrastructure` domain. Hosted images ship every engine.
         "host_engine_binary_missing",
         "policy_unsupported_sdk",
+        "policy_endpoint_missing",
     }
 )
 # `ProcessRuntimeError` also raises codes that are deliberately INTERNAL-only — each marks a

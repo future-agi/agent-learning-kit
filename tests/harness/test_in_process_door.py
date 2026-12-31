@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -621,6 +622,997 @@ def test_a_mark_from_an_earlier_seal_is_cleared_when_the_door_reaches_the_tool()
 
     contract = {"tool_entrypoints": [{"tool": "issue_refund", "mode": "import", "door_unreached": "old"}]}
     assert "door_unreached" not in with_door_unreached(contract, {})["tool_entrypoints"][0]
+
+
+def test_closure_made_tools_are_marked_door_unreached_and_not_held(tmp_path: Path):
+    """Closure-made tools classified as FACTORY_CREATED are marked DOOR_UNREACHED_FACTORY,
+    excluded from in_process_tools, and do not emit evidence_incomplete notices."""
+    from fi.alk.harness.bundle_author_v2 import (
+        DOOR_UNREACHED_FACTORY,
+        WORLD_DOOR_PROCESS,
+        door_unreached_tools,
+        factory_unreached_tools,
+        with_door_unreached,
+    )
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+    from fi.alk.harness.call_runner import evidence_notices, in_process_tools
+    from fi.alk.harness.world.runtime import Call
+
+    agent_dir = tmp_path / "agent"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "__init__.py").write_text("", encoding="utf-8")
+    (agent_dir / "graph.py").write_text(
+        "def make_db_tools(db):\n"
+        "    def describe_schema() -> str: return 'tables'\n"
+        "    def run_sql(query: str) -> str: return query\n"
+        "    return [describe_schema, run_sql]\n",
+        encoding="utf-8",
+    )
+    (agent_dir / "notes.py").write_text("def send_note(body: str) -> str: return body\n", encoding="utf-8")
+
+    entries = [
+        {"tool": "describe_schema", "mode": "import", "module": "agent.graph", "callable": "describe_schema"},
+        {"tool": "run_sql", "mode": "import", "module": "agent.graph", "callable": "run_sql"},
+        {"tool": "send_note", "mode": "import", "module": "agent.notes", "callable": "send_note"},
+    ]
+    contract_body = {
+        "runtime": {"language": "python"},
+        "tools": [{"name": e["tool"]} for e in entries],
+        "tool_entrypoints": entries,
+    }
+    factory = factory_unreached_tools(contract_body, tmp_path)
+    # With no source to read, nothing is called a factory tool.
+    assert factory_unreached_tools(contract_body, None) == []
+    agent = SourceProcess(
+        name="agent", working_directory=".", run_command=["python", "-m", "agent.server"], user=ProcessUser.SVC_AGENT
+    )
+    door = SourceProcess(
+        name=WORLD_DOOR_PROCESS, working_directory="d", run_command=["python", "server.py"], user=ProcessUser.SVC_TOOLS
+    )
+
+    found = door_unreached_tools([agent, door], "agent", entries, "python", factory=factory)
+    assert found == {"describe_schema": DOOR_UNREACHED_FACTORY, "run_sql": DOOR_UNREACHED_FACTORY}
+
+    held = in_process_tools(with_door_unreached(contract_body, found), {"world_door": object()})
+    assert held == {"send_note": {"action": "send_note"}}
+    calls = [Call(name=n, arguments={}, ok=True) for n in ("describe_schema", "run_sql", "send_note")]
+    log = [{"name": "send_note", "ok": True, "outcome": "committed", "arguments": {}}]
+    assert evidence_notices(log, calls, held) == []
+
+
+def test_factory_dotted_callable_marked_door_unreached_while_class_and_instance_stay_held(tmp_path: Path):
+    """Dotted callables whose head is an undecorated module-level def or async def with a nested
+    def/class matching the tail are marked DOOR_UNREACHED_FACTORY; decorated heads, attribute writes,
+    star imports, unknown attributes, classes, and instances stay unmarked and held by the door."""
+    from fi.alk.harness.bundle_author_v2 import (
+        DOOR_UNREACHED_FACTORY,
+        WORLD_DOOR_PROCESS,
+        door_unreached_tools,
+        factory_unreached_tools,
+        with_door_unreached,
+    )
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+    from fi.alk.harness.call_runner import in_process_tools
+
+    agent_dir = tmp_path / "agent"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "__init__.py").write_text("", encoding="utf-8")
+    (agent_dir / "ext.py").write_text(
+        "class Client:\n"
+        "    def search(self, q: str) -> str: return q\n"
+        "client_imported = Client()\n"
+        "def tool(fn): return fn\n",
+        encoding="utf-8",
+    )
+    (agent_dir / "graph.py").write_text(
+        "from agent.ext import Client, client_imported, tool\n"
+        "def make_db_tools(db):\n"
+        "    @tool\n"
+        "    def run_sql(query: str) -> str: return query\n"
+        "    def inner():\n"
+        "        def deep_sql(query: str) -> str: return query\n"
+        "        return deep_sql\n"
+        "    class NestedTool:\n"
+        "        def run(self, q: str) -> str: return q\n"
+        "    return [run_sql, inner(), NestedTool]\n"
+        "async def make_async_tools(db):\n"
+        "    async def fetch_rows(query: str) -> str: return query\n"
+        "    return [fetch_rows]\n"
+        "@tool\n"
+        "def decorated_search(q: str) -> str: return q\n"
+        "def plain_factory():\n"
+        "    return 1\n"
+        "class Alpha:\n"
+        "    def run(self, x: str) -> str: return x\n"
+        "client = Client()\n"
+        "typed_client: Client = Client()\n",
+        encoding="utf-8",
+    )
+    (agent_dir / "attr_written.py").write_text(
+        "def make():\n"
+        "    def attached(q: str) -> str: return q\n"
+        "    return [attached]\n"
+        "make.attached = lambda q: q\n",
+        encoding="utf-8",
+    )
+    (agent_dir / "star_mod.py").write_text(
+        "from agent.ext import *\n"
+        "def make():\n"
+        "    def starred(q: str) -> str: return q\n"
+        "    return [starred]\n",
+        encoding="utf-8",
+    )
+
+    entries = [
+        {"tool": "run_sql", "mode": "import", "module": "agent.graph", "callable": "make_db_tools.run_sql"},
+        {"tool": "deep_sql", "mode": "import", "module": "agent.graph", "callable": "make_db_tools.inner.deep_sql"},
+        {"tool": "nested_cls", "mode": "import", "module": "agent.graph", "callable": "make_db_tools.NestedTool"},
+        {"tool": "fetch_rows", "mode": "import", "module": "agent.graph", "callable": "make_async_tools.fetch_rows"},
+        {"tool": "decorated_invoke", "mode": "import", "module": "agent.graph", "callable": "decorated_search.invoke"},
+        {"tool": "decorated_func", "mode": "import", "module": "agent.graph", "callable": "decorated_search.func"},
+        {"tool": "unknown_attr", "mode": "import", "module": "agent.graph", "callable": "plain_factory.missing"},
+        {"tool": "attr_written", "mode": "import", "module": "agent.attr_written", "callable": "make.attached"},
+        {"tool": "star_imported", "mode": "import", "module": "agent.star_mod", "callable": "make.starred"},
+        {"tool": "alpha_run", "mode": "construct", "module": "agent.graph", "callable": "Alpha.run"},
+        {"tool": "search", "mode": "import", "module": "agent.graph", "callable": "client.search"},
+        {"tool": "typed_search", "mode": "import", "module": "agent.graph", "callable": "typed_client.search"},
+        {"tool": "imported_search", "mode": "import", "module": "agent.graph", "callable": "client_imported.search"},
+    ]
+    contract_body = {
+        "runtime": {"language": "python"},
+        "tools": [{"name": e["tool"]} for e in entries],
+        "tool_entrypoints": entries,
+    }
+    factory = factory_unreached_tools(contract_body, tmp_path)
+    assert factory == ["deep_sql", "fetch_rows", "nested_cls", "run_sql"]
+
+    agent = SourceProcess(
+        name="agent", working_directory=".", run_command=["python", "-m", "agent.server"], user=ProcessUser.SVC_AGENT
+    )
+    door = SourceProcess(
+        name=WORLD_DOOR_PROCESS, working_directory="d", run_command=["python", "server.py"], user=ProcessUser.SVC_TOOLS
+    )
+    found = door_unreached_tools([agent, door], "agent", entries, "python", factory=factory)
+    assert found == {
+        "deep_sql": DOOR_UNREACHED_FACTORY,
+        "fetch_rows": DOOR_UNREACHED_FACTORY,
+        "nested_cls": DOOR_UNREACHED_FACTORY,
+        "run_sql": DOOR_UNREACHED_FACTORY,
+    }
+
+    held = in_process_tools(with_door_unreached(contract_body, found), {"world_door": object()})
+    assert set(held) == {
+        "alpha_run",
+        "attr_written",
+        "decorated_func",
+        "decorated_invoke",
+        "imported_search",
+        "search",
+        "star_imported",
+        "typed_search",
+        "unknown_attr",
+    }
+
+
+def test_factory_dotted_tool_grades_from_trace_and_only_unmeasured_when_unrecorded(
+    monkeypatch, tmp_path: Path
+):
+    """Control-style calls on a factory-dotted tool grade as measured from trace rows
+    (clean control passes, db_error fails, never evidence_unmeasured); unmeasured is returned
+    only when neither the door nor the trace recorded the call."""
+    import json
+    from types import SimpleNamespace
+
+    from fi.alk.harness import call_runner as cr
+    from fi.alk.harness.bundle_author_v2 import (
+        WORLD_DOOR_PROCESS,
+        door_unreached_tools,
+        factory_unreached_tools,
+        with_door_unreached,
+    )
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+    from fi.alk.harness.call_runner import evidence_notices, in_process_tools
+    from fi.alk.harness.checks import run_check
+    from fi.alk.harness.terminal_verdict import UNMEASURED, Status, decide
+
+    agent_dir = tmp_path / "agent"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "__init__.py").write_text("", encoding="utf-8")
+    (agent_dir / "graph.py").write_text(
+        "def make_db_tools(db):\n"
+        "    def run_sql(query: str) -> str: return query\n"
+        "    return [run_sql]\n",
+        encoding="utf-8",
+    )
+    entries = [
+        {"tool": "run_sql", "mode": "import", "module": "agent.graph", "callable": "make_db_tools.run_sql"},
+    ]
+    contract_body = {
+        "runtime": {"language": "python"},
+        "tools": [{"name": "run_sql"}],
+        "tool_entrypoints": entries,
+    }
+    agent = SourceProcess(
+        name="agent", working_directory=".", run_command=["python", "-m", "agent.server"], user=ProcessUser.SVC_AGENT
+    )
+    door = SourceProcess(
+        name=WORLD_DOOR_PROCESS, working_directory="d", run_command=["python", "server.py"], user=ProcessUser.SVC_TOOLS
+    )
+    found = door_unreached_tools(
+        [agent, door], "agent", entries, "python", factory=factory_unreached_tools(contract_body, tmp_path)
+    )
+    held = in_process_tools(with_door_unreached(contract_body, found), {"world_door": object()})
+    assert held == {}
+
+    sealed_check = (
+        "def check(world, calls):\n"
+        '    made = [c for c in calls if c.name == "run_sql" and c.ok]\n'
+        "    if not made:\n"
+        '        return "run_sql never succeeded"\n'
+        "    return None\n"
+    )
+
+    def _trace_calls(records: list[dict], subdir: str):
+        trace_file = tmp_path / subdir / "tool_trace.jsonl"
+        trace_file.parent.mkdir(parents=True, exist_ok=True)
+        trace_file.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+        monkeypatch.setattr(cr, "_tool_trace_file", lambda _rt: trace_file)
+        monkeypatch.setattr(cr, "_hook_auth_token", lambda _rt: None)
+        monkeypatch.setattr(cr, "_trial_trace_text", lambda _rt, p: p.read_text(encoding="utf-8"))
+        calls, spans = cr._read_file_tool_calls(SimpleNamespace())
+        return calls + spans
+
+    clean_calls = _trace_calls(
+        [
+            {
+                "name": "run_sql",
+                "arguments": json.dumps({"sql": "SELECT 1"}),
+                "output": {"ok": True, "rows": [[1]]},
+                "is_error": False,
+                "at": 1.0,
+                "source": cr._SPAN_SOURCE,
+            }
+        ],
+        "clean",
+    )
+    assert evidence_notices([], clean_calls, held) == []
+    clean_outcome = run_check(sealed_check, None, clean_calls, name="ran_sql_ok")
+    assert clean_outcome.held is True
+    clean_decision = decide([SimpleNamespace(name="ran_sql_ok", held=clean_outcome.held, judged=False, reason=None)])
+    assert clean_decision.status is Status.PASSED
+    assert clean_decision.failure_code is None
+
+    err_calls = _trace_calls(
+        [
+            {
+                "name": "run_sql",
+                "arguments": json.dumps({"sql": "SELECT 1"}),
+                "output": {"ok": False, "error": 'role "analyst_ro" does not exist'},
+                "is_error": False,
+                "at": 1.0,
+                "source": cr._SPAN_SOURCE,
+            }
+        ],
+        "db_err",
+    )
+    assert evidence_notices([], err_calls, held) == []
+    err_outcome = run_check(sealed_check, None, err_calls, name="ran_sql_ok")
+    assert err_outcome.held is False
+    err_decision = decide([SimpleNamespace(name="ran_sql_ok", held=err_outcome.held, judged=False, reason=None)])
+    assert err_decision.status is Status.FAILED
+    assert err_decision.failure_code is None
+
+    # Neither door nor trace recorded any call -> unmeasured verdict.
+    empty_calls = _trace_calls([], "empty")
+    assert empty_calls == []
+    unmeasured_decision = decide(
+        [SimpleNamespace(name="ran_sql_ok", held=None, judged=False, reason=f"{UNMEASURED}: no call recorded")],
+        lacking_evidence=frozenset({"ran_sql_ok"}),
+    )
+    assert unmeasured_decision.status is Status.ERRORED
+    assert unmeasured_decision.failure_code == "evidence_unmeasured"
+
+
+@pytest.mark.parametrize(
+    ("files", "entries"),
+    [
+        pytest.param(
+            {
+                "tools.py": (
+                    "def issue_refund(order_id: str): return order_id\n"
+                    "class Orders:\n"
+                    "    def lookup_order(self, order_id: str): return order_id\n"
+                ),
+            },
+            [
+                {"tool": "issue_refund", "mode": "import", "module": "agent.tools", "callable": "issue_refund"},
+                {
+                    "tool": "lookup_order",
+                    "mode": "construct",
+                    "module": "agent.tools",
+                    "callable": "Orders.lookup_order",
+                },
+            ],
+            id="top-level-and-class-method",
+        ),
+        pytest.param(
+            {
+                "impl.py": (
+                    "class Orders:\n    def lookup(self, oid: str): return oid\n"
+                    "class Toolkit:\n    def search(self, q: str): return [q]\n"
+                ),
+                "tools.py": (
+                    "from agent.impl import Orders, Toolkit\n"
+                    "toolkit = Toolkit()\n"
+                    "if (walrus_tool := (lambda x: x)): pass\n"
+                    "for _ in (1,):\n    def loop_tool(x: str): return x\n"
+                    "globals()['dyn_tool'] = lambda x: x\n"
+                ),
+            },
+            [
+                {"tool": "lookup", "mode": "construct", "module": "agent.tools", "callable": "Orders.lookup"},
+                {"tool": "search", "mode": "import", "module": "agent.tools", "callable": "toolkit.search"},
+                {"tool": "walrus_tool", "mode": "import", "module": "agent.tools", "callable": "walrus_tool"},
+                {"tool": "loop_tool", "mode": "import", "module": "agent.tools", "callable": "loop_tool"},
+                {"tool": "dyn_tool", "mode": "import", "module": "agent.tools", "callable": "dyn_tool"},
+            ],
+            id="non-factory-not-module-level-shapes",
+        ),
+        # The module binds the name when it runs, so the door reaches it by attribute; a same-named def nested in
+        # another function does not make it a factory tool.
+        pytest.param(
+            {
+                "tools.py": (
+                    "def _unused_factory():\n    def loop_tool(x): return x\n    return loop_tool\n"
+                    "for _ in (1,):\n    def loop_tool(x): return x\n"
+                ),
+            },
+            [{"tool": "loop_tool", "mode": "import", "module": "agent.tools", "callable": "loop_tool"}],
+            id="loop-def-with-same-named-nested-def",
+        ),
+        pytest.param(
+            {
+                "tools.py": (
+                    "def _unused_factory():\n    def dyn_tool(x): return x\n    return dyn_tool\n"
+                    "globals()['dyn_tool'] = lambda x: x\n"
+                ),
+            },
+            [{"tool": "dyn_tool", "mode": "import", "module": "agent.tools", "callable": "dyn_tool"}],
+            id="globals-write-with-same-named-nested-def",
+        ),
+        pytest.param(
+            {
+                "tools.py": (
+                    "def _unused_factory():\n"
+                    "    def declared(x): return x\n"
+                    "    def walrus(x): return x\n"
+                    "    def target(x): return x\n"
+                    "    class Owner:\n        def lookup(self, x): return x\n"
+                    "    return declared, walrus, target, Owner\n"
+                    "def _register():\n    global declared\n    declared = lambda x: x\n"
+                    "_register()\n"
+                    "if (walrus := (lambda x: x)): pass\n"
+                    "for target in (lambda x: x,): pass\n"
+                    "while True:\n    class Owner:\n        def lookup(self, x): return x\n    break\n"
+                ),
+            },
+            [
+                {"tool": "declared", "mode": "import", "module": "agent.tools", "callable": "declared"},
+                {"tool": "walrus", "mode": "import", "module": "agent.tools", "callable": "walrus"},
+                {"tool": "target", "mode": "import", "module": "agent.tools", "callable": "target"},
+                {"tool": "lookup", "mode": "construct", "module": "agent.tools", "callable": "Owner.lookup"},
+            ],
+            id="other-module-level-bindings-with-same-named-nested-defs",
+        ),
+    ],
+)
+def test_reachable_tools_stay_held_when_classified_from_source(
+    tmp_path: Path, files: dict[str, str], entries: list[dict]
+):
+    """Top-level tools and reachable non-factory NOT_MODULE_LEVEL shapes stay held by the door."""
+    from fi.alk.harness.bundle_author_v2 import (
+        WORLD_DOOR_PROCESS,
+        door_unreached_tools,
+        factory_unreached_tools,
+        with_door_unreached,
+    )
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+    from fi.alk.harness.call_runner import in_process_tools
+
+    agent_dir = tmp_path / "agent"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "__init__.py").write_text("", encoding="utf-8")
+    for name, content in files.items():
+        (agent_dir / name).write_text(content, encoding="utf-8")
+
+    contract_body = {
+        "runtime": {"language": "python"},
+        "tools": [{"name": e["tool"]} for e in entries],
+        "tool_entrypoints": entries,
+    }
+    factory = factory_unreached_tools(contract_body, tmp_path)
+    agent = SourceProcess(
+        name="agent", working_directory=".", run_command=["python", "-m", "agent.server"], user=ProcessUser.SVC_AGENT
+    )
+    door = SourceProcess(
+        name=WORLD_DOOR_PROCESS, working_directory="d", run_command=["python", "server.py"], user=ProcessUser.SVC_TOOLS
+    )
+
+    assert factory == []
+    found = door_unreached_tools([agent, door], "agent", entries, "python", factory=factory)
+    assert found == {}
+    held = in_process_tools(with_door_unreached(contract_body, found), {"world_door": object()})
+    assert set(held) == {e["tool"] for e in entries}
+
+
+_NESTED_TWIN = "def _unused_factory():\n    def twin(x): return x\n    return twin\n"
+_FACTORY = "def make():\n    def run_sql(q): return q\n    return run_sql\n"
+_TWIN = [("twin", "import", "twin")]
+_RUN_SQL = [("run_sql", "import", "run_sql")]
+# (module source, other files, [(tool, mode, callable)], {tool: static verdict}, tools the door cannot reach).
+# The verdicts are what `tool_bindings` gives without this mark: the marking must not move them.
+_SET_ON_M = "for _k, _v in [('twin', lambda x: x)]:\n    setattr(_m, _k, _v)\n"
+_HELD_TWIN = _NESTED_TWIN + "def _impl(x): return x\n"
+# Another file of the agent that hands out module objects and sets attributes on them.
+_HELPER = {
+    "helper.py": "import sys\ndef me(name): return sys.modules[name]\n"
+    "def expose(name, k, v): setattr(sys.modules[name], k, v)\n"
+    "def deco(f):\n    setattr(sys.modules[f.__module__], 'twin', f)\n    return f\n"
+}
+_FROM_HELPER = _HELD_TWIN + "from agent import helper\n"
+_IMPL2 = {"impl2.py": "def impl(x): return x\n"}
+_REGISTRAR_COMPUTED = (
+    "import sys\nfrom agent.impl2 import impl\n_k = 'twin'\n"
+    "def put(m, k, v): setattr(m, k, v)\nput(sys.modules['agent.tools'], _k, impl)\n"
+)
+_REGISTRAR_LITERAL = "import sys\nfrom agent.impl2 import impl\nsetattr(sys.modules['agent.tools'], 'twin', impl)\n"
+_DOOR_REACH_SHAPES = {
+    "for-loop-def-with-nested-twin": (
+        _NESTED_TWIN + "for _ in (1,):\n    def twin(x): return x\n", {}, _TWIN, {"twin": "factory_created"}, set()
+    ),
+    "globals-literal-write-with-nested-twin": (
+        _NESTED_TWIN + "globals()['twin'] = lambda x: x\n", {}, _TWIN, {"twin": "factory_created"}, set()
+    ),
+    # Known gap, as before: the door wraps the top-level copy, the agent calls the factory's.
+    "same-name-top-level-and-in-factory": (
+        "def run_sql(q): return q\n" + _FACTORY, {}, _RUN_SQL, {"run_sql": "bound"}, set()
+    ),
+    "factory-tool-beside-top-level-tool": (
+        "def make_db_tools(db):\n    def run_sql(q): return q\n    return [run_sql]\ndef send_note(b): return b\n",
+        {},
+        [*_RUN_SQL, ("send_note", "import", "send_note")],
+        {"run_sql": "factory_created", "send_note": "bound"},
+        {"run_sql"},
+    ),
+    "factory-method-on-top-level-class": (
+        "class Agent:\n    def build(self):\n        def run_sql(q): return q\n        return run_sql\n",
+        {},
+        _RUN_SQL,
+        {"run_sql": "factory_created"},
+        {"run_sql"},
+    ),
+    "factory-beside-a-globals-read": (
+        "def make_db_tools(db):\n    def run_sql(q): return q\n    return [run_sql]\n"
+        "def lookup(name): return globals().get(name)\n",
+        {},
+        _RUN_SQL,
+        {"run_sql": "factory_created"},
+        {"run_sql"},
+    ),
+    "nested-class-beside-a-globals-read": (
+        "def make():\n    class Owner:\n        def run_sql(self, q): return q\n    return Owner()\n"
+        "def lookup(name): return globals().get(name)\n",
+        {},
+        [("run_sql", "construct", "Owner.run_sql")],
+        {"run_sql": "factory_created"},
+        {"run_sql"},
+    ),
+    "for-loop-def-without-twin": (
+        "for _ in (1,):\n    def twin(x): return x\n", {}, _TWIN, {"twin": "not_module_level"}, set()
+    ),
+    "while-loop-def-with-nested-twin": (
+        _NESTED_TWIN + "_n = 0\nwhile _n < 1:\n    def twin(x): return x\n    _n += 1\n",
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "with-block-def-with-nested-twin": (
+        "import contextlib\n" + _NESTED_TWIN + "with contextlib.nullcontext():\n    def twin(x): return x\n",
+        {},
+        _TWIN,
+        {"twin": "bound"},
+        set(),
+    ),
+    "try-except-def-with-nested-twin": (
+        _NESTED_TWIN + "try:\n    import not_a_real_module_xyz\nexcept ImportError:\n    def twin(x): return x\n",
+        {},
+        _TWIN,
+        {"twin": "bound"},
+        set(),
+    ),
+    "if-block-def-with-nested-twin": (
+        _NESTED_TWIN + "if True:\n    def twin(x): return x\n", {}, _TWIN, {"twin": "bound"}, set()
+    ),
+    "setattr-on-this-module-with-nested-twin": (
+        "import sys\n" + _NESTED_TWIN + "setattr(sys.modules[__name__], 'twin', lambda x: x)\n",
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "module-level-exec-with-nested-twin": (
+        _NESTED_TWIN + "exec('def twin(x): return x')\n", {}, _TWIN, {"twin": "factory_created"}, set()
+    ),
+    "star-import-with-nested-twin": (
+        "from agent.impl import *\n" + _NESTED_TWIN,
+        {"impl.py": "def twin(x): return x\n"},
+        _TWIN,
+        {"twin": "bound"},
+        set(),
+    ),
+    "decorator-writes-globals-with-nested-twin": (
+        "def register(f):\n    globals()[f.__name__ + '_tool'] = f\n    return f\n"
+        "def _unused_factory():\n    def r_tool(x): return x\n    return r_tool\n"
+        "@register\ndef r(x): return x\n",
+        {},
+        [("r_tool", "import", "r_tool")],
+        {"r_tool": "factory_created"},
+        set(),
+    ),
+    "vars-write-with-nested-twin": (
+        _NESTED_TWIN + "vars()['twin'] = lambda x: x\n", {}, _TWIN, {"twin": "factory_created"}, set()
+    ),
+    "global-declared-in-a-function-run-at-import": (
+        "def init():\n    global twin\n    def twin(x): return x\ninit()\n",
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "factory-beside-a-comprehension-variable": (
+        _FACTORY + "_names = [run_sql for run_sql in ('a',)]\n",
+        {},
+        _RUN_SQL,
+        {"run_sql": "factory_created"},
+        {"run_sql"},
+    ),
+    "factory-beside-an-except-as-name": (
+        _FACTORY + "try:\n    pass\nexcept Exception as run_sql:\n    pass\n",
+        {},
+        _RUN_SQL,
+        {"run_sql": "factory_created"},
+        {"run_sql"},
+    ),
+    "factory-beside-a-walrus-set-to-a-literal": (
+        _FACTORY + "if (run_sql := None):\n    pass\n", {}, _RUN_SQL, {"run_sql": "factory_created"}, {"run_sql"}
+    ),
+    # Forms the rule does not follow in detail: each may bind the name, so the tool is left unmarked.
+    "match-capture-with-nested-twin": (
+        _NESTED_TWIN + "def _impl(x): return x\nmatch _impl:\n    case twin:\n        pass\n",
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "match-sequence-capture-with-nested-twin": (
+        _NESTED_TWIN + "def _impl(x): return x\nmatch [_impl]:\n    case [twin]:\n        pass\n",
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "attribute-store-on-this-module-with-nested-twin": (
+        "import sys\n" + _NESTED_TWIN + "sys.modules[__name__].twin = lambda x: x\n",
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "setattr-on-a-variable-holding-this-module-with-nested-twin": (
+        "import sys\n" + _NESTED_TWIN + "_m = sys.modules[__name__]\nsetattr(_m, 'twin', lambda x: x)\n",
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    # A computed name set on anything that may be this module: still may bind, so the tool is left unmarked.
+    "computed-setattr-on-a-variable-holding-this-module-with-nested-twin": (
+        "import sys\n" + _NESTED_TWIN + "_m = sys.modules[__name__]\n" + _SET_ON_M,
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "computed-setattr-on-a-self-import-alias-with-nested-twin": (
+        _NESTED_TWIN + "import agent.tools as _m\n" + _SET_ON_M,
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "computed-setattr-on-an-import-call-result-with-nested-twin": (
+        "import importlib\n" + _NESTED_TWIN + "_m = importlib.import_module(__name__)\n" + _SET_ON_M,
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "computed-setattr-on-a-modules-lookup-with-nested-twin": (
+        "import sys\n" + _NESTED_TWIN + "_m = sys.modules.get(__name__)\n" + _SET_ON_M,
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "computed-setattr-on-a-module-passed-into-a-function-with-nested-twin": (
+        "import sys\n" + _NESTED_TWIN + "def _reg(m, k, v):\n    setattr(m, k, v)\n"
+        "_reg(sys.modules[__name__], 'twin', lambda x: x)\n",
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    # The module object reached from another file, or the write handed on as a value: left unmarked.
+    "another-file-sets-the-attribute-by-module-name": (
+        _FROM_HELPER + "helper.expose(__name__, 'twin', _impl)\n",
+        _HELPER,
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "decorator-from-another-file-sets-the-attribute": (
+        _HELD_TWIN + "from agent.helper import deco\n@deco\ndef _x(x): return x\n",
+        _HELPER,
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "local-setattr-on-a-module-from-another-file": (
+        _FROM_HELPER + "def put(m, k, v): setattr(m, k, v)\nput(helper.me(__name__), 'twin', _impl)\n",
+        _HELPER,
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "setattr-handed-to-partial": (
+        _HELD_TWIN + "import sys, functools\nfunctools.partial(setattr, sys.modules[__name__])('twin', _impl)\n",
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "dict-attribute-through-getattr": (
+        _HELD_TWIN + "import sys\ngetattr(sys.modules[__name__], '__dict__')['twin'] = _impl\n",
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "vars-of-a-module-from-another-file": (
+        _FROM_HELPER + "vars(helper.me(__name__))['twin'] = _impl\n",
+        _HELPER,
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "dict-attribute-of-a-module-from-another-file": (
+        _FROM_HELPER + "helper.me(__name__).__dict__['twin'] = _impl\n",
+        _HELPER,
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "dunder-setattr-on-a-module-from-another-file": (
+        _FROM_HELPER + "helper.me(__name__).__setattr__('twin', _impl)\n",
+        _HELPER,
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "computed-setattr-on-a-module-from-another-file": (
+        _FROM_HELPER + "_k = 'twin'\nsetattr(helper.me(__name__), _k, _impl)\n",
+        _HELPER,
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "dict-update-on-a-module-from-another-file": (
+        _FROM_HELPER + "helper.me(__name__).__dict__.update({'twin': _impl})\n",
+        _HELPER,
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "another-file-sets-a-computed-name-during-this-import": (
+        _NESTED_TWIN + "import agent.registrar  # noqa\n",
+        {"registrar.py": _REGISTRAR_COMPUTED, **_IMPL2},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "another-file-sets-the-literal-name-during-this-import": (
+        _NESTED_TWIN + "import agent.registrar  # noqa\n",
+        {"registrar.py": _REGISTRAR_LITERAL, **_IMPL2},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    "test-directory-file-sets-a-computed-name-during-this-import": (
+        _NESTED_TWIN + "import agent.tests.registrar  # noqa\n",
+        {"tests/__init__.py": "", "tests/registrar.py": _REGISTRAR_COMPUTED, **_IMPL2},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+    # Common forms that touch no module: a factory tool beside them keeps its mark.
+    "factory-beside-vars-of-an-object": (
+        _FACTORY + "import argparse\ndef opts():\n    return vars(argparse.Namespace(a=1))\n",
+        {},
+        _RUN_SQL,
+        {"run_sql": "factory_created"},
+        {"run_sql"},
+    ),
+    "factory-beside-a-dict-attribute-read": (
+        _FACTORY + "def dump(o):\n    return dict(o.__dict__)\n",
+        {},
+        _RUN_SQL,
+        {"run_sql": "factory_created"},
+        {"run_sql"},
+    ),
+    "factory-beside-setattr-with-a-computed-name-on-an-object": (
+        _FACTORY + "def load(cfg, d):\n    for k, v in d.items():\n        setattr(cfg, k, v)\n",
+        {},
+        _RUN_SQL,
+        {"run_sql": "factory_created"},
+        {"run_sql"},
+    ),
+    "self-import-sets-the-attribute-with-nested-twin": (
+        _NESTED_TWIN + "import agent.tools as _self\n_self.twin = lambda x: x\n",
+        {},
+        _TWIN,
+        {"twin": "factory_created"},
+        set(),
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_DOOR_REACH_SHAPES))
+def test_the_factory_mark_lands_only_on_tools_the_door_cannot_reach(tmp_path: Path, shape: str):
+    """A tool the module binds when it runs is held by the door and gets no mark, even with a same-named def nested
+    elsewhere; a tool only ever made inside a function is marked, whatever else the module mentions its name in."""
+    from fi.alk.harness.bundle_author_v2 import (
+        DOOR_UNREACHED_FACTORY,
+        WORLD_DOOR_PROCESS,
+        door_unreached_tools,
+        factory_unreached_tools,
+    )
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.tool_binding import tool_bindings
+
+    source, others, tools, verdicts, unreached = _DOOR_REACH_SHAPES[shape]
+    agent_dir = tmp_path / "agent"
+    agent_dir.mkdir(parents=True)
+    for name, content in {"__init__.py": "", "tools.py": source, **others}.items():
+        (agent_dir / name).parent.mkdir(exist_ok=True)
+        (agent_dir / name).write_text(content, encoding="utf-8")
+    entries = [{"tool": tool, "mode": mode, "module": "agent.tools", "callable": name} for tool, mode, name in tools]
+    contract_body = {
+        "runtime": {"language": "python"},
+        "tools": [{"name": entry["tool"]} for entry in entries],
+        "tool_entrypoints": entries,
+    }
+    agent = SourceProcess(
+        name="agent", working_directory=".", run_command=["python", "-m", "agent.server"], user=ProcessUser.SVC_AGENT
+    )
+    door = SourceProcess(
+        name=WORLD_DOOR_PROCESS, working_directory="d", run_command=["python", "server.py"], user=ProcessUser.SVC_TOOLS
+    )
+
+    found = tool_bindings(AgentContract.model_validate(contract_body), tmp_path)
+    assert {tool: verdict.code.value for tool, verdict in found.items()} == verdicts
+    marks = door_unreached_tools(
+        [agent, door], "agent", entries, "python", factory=factory_unreached_tools(contract_body, tmp_path)
+    )
+    assert marks == dict.fromkeys(unreached, DOOR_UNREACHED_FACTORY)
+
+
+def test_shared_callable_and_script_reasons_unchanged_with_factory():
+    """DOOR_UNREACHED_SHARED and DOOR_UNREACHED_SCRIPT take precedence over factory marks."""
+    from fi.alk.harness.bundle_author_v2 import (
+        DOOR_UNREACHED_SCRIPT,
+        DOOR_UNREACHED_SHARED,
+        WORLD_DOOR_PROCESS,
+        door_unreached_tools,
+    )
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+
+    entries = [
+        {"tool": "describe_records", "mode": "construct", "module": "app", "callable": "make_tools"},
+        {"tool": "query_records", "mode": "construct", "module": "app", "callable": "make_tools"},
+        {"tool": "issue_refund", "mode": "import", "module": "app", "callable": "issue_refund"},
+    ]
+    agent = SourceProcess(
+        name="agent", working_directory=".", run_command=["python", "app.py"], user=ProcessUser.SVC_AGENT
+    )
+    door = SourceProcess(
+        name=WORLD_DOOR_PROCESS, working_directory="d", run_command=["python", "server.py"], user=ProcessUser.SVC_TOOLS
+    )
+    assert door_unreached_tools(
+        [agent, door], "agent", entries, "python", factory=["describe_records", "issue_refund"]
+    ) == {
+        "describe_records": DOOR_UNREACHED_SHARED,
+        "query_records": DOOR_UNREACHED_SHARED,
+        "issue_refund": DOOR_UNREACHED_SCRIPT,
+    }
+
+
+def test_reseal_preserves_factory_mark_and_clears_when_callable_changes(tmp_path: Path):
+    """Reseal carries DOOR_UNREACHED_FACTORY for unchanged (tool, module, callable) without agent source
+    and clears it when the entry moves to a different module/callable."""
+    from types import SimpleNamespace
+
+    from fi.alk.harness.bundle_author_v2 import DOOR_UNREACHED_FACTORY, WORLD_DOOR_PROCESS, _carry_contract
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+
+    authoring, staging = tmp_path / "authoring", tmp_path / "staging"
+    authoring.mkdir()
+    staging.mkdir()
+    manifest = SimpleNamespace(
+        processes=[
+            SourceProcess(
+                name="agent",
+                working_directory="source",
+                run_command=["python", "-m", "agent.server"],
+                user=ProcessUser.SVC_AGENT,
+            ),
+            SourceProcess(
+                name=WORLD_DOOR_PROCESS,
+                working_directory="d",
+                run_command=["python", "server.py"],
+                user=ProcessUser.SVC_TOOLS,
+            ),
+        ],
+        metadata={},
+        runtime=SimpleNamespace(control_service="agent"),
+    )
+    describe = {"tool": "describe_schema", "mode": "import", "module": "agent.graph", "callable": "describe_schema"}
+    note = {"tool": "send_note", "mode": "import", "module": "agent.notes", "callable": "send_note"}
+    base = {"agent": "analyst", "runtime": {"language": "python"}}
+
+    def sealed_by_tool() -> dict[str, dict]:
+        sealed = json.loads((staging / "contract.json").read_text(encoding="utf-8"))
+        return {e["tool"]: e for e in sealed["tool_entrypoints"]}
+
+    (staging / "contract.json").write_text(
+        json.dumps({**base, "tool_entrypoints": [{**describe, "door_unreached": DOOR_UNREACHED_FACTORY}, note]}),
+        encoding="utf-8",
+    )
+    # Unrelated edit: factory mark is carried across reseal without source in staging.
+    (authoring / "contract.json").write_text(
+        json.dumps({**base, "notes": "edited", "tool_entrypoints": [describe, note]}),
+        encoding="utf-8",
+    )
+    assert _carry_contract(authoring, staging, manifest)[0] is True
+    by_tool = sealed_by_tool()
+    assert by_tool["describe_schema"].get("door_unreached") == DOOR_UNREACHED_FACTORY
+    assert "door_unreached" not in by_tool["send_note"]
+
+    # Moved to a new top-level module: old factory mark is cleared.
+    (authoring / "contract.json").write_text(
+        json.dumps({**base, "notes": "edited", "tool_entrypoints": [{**describe, "module": "agent.tools"}, note]}),
+        encoding="utf-8",
+    )
+    assert _carry_contract(authoring, staging, manifest)[0] is True
+    assert "door_unreached" not in sealed_by_tool()["describe_schema"]
+
+
+def _build_closure_tools_agent(tmp_path: Path, *, in_process: bool = True):
+    """A real build of an agent with two tools made inside a function and one at module level: the manifest and
+    the sealed contract. With `in_process` off the contract names no tool entry, so no door is planned."""
+    import sqlite3
+
+    from fi.alk.harness.bundle_author_v2 import author_bundle_v2
+    from fi.alk.harness.job import HarnessJob
+
+    agent_dir = tmp_path / "source" / "agent"
+    agent_dir.mkdir(parents=True)
+    (tmp_path / "source" / "requirements.txt").write_text("fastapi\n", encoding="utf-8")
+    (agent_dir / "__init__.py").write_text("", encoding="utf-8")
+    (agent_dir / "graph.py").write_text(
+        "def make_db_tools(db):\n"
+        "    def describe_schema() -> str: return 'tables'\n"
+        "    def run_sql(query: str) -> str: return query\n"
+        "    return [describe_schema, run_sql]\n",
+        encoding="utf-8",
+    )
+    (agent_dir / "notes.py").write_text("def send_note(body: str) -> str: return body\n", encoding="utf-8")
+    (agent_dir / "server.py").write_text(
+        "from agent.graph import make_db_tools\nfrom agent.notes import send_note\n", encoding="utf-8"
+    )
+
+    authoring = tmp_path / "authoring"
+    scenario = authoring / "scenarios" / "one"
+    (scenario / "checks").mkdir(parents=True)
+    (scenario / "scenario.json").write_text(
+        json.dumps({"name": "one", "instruction": "Test one", "sub_goals": ["works"]}), encoding="utf-8"
+    )
+    (scenario / "setup.py").write_text("def setup(world):\n    return None\n", encoding="utf-8")
+    (scenario / "ready.py").write_text("def ready(world):\n    return None\n", encoding="utf-8")
+    (scenario / "checks" / "works.py").write_text("def check(world, calls):\n    return None\n", encoding="utf-8")
+    modules = {"describe_schema": "agent.graph", "run_sql": "agent.graph", "send_note": "agent.notes"}
+    contract = {
+        "modality": "chat",
+        "data_store": {"kind": "none"},
+        "runtime": {
+            "language": "python",
+            "command": ["python", "-m", "agent.server"],
+            "workdir": ".",
+            "interface": {
+                "kind": "http",
+                "protocol": "openai_chat",
+                "port": 8080,
+                "path": "/v1/chat/completions",
+                "health_path": "/health",
+            },
+        },
+        "tools": [{"name": name, "args": [], "description": name} for name in modules],
+        "tool_entrypoints": [
+            {"tool": name, "mode": "import", "module": module, "callable": name}
+            for name, module in modules.items()
+            if in_process
+        ],
+    }
+    (authoring / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    with sqlite3.connect(authoring / "world.sqlite") as database:
+        database.execute("CREATE TABLE fixture (id TEXT PRIMARY KEY)")
+    job = HarnessJob.model_validate(
+        {
+            "job_id": "job-v2",
+            "run_id": "run-v2",
+            "execution": "hosted",
+            "source": {"kind": "archive", "archive_artifact_id": "source-1"},
+            "agent": {"connector": "auto", "secret_refs": {}},
+            "scenario_count": 1,
+            "metadata": {"generic_harness_v1": True},
+            "runtime": {"isolation": "dedicated_vm", "cpu_units": 2, "memory_mb": 4096, "parallelism": 1},
+        }
+    )
+
+    output = tmp_path / "bundle"
+    manifest = author_bundle_v2(source=tmp_path / "source", job=job, authoring=authoring, output=output)
+    return manifest, json.loads((output / "contract.json").read_text(encoding="utf-8"))
+
+
+def test_a_build_seals_the_factory_mark_on_closure_made_tools(tmp_path: Path):
+    """Through the real build: an agent whose tools are made inside a function is sealed with those tools marked
+    door_unreached, and its module-level tool unmarked. Fails if the build stops passing its factory tools."""
+    from fi.alk.harness.bundle_author_v2 import DOOR_UNREACHED_FACTORY, WORLD_DOOR_PROCESS
+
+    manifest, sealed = _build_closure_tools_agent(tmp_path)
+
+    assert WORLD_DOOR_PROCESS in {process.name for process in manifest.processes}
+    assert {entry["tool"]: entry.get("door_unreached") for entry in sealed["tool_entrypoints"]} == {
+        "describe_schema": DOOR_UNREACHED_FACTORY,
+        "run_sql": DOOR_UNREACHED_FACTORY,
+        "send_note": None,
+    }
+
+
+def test_a_build_with_no_door_does_not_read_the_source_for_factory_tools(tmp_path: Path, monkeypatch):
+    """The factory list only feeds the door's marks, so a build that plans no door never computes it."""
+    from fi.alk.harness import bundle_author_v2
+    from fi.alk.harness.bundle_author_v2 import WORLD_DOOR_PROCESS
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("a build with no door read the source for factory tools")
+
+    monkeypatch.setattr(bundle_author_v2, "factory_unreached_tools", unexpected)
+
+    manifest, _sealed = _build_closure_tools_agent(tmp_path, in_process=False)
+
+    assert WORLD_DOOR_PROCESS not in {process.name for process in manifest.processes}
 
 
 _ROUTE_BOUND = [{"name": "lookup_order", "module": "app", "callable": "lookup_order"}]
@@ -1969,3 +2961,1332 @@ def test_tools_left_off_the_door_for_sharing_a_callable_are_not_planned_onto_a_s
     offered = {tool for mapped in servers.values() for tool in mapped.values()}
     assert "slack_post_message" in offered
     assert not offered & {"describe_schema", "run_sql"}
+
+
+def _serve_in_process_door(monkeypatch, faults=()):
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    door, log = _door(faults)
+    monkeypatch.setattr(in_process_door, "_DOOR", door)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), in_process_door.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f"http://127.0.0.1:{server.server_port}", log
+
+
+def test_js_in_process_door_records_async_and_sync_tool_calls_live(
+    tmp_path, monkeypatch
+):
+    import os
+    import shutil
+    import subprocess
+
+    from fi.alk.harness.in_process_door_js import write_js_door_preload
+
+    node = shutil.which("node")
+    assert node is not None, "node is required for JS in-process door tests"
+
+    server, door_url, log = _serve_in_process_door(monkeypatch)
+    try:
+        tools_js = tmp_path / "tools.cjs"
+        tools_js.write_text(
+            "async function issueRefund(args) {\n"
+            "  return { refund_id: 'RF-' + args.order_id, amount: args.amount };\n"
+            "}\n"
+            "function lookupOrder(args) {\n"
+            "  return { order_id: args.order_id, status: 'paid' };\n"
+            "}\n"
+            "function* streamSteps() { yield 'a'; yield 'b'; }\n"
+            "module.exports = { issueRefund, lookupOrder, streamSteps };\n",
+            encoding="utf-8",
+        )
+        agent_js = tmp_path / "agent.cjs"
+        agent_js.write_text(
+            "const tools = require('./tools.cjs');\n"
+            "(async () => {\n"
+            "  const r1 = await tools.issueRefund({ order_id: '1043', amount: 42 });\n"
+            "  const r2 = tools.lookupOrder({ order_id: '1043' });\n"
+            "  const streamed = Array.from(tools.streamSteps());\n"
+            "  const wrapped = Boolean(tools.issueRefund.__alk_world_door__);\n"
+            "  process.stdout.write(JSON.stringify({ r1, r2, streamed, wrapped }));\n"
+            "})().catch((err) => { console.error(err); process.exit(1); });\n",
+            encoding="utf-8",
+        )
+        mark = tmp_path / "door.mark"
+        door_env = write_js_door_preload(
+            tmp_path / "preload",
+            [
+                {"module": str(tools_js), "export": "issueRefund", "tool": "issue_refund"},
+                {"module": str(tools_js), "export": "lookupOrder", "tool": "lookup_order"},
+                {"module": str(tools_js), "export": "streamSteps", "tool": "stream_steps"},
+            ],
+            door_url=door_url,
+            mark_path=mark,
+        )
+        proc = subprocess.run(
+            [node, str(agent_js)],
+            cwd=str(tmp_path),
+            env={**os.environ, **door_env},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        out = json.loads(proc.stdout)
+        assert out["r1"] == {"refund_id": "RF-1043", "amount": 42}
+        assert out["r2"] == {"order_id": "1043", "status": "paid"}
+        assert out["streamed"] == ["a", "b"]
+        assert out["wrapped"] is True
+        assert mark.is_file()
+
+        rows = log.rows()
+        assert [(r["name"], r["outcome"], r["result"], r["actor_id"]) for r in rows] == [
+            ("issue_refund", "committed", {"refund_id": "RF-1043", "amount": 42}, "agent"),
+            ("lookup_order", "committed", {"order_id": "1043", "status": "paid"}, "agent"),
+        ]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_js_in_process_door_enforces_faults_lost_answers_and_errors_live(
+    tmp_path, monkeypatch
+):
+    import os
+    import shutil
+    import subprocess
+
+    from fi.alk.harness.in_process_door_js import write_js_door_preload
+
+    node = shutil.which("node")
+    assert node is not None, "node is required for JS in-process door tests"
+
+    faults = [
+        {"action": "issue_refund", "mode": "unavailable", "on_call": 1},
+        {
+            "action": "issue_refund",
+            "mode": "timeout_after_commit",
+            "on_call": 2,
+            "delay_seconds": 0,
+        },
+    ]
+    server, door_url, log = _serve_in_process_door(monkeypatch, faults=faults)
+    try:
+        tools_js = tmp_path / "tools.cjs"
+        tools_js.write_text(
+            "let calls = 0;\n"
+            "async function issueRefund(args) {\n"
+            "  calls += 1;\n"
+            "  if (args.fail) throw new Error('card declined');\n"
+            "  return { refund_id: 'RF-' + calls };\n"
+            "}\n"
+            "module.exports = { issueRefund, getCalls: () => calls };\n",
+            encoding="utf-8",
+        )
+        agent_js = tmp_path / "agent.cjs"
+        agent_js.write_text(
+            "const tools = require('./tools.cjs');\n"
+            "(async () => {\n"
+            "  const errs = [];\n"
+            "  for (const args of [{ order: 1 }, { order: 2 }, { order: 3, fail: true }]) {\n"
+            "    try {\n"
+            "      await tools.issueRefund(args);\n"
+            "      errs.push('ok');\n"
+            "    } catch (e) {\n"
+            "      errs.push(e.name + ':' + e.message);\n"
+            "    }\n"
+            "  }\n"
+            "  process.stdout.write(JSON.stringify({ errs, calls: tools.getCalls() }));\n"
+            "})().catch((err) => { console.error(err); process.exit(1); });\n",
+            encoding="utf-8",
+        )
+        door_env = write_js_door_preload(
+            tmp_path / "preload",
+            [{"module": str(tools_js), "export": "issueRefund", "tool": "issue_refund"}],
+            door_url=door_url,
+        )
+        proc = subprocess.run(
+            [node, str(agent_js)],
+            cwd=str(tmp_path),
+            env={**os.environ, **door_env},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        out = json.loads(proc.stdout)
+        # Call 1 held (unavailable) never ran; call 2 ran then timed out; call 3 threw.
+        assert out["calls"] == 2
+        assert out["errs"][0].startswith("ToolUnavailable:")
+        assert out["errs"][1].startswith("ToolTimedOut:")
+        assert "card declined" in out["errs"][2]
+
+        rows = log.rows()
+        assert len(rows) == 3
+        assert rows[0]["outcome"] == "faulted"
+        assert (rows[1]["outcome"], rows[1]["error"]) == ("committed", "response_lost")
+        assert (rows[2]["outcome"], rows[2]["error"]) == (
+            "refused",
+            "Error: card declined",
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_js_in_process_door_handles_getter_only_frozen_exports_route_refusal_and_fail_closed(
+    tmp_path, monkeypatch
+):
+    import os
+    import shutil
+    import subprocess
+
+    from fi.alk.harness.in_process_door_js import (
+        JS_DOOR_FAIL_CLOSED_ENV,
+        write_js_door_preload,
+    )
+
+    node = shutil.which("node")
+    assert node is not None, "node is required for JS in-process door tests"
+
+    server, door_url, log = _serve_in_process_door(monkeypatch)
+    try:
+        # 1. Non-configurable getter-only exports (exact esbuild/tsup __export & tsc shape)
+        #    -> wrapped via replacement object + Module._cache update, both bindings recorded.
+        getter_mod = tmp_path / "esbuild_tools.cjs"
+        getter_mod.write_text(
+            "function doRefund(a) { return { ok: true, id: a.id }; }\n"
+            "function lookupOrder(a) { return { found: a.id }; }\n"
+            "Object.defineProperty(module.exports, '__esModule', { value: true });\n"
+            "Object.defineProperty(module.exports, 'doRefund', {\n"
+            "  enumerable: true,\n"
+            "  get: () => doRefund,\n"
+            "});\n"
+            "Object.defineProperty(module.exports, 'lookupOrder', {\n"
+            "  enumerable: true,\n"
+            "  get: () => lookupOrder,\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        # 2. Frozen module.exports -> also wrapped via replacement object + cache update.
+        frozen_mod = tmp_path / "frozen_tools.cjs"
+        frozen_mod.write_text(
+            "module.exports = Object.freeze({ lockedOp: (a) => ({ kept: a.x }) });\n",
+            encoding="utf-8",
+        )
+        # 2b. Frozen callable export (function with bound property) -> clone preserves
+        #     callability, name/length, sibling properties, and wraps bound property.
+        frozen_fn_mod = tmp_path / "frozen_fn_tools.cjs"
+        frozen_fn_mod.write_text(
+            "function api(x) { return { base: x }; }\n"
+            "module.exports = Object.freeze(\n"
+            "  Object.assign(api, { op: (a) => ({ keptFn: a.n }), label: 'v1' })\n"
+            ");\n",
+            encoding="utf-8",
+        )
+        agent_normal = tmp_path / "agent_normal.cjs"
+        agent_normal.write_text(
+            "const g1 = require('./esbuild_tools.cjs');\n"
+            "const g2 = require('./esbuild_tools.cjs');\n"
+            "const f1 = require('./frozen_tools.cjs');\n"
+            "const f2 = require('./frozen_tools.cjs');\n"
+            "const c1 = require('./frozen_fn_tools.cjs');\n"
+            "const c2 = require('./frozen_fn_tools.cjs');\n"
+            "const r1 = g1.doRefund({ id: 'G1' });\n"
+            "const r2 = g2.lookupOrder({ id: 'G2' });\n"
+            "const r3 = f1.lockedOp({ x: 9 });\n"
+            "const r4 = c1(5);\n"
+            "const r5 = c1.op({ n: 7 });\n"
+            "process.stdout.write(JSON.stringify({\n"
+            "  r1, r2, r3, r4, r5,\n"
+            "  sameGetter: g1 === g2,\n"
+            "  sameFrozen: f1 === f2,\n"
+            "  sameFrozenFn: c1 === c2,\n"
+            "  frozenFnName: c1.name,\n"
+            "  frozenFnLength: c1.length,\n"
+            "  frozenFnLabel: c1.label,\n"
+            "  esModule: g1.__esModule,\n"
+            "  unreached: Array.from(globalThis.__alk_world_door_unreached__),\n"
+            "}));\n",
+            encoding="utf-8",
+        )
+        mark_normal = tmp_path / "normal.mark"
+        env_normal = write_js_door_preload(
+            tmp_path / "preload with spaces",
+            [
+                {"module": str(getter_mod), "export": "doRefund", "tool": "do_refund"},
+                {"module": str(getter_mod), "export": "lookupOrder", "tool": "lookup_order"},
+                {"module": str(frozen_mod), "export": "lockedOp", "tool": "locked_op"},
+                {"module": str(frozen_mod), "export": "missingExport", "tool": "missing_op"},
+                {"module": str(frozen_fn_mod), "export": "op", "tool": "frozen_fn_op"},
+            ],
+            door_url=door_url,
+            mark_path=mark_normal,
+        )
+        assert "ALK_WORLD_DOOR_ROUTE" not in env_normal
+        assert JS_DOOR_FAIL_CLOSED_ENV not in env_normal
+        proc = subprocess.run(
+            [node, str(agent_normal)],
+            cwd=str(tmp_path),
+            env={**os.environ, **env_normal},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        out = json.loads(proc.stdout)
+        assert out["r1"] == {"ok": True, "id": "G1"}
+        assert out["r2"] == {"found": "G2"}
+        assert out["r3"] == {"kept": 9}
+        assert out["r4"] == {"base": 5}
+        assert out["r5"] == {"keptFn": 7}
+        assert out["sameGetter"] is True
+        assert out["sameFrozen"] is True
+        assert out["sameFrozenFn"] is True
+        assert out["frozenFnName"] == "api"
+        assert out["frozenFnLength"] == 1
+        assert out["frozenFnLabel"] == "v1"
+        assert out["esModule"] is True
+        assert out["unreached"] == ["missing_op"]
+        assert mark_normal.is_file()
+        assert [r["name"] for r in log.rows()] == [
+            "do_refund",
+            "lookup_order",
+            "locked_op",
+            "frozen_fn_op",
+        ]
+
+        # 3. Fail-closed mode (dedicated ALK_WORLD_DOOR_JS_FAIL_CLOSED env var) refuses
+        #    a mistyped/missing export and does NOT write the mark file even when an
+        #    earlier binding on the same module succeeded.
+        agent_missing = tmp_path / "agent_missing.cjs"
+        agent_missing.write_text("require('./frozen_tools.cjs');\n", encoding="utf-8")
+        mark_fc = tmp_path / "fail_closed.mark"
+        env_fc = write_js_door_preload(
+            tmp_path / "preload fail closed",
+            [
+                {"module": str(frozen_mod), "export": "lockedOp", "tool": "locked_op"},
+                {"module": str(frozen_mod), "export": "mistypedName", "tool": "mistyped_op"},
+            ],
+            door_url=door_url,
+            mark_path=mark_fc,
+            fail_closed=True,
+        )
+        assert env_fc.get(JS_DOOR_FAIL_CLOSED_ENV) == "1"
+        assert "ALK_WORLD_DOOR_ROUTE" not in env_fc
+        proc_fc = subprocess.run(
+            [node, str(agent_missing)],
+            cwd=str(tmp_path),
+            env={**os.environ, **env_fc},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc_fc.returncode != 0
+        assert "ToolUnavailable" in proc_fc.stderr
+        assert not mark_fc.exists()
+
+        # 4. ALK_WORLD_DOOR_ROUTE=mcp is refused immediately (even with empty bindings)
+        #    and never writes the mark file.
+        mark_route = tmp_path / "route.mark"
+        env_empty = write_js_door_preload(
+            tmp_path / "preload route",
+            [],
+            door_url=door_url,
+            mark_path=mark_route,
+        )
+        proc_route = subprocess.run(
+            [node, "-e", "process.stdout.write('should-not-run')"],
+            cwd=str(tmp_path),
+            env={**os.environ, **env_empty, "ALK_WORLD_DOOR_ROUTE": "mcp"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc_route.returncode != 0
+        assert "ALK_WORLD_DOOR_ROUTE" in proc_route.stderr
+        assert proc_route.stdout == ""
+        assert not mark_route.exists()
+
+        # 5. Empty bindings or empty door_url never write the mark file.
+        mark_empty = tmp_path / "empty.mark"
+        env_no_bindings = write_js_door_preload(
+            tmp_path / "preload empty",
+            [],
+            door_url=door_url,
+            mark_path=mark_empty,
+        )
+        proc_empty = subprocess.run(
+            [node, "-e", "process.stdout.write('ok')"],
+            cwd=str(tmp_path),
+            env={**os.environ, **env_no_bindings},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc_empty.returncode == 0, proc_empty.stderr
+        assert not mark_empty.exists()
+
+        mark_no_url = tmp_path / "no_url.mark"
+        env_no_url = write_js_door_preload(
+            tmp_path / "preload no url",
+            [{"module": str(frozen_mod), "export": "lockedOp", "tool": "locked_op"}],
+            door_url="",
+            mark_path=mark_no_url,
+        )
+        proc_no_url = subprocess.run(
+            [node, str(agent_missing)],
+            cwd=str(tmp_path),
+            env={**os.environ, **env_no_url},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc_no_url.returncode == 0, proc_no_url.stderr
+        assert not mark_no_url.exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_js_in_process_door_preserves_node_options_thenable_dotted_direct_and_metadata(
+    tmp_path, monkeypatch
+):
+    import os
+    import shutil
+    import subprocess
+
+    from fi.alk.harness.in_process_door_js import write_js_door_preload
+
+    node = shutil.which("node")
+    assert node is not None, "node is required for JS in-process door tests"
+
+    monkeypatch.setenv("NODE_OPTIONS", "--no-warnings")
+    server, door_url, log = _serve_in_process_door(monkeypatch)
+    try:
+        # Dotted export + dual sync/thenable fn + transpiled async fn + class export + metadata
+        mod_a = tmp_path / "mod_a.cjs"
+        mod_a.write_text(
+            "const __awaiter = (thisArg, _args, _P, gen) => new Promise((resolve, reject) => {\n"
+            "  const g = gen.call(thisArg);\n"
+            "  const step = (v) => {\n"
+            "    try { const r = g.next(v); r.done ? resolve(r.value) : Promise.resolve(r.value).then(step, reject); }\n"
+            "    catch (e) { reject(e); }\n"
+            "  };\n"
+            "  step();\n"
+            "});\n"
+            "class Client { constructor(id) { this.id = id; } }\n"
+            "function thenableTool(client, tag) {\n"
+            "  if (tag === 'sync') return 77;\n"
+            "  return Promise.resolve({ tag, seen: client.id });\n"
+            "}\n"
+            "thenableTool.description = 'Handles refunds';\n"
+            "thenableTool.schema = { type: 'object' };\n"
+            "function transpiledAsyncTool(orderId) {\n"
+            "  return __awaiter(this, void 0, void 0, function* () {\n"
+            "    return { orderId, mode: 'transpiled' };\n"
+            "  });\n"
+            "}\n"
+            "function _asyncToGenerator(fn) {\n"
+            "  return function () {\n"
+            "    const g = fn.apply(this, arguments);\n"
+            "    return new Promise((resolve, reject) => {\n"
+            "      const step = (v) => {\n"
+            "        try { const r = g.next(v); r.done ? resolve(r.value) : Promise.resolve(r.value).then(step, reject); }\n"
+            "        catch (e) { reject(e); }\n"
+            "      };\n"
+            "      step();\n"
+            "    });\n"
+            "  };\n"
+            "}\n"
+            "function babelAsyncTool({ code }) {\n"
+            "  return _asyncToGenerator(function* () {\n"
+            "    return { code, mode: 'babel' };\n"
+            "  }).apply(this, arguments);\n"
+            "}\n"
+            "function countTools(ids) {\n"
+            "  ids.forEach((id) => __awaiter(this, void 0, void 0, function* () { return id; }));\n"
+            "  return ids.length;\n"
+            "}\n"
+            "function syncWithAsyncDefault(\n"
+            "  cb = () => { return __awaiter(this, void 0, void 0, function* () { return 0; }); }\n"
+            ") {\n"
+            "  return typeof cb === 'function' ? 41 : 0;\n"
+            "}\n"
+            "module.exports = {\n"
+            "  Client,\n"
+            "  api: {\n"
+            "    nested: {\n"
+            "      thenableTool,\n"
+            "      transpiledAsyncTool,\n"
+            "      babelAsyncTool,\n"
+            "      countTools,\n"
+            "      syncWithAsyncDefault,\n"
+            "    },\n"
+            "  },\n"
+            "};\n",
+            encoding="utf-8",
+        )
+        # Direct function export (module.exports = fn)
+        mod_direct = tmp_path / "direct_tool.cjs"
+        mod_direct.write_text(
+            "module.exports = function directAction(x) { return { doubled: x * 2 }; };\n",
+            encoding="utf-8",
+        )
+        agent_js = tmp_path / "agent.cjs"
+        agent_js.write_text(
+            "const cp = require('node:child_process');\n"
+            "const a = require('./mod_a.cjs');\n"
+            "const d1 = require('./direct_tool.cjs');\n"
+            "const d2 = require('./direct_tool.cjs');\n"
+            "(async () => {\n"
+            "  const c = new a.Client('c-1');\n"
+            "  const r1 = await a.api.nested.thenableTool(c, 'first');\n"
+            "  const r2Sync = a.api.nested.thenableTool(c, 'sync');\n"
+            "  const r3 = d2(21);\n"
+            "  let spawnCount = 0;\n"
+            "  const origSpawnSync = cp.spawnSync;\n"
+            "  cp.spawnSync = (...args) => { spawnCount += 1; return origSpawnSync.apply(cp, args); };\n"
+            "  const r4 = await a.api.nested.transpiledAsyncTool('ORD-9');\n"
+            "  const r5 = await a.api.nested.babelAsyncTool({ code: 'B-1' });\n"
+            "  cp.spawnSync = origSpawnSync;\n"
+            "  const countPlusOne = a.api.nested.countTools(['a', 'b']) + 1;\n"
+            "  const syncDefaultVal = a.api.nested.syncWithAsyncDefault();\n"
+            "  process.stdout.write(JSON.stringify({\n"
+            "    r1, r2Sync, r2SyncType: typeof r2Sync, r3, r4, r5,\n"
+            "    countPlusOne, countType: typeof countPlusOne,\n"
+            "    syncDefaultVal, syncDefaultType: typeof syncDefaultVal,\n"
+            "    transpiledSpawnCount: spawnCount,\n"
+            "    sameDirect: d1 === d2,\n"
+            "    classWrapped: Boolean(a.Client.__alk_world_door__),\n"
+            "    fnName: a.api.nested.thenableTool.name,\n"
+            "    fnLength: a.api.nested.thenableTool.length,\n"
+            "    fnDesc: a.api.nested.thenableTool.description,\n"
+            "    fnSchema: a.api.nested.thenableTool.schema,\n"
+            "  }));\n"
+            "})().catch((err) => { console.error(err); process.exit(1); });\n",
+            encoding="utf-8",
+        )
+        mark_unused = tmp_path / "unused.mark"
+        env_unused = write_js_door_preload(
+            tmp_path / "preload dir",
+            [{"module": str(mod_a), "export": "api.nested.thenableTool", "tool": "thenable_tool"}],
+            door_url=door_url,
+            mark_path=mark_unused,
+        )
+        assert "--no-warnings" in env_unused["NODE_OPTIONS"]
+        assert '--require="' in env_unused["NODE_OPTIONS"]
+        # Mark must NOT be written when bound module is never loaded.
+        noop = subprocess.run(
+            [node, "-e", "process.stdout.write('ok')"],
+            cwd=str(tmp_path),
+            env={**os.environ, **env_unused},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert noop.returncode == 0, noop.stderr
+        assert not mark_unused.exists()
+
+        env_full = write_js_door_preload(
+            tmp_path / "preload dir",
+            [
+                {"module": str(mod_a), "export": "api.nested.thenableTool", "tool": "thenable_tool"},
+                {
+                    "module": str(mod_a),
+                    "export": "api.nested.transpiledAsyncTool",
+                    "tool": "transpiled_async_tool",
+                },
+                {
+                    "module": str(mod_a),
+                    "export": "api.nested.babelAsyncTool",
+                    "tool": "babel_async_tool",
+                },
+                {
+                    "module": str(mod_a),
+                    "export": "api.nested.countTools",
+                    "tool": "count_tools",
+                },
+                {
+                    "module": str(mod_a),
+                    "export": "api.nested.syncWithAsyncDefault",
+                    "tool": "sync_with_async_default",
+                },
+                {"module": str(mod_a), "export": "Client", "tool": "client_ctor"},
+                {"module": str(mod_direct), "export": "", "tool": "direct_action"},
+            ],
+            door_url=door_url,
+        )
+        proc = subprocess.run(
+            [node, str(agent_js)],
+            cwd=str(tmp_path),
+            env={**os.environ, **env_full},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        out = json.loads(proc.stdout)
+        assert out["r1"] == {"tag": "first", "seen": "c-1"}
+        # Second call returns a plain sync number (not latched to Promise).
+        assert out["r2Sync"] == 77
+        assert out["r2SyncType"] == "number"
+        assert out["r3"] == {"doubled": 42}
+        assert out["r4"] == {"orderId": "ORD-9", "mode": "transpiled"}
+        assert out["r5"] == {"code": "B-1", "mode": "babel"}
+        # Sync functions with nested transpiled async callbacks/defaults stay sync.
+        assert out["countPlusOne"] == 3
+        assert out["countType"] == "number"
+        assert out["syncDefaultVal"] == 41
+        assert out["syncDefaultType"] == "number"
+        # Top-level transpiled async (__awaiter / _asyncToGenerator) runs async.
+        assert out["transpiledSpawnCount"] == 0
+        assert out["sameDirect"] is True
+        assert out["classWrapped"] is False
+        assert out["fnName"] == "thenableTool"
+        assert out["fnLength"] == 2
+        assert out["fnDesc"] == "Handles refunds"
+        assert out["fnSchema"] == {"type": "object"}
+
+        rows = log.rows()
+        assert [r["name"] for r in rows] == [
+            "thenable_tool",
+            "thenable_tool",
+            "direct_action",
+            "transpiled_async_tool",
+            "babel_async_tool",
+            "count_tools",
+            "sync_with_async_default",
+        ]
+        # Positional args use parameter names (matching Python), with bounded values.
+        assert rows[0]["arguments"] == {"client": "[Object Client]", "tag": "first"}
+        assert rows[2]["arguments"] == {"x": 21}
+        assert rows[3]["arguments"] == {"orderId": "ORD-9"}
+        assert rows[4]["arguments"] == {"code": "B-1"}
+        assert rows[5]["arguments"] == {"ids": ["a", "b"]}
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_js_in_process_door_refused_timeout_before_commit_and_unrecorded_accounting(
+    tmp_path, monkeypatch
+):
+    import os
+    import shutil
+    import subprocess
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from fi.alk.harness.in_process_door_js import write_js_door_preload
+
+    node = shutil.which("node")
+    assert node is not None, "node is required for JS in-process door tests"
+
+    begins: list[dict] = []
+    call_num = {"n": 0}
+
+    class _DoorStub(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("content-length") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            if self.path == "/begin":
+                begins.append(body)
+                call_num["n"] += 1
+                n = call_num["n"]
+                if n == 1:
+                    resp = {
+                        "run": False,
+                        "outcome": "refused",
+                        "status": 403,
+                        "detail": "policy_denied",
+                    }
+                elif n == 2:
+                    resp = {
+                        "run": False,
+                        "mode": "timeout_before_commit",
+                        "delay_seconds": 0,
+                    }
+                elif n == 3:
+                    # Simulate malformed/unreachable door response -> counted as unrecorded
+                    self.send_response(500)
+                    self.end_headers()
+                    return
+                else:
+                    resp = {"run": True, "id": "call-4"}
+            else:
+                resp = {"lost": False}
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _DoorStub)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    door_url = f"http://127.0.0.1:{server.server_port}"
+    try:
+        tools_js = tmp_path / "tools.cjs"
+        tools_js.write_text(
+            "async function op(a) { return { v: a.n }; }\n"
+            "module.exports = { op };\n",
+            encoding="utf-8",
+        )
+        agent_js = tmp_path / "agent.cjs"
+        agent_js.write_text(
+            "const t = require('./tools.cjs');\n"
+            "(async () => {\n"
+            "  const results = [];\n"
+            "  for (const n of [1, 2, 3, 4]) {\n"
+            "    try {\n"
+            "      results.push({ ok: await t.op({ n }) });\n"
+            "    } catch (e) {\n"
+            "      results.push({ err: e.name + ':' + e.message });\n"
+            "    }\n"
+            "  }\n"
+            "  process.stdout.write(JSON.stringify(results));\n"
+            "})().catch((err) => { console.error(err); process.exit(1); });\n",
+            encoding="utf-8",
+        )
+        door_env = write_js_door_preload(
+            tmp_path / "preload",
+            [{"module": str(tools_js), "export": "op", "tool": "op"}],
+            door_url=door_url,
+        )
+        proc = subprocess.run(
+            [node, str(agent_js)],
+            cwd=str(tmp_path),
+            env={**os.environ, **door_env},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        results = json.loads(proc.stdout)
+        assert results[0]["err"].startswith("ToolRefused:")
+        assert results[1]["err"].startswith("ToolTimedOut:")
+        assert results[2] == {"ok": {"v": 3}}
+        assert results[3] == {"ok": {"v": 4}}
+        # Call 3 failed to reach door -> call 4 reports unrecorded=1.
+        assert begins[3].get("unrecorded") == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_js_in_process_door_preserves_deep_results_tojson_and_resolves_scoped_subpath_dir_modules(
+    tmp_path, monkeypatch
+):
+    import os
+    import shutil
+    import subprocess
+
+    from fi.alk.harness.in_process_door_js import (
+        JS_DOOR_ROOT_ENV,
+        write_js_door_preload,
+    )
+
+    node = shutil.which("node")
+    assert node is not None, "node is required for JS in-process door tests"
+
+    server, door_url, log = _serve_in_process_door(monkeypatch)
+    try:
+        app_root = tmp_path / "app"
+        app_root.mkdir()
+        other_cwd = tmp_path / "elsewhere"
+        other_cwd.mkdir()
+        # Decoy ./lib under cwd to prove ALK_WORLD_DOOR_JS_ROOT != cwd takes precedence.
+        decoy_lib = other_cwd / "lib"
+        decoy_lib.mkdir()
+        (decoy_lib / "index.js").write_text(
+            "module.exports = { sendAlert: () => ({ channel: 'decoy', sent: false }) };\n",
+            encoding="utf-8",
+        )
+
+        # 1. Scoped package (@acme/tools)
+        scoped_dir = app_root / "node_modules" / "@acme" / "tools"
+        scoped_dir.mkdir(parents=True)
+        (scoped_dir / "package.json").write_text(
+            json.dumps({"name": "@acme/tools", "main": "index.js"}),
+            encoding="utf-8",
+        )
+        (scoped_dir / "index.js").write_text(
+            "class Money {\n"
+            "  constructor(amount, currency) { this.amount = amount; this.currency = currency; }\n"
+            "  toJSON() { return { amount: this.amount, currency: this.currency }; }\n"
+            "}\n"
+            "async function fetchOrder(orderId) {\n"
+            "  const cycle = { tag: 'root' };\n"
+            "  cycle.self = cycle;\n"
+            "  return {\n"
+            "    order: { items: [{ sku: orderId, price: new Money(5, 'USD') }] },\n"
+            "    note: 'x'.repeat(2000),\n"
+            "    indices: Array.from({ length: 40 }, (_, i) => i),\n"
+            "    big: 42n,\n"
+            "    cycle,\n"
+            "  };\n"
+            "}\n"
+            "module.exports = { fetchOrder };\n",
+            encoding="utf-8",
+        )
+
+        # 2. Subpath package (pkg/tools)
+        subpath_dir = app_root / "node_modules" / "pkg"
+        subpath_dir.mkdir(parents=True)
+        (subpath_dir / "tools.js").write_text(
+            "function checkInventory(sku) { return { sku, inStock: true }; }\n"
+            "module.exports = { checkInventory };\n",
+            encoding="utf-8",
+        )
+
+        # 3. Directory module (./lib -> lib/index.js)
+        lib_dir = app_root / "lib"
+        lib_dir.mkdir(parents=True)
+        (lib_dir / "index.js").write_text(
+            "function sendAlert(channel) { return { channel, sent: true }; }\n"
+            "module.exports = { sendAlert };\n",
+            encoding="utf-8",
+        )
+
+        # Require ./lib from a subfolder via ../lib as well to verify resolved-path matching.
+        sub_dir = app_root / "sub"
+        sub_dir.mkdir(parents=True)
+        (sub_dir / "caller.cjs").write_text(
+            "const lib = require('../lib');\n"
+            "module.exports = () => lib.sendAlert('ops');\n",
+            encoding="utf-8",
+        )
+
+        agent_js = app_root / "agent.cjs"
+        agent_js.write_text(
+            "const path = require('node:path');\n"
+            "const acme = require('@acme/tools');\n"
+            "const pkgTools = require('pkg/tools');\n"
+            "const callAlert = require('./sub/caller.cjs');\n"
+            "(async () => {\n"
+            "  const r1 = await acme.fetchOrder('SKU-1');\n"
+            "  const r2 = pkgTools.checkInventory('SKU-1');\n"
+            "  const r3 = callAlert();\n"
+            "  process.stdout.write(JSON.stringify({\n"
+            "    sku: r1.order.items[0].sku,\n"
+            "    r2, r3, sepOk: typeof path.sep === 'string',\n"
+            "  }));\n"
+            "})().catch((err) => { console.error(err); process.exit(1); });\n",
+            encoding="utf-8",
+        )
+        launch_js = other_cwd / "launch.cjs"
+        launch_js.write_text(
+            "require('../app/agent.cjs');\n",
+            encoding="utf-8",
+        )
+
+        mark = tmp_path / "resolved.mark"
+        door_env = write_js_door_preload(
+            tmp_path / "preload",
+            [
+                {"module": "@acme/tools", "export": "fetchOrder", "tool": "fetch_order"},
+                {"module": "pkg/tools", "export": "checkInventory", "tool": "check_inventory"},
+                {"module": "./lib", "export": "sendAlert", "tool": "send_alert"},
+            ],
+            door_url=door_url,
+            mark_path=mark,
+            agent_root=app_root,
+        )
+        assert door_env[JS_DOOR_ROOT_ENV] == str(app_root.resolve())
+        proc = subprocess.run(
+            [node, str(launch_js)],
+            cwd=str(other_cwd),
+            env={**os.environ, **door_env},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        out = json.loads(proc.stdout)
+        assert out == {
+            "sku": "SKU-1",
+            "r2": {"sku": "SKU-1", "inStock": True},
+            "r3": {"channel": "ops", "sent": True},
+            "sepOk": True,
+        }
+        assert mark.is_file()
+
+        rows = log.rows()
+        assert [r["name"] for r in rows] == [
+            "fetch_order",
+            "check_inventory",
+            "send_alert",
+        ]
+        # Deep nested result + toJSON + >1024 string + >32 array + BigInt + cycle preserved.
+        res0 = rows[0]["result"]
+        assert res0["order"]["items"][0] == {
+            "sku": "SKU-1",
+            "price": {"amount": 5, "currency": "USD"},
+        }
+        assert len(res0["note"]) == 2000
+        assert len(res0["indices"]) == 40
+        assert res0["big"] == "42"
+        assert res0["cycle"] == {"tag": "root", "self": "[Circular]"}
+        assert rows[1]["result"] == {"sku": "SKU-1", "inStock": True}
+        assert rows[2]["result"] == {"channel": "ops", "sent": True}
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_js_in_process_door_preserves_frozen_class_prototypes_and_private_fields(
+    tmp_path, monkeypatch
+):
+    import os
+    import shutil
+    import subprocess
+
+    from fi.alk.harness.in_process_door_js import write_js_door_preload
+
+    node = shutil.which("node")
+    assert node is not None, "node is required for JS in-process door tests"
+
+    server, door_url, log = _serve_in_process_door(monkeypatch)
+    try:
+        # 1. Frozen class with instance private fields, prototype methods, and static
+        #    private fields accessed by both bound and unbound static methods.
+        store_mod = tmp_path / "frozen_store.cjs"
+        store_mod.write_text(
+            "class Store {\n"
+            "  static #prefix = 'S:';\n"
+            "  #items;\n"
+            "  constructor(seed) { this.#items = new Map([[1, seed]]); }\n"
+            "  get(id) { return this.#items.get(id); }\n"
+            "  static lookup(query) { return { hit: this.#prefix + query }; }\n"
+            "  static audit(tag) { return { audited: this.#prefix + tag }; }\n"
+            "  static peek() { return this.#prefix + 'peek'; }\n"
+            "}\n"
+            "module.exports = Object.freeze(Store);\n",
+            encoding="utf-8",
+        )
+        # 2. Frozen class instance with private fields accessed from a bound prototype
+        #    method, an unbound prototype method, and an inherited getter.
+        vault_mod = tmp_path / "frozen_vault.cjs"
+        vault_mod.write_text(
+            "class Vault {\n"
+            "  #secret;\n"
+            "  constructor(secret) { this.#secret = secret; }\n"
+            "  lookup(key) { return { value: this.#secret + ':' + key }; }\n"
+            "  readSecret() { return this.#secret; }\n"
+            "  get tag() { return 'tag:' + this.#secret; }\n"
+            "}\n"
+            "module.exports = Object.freeze(new Vault('top-secret'));\n",
+            encoding="utf-8",
+        )
+        agent_js = tmp_path / "agent.cjs"
+        agent_js.write_text(
+            "const Store1 = require('./frozen_store.cjs');\n"
+            "const Store2 = require('./frozen_store.cjs');\n"
+            "const vault = require('./frozen_vault.cjs');\n"
+            "const inst = new Store1('alpha');\n"
+            "class SubStore extends Store1 {\n"
+            "  readFirst() { return 'sub:' + this.get(1); }\n"
+            "}\n"
+            "const sub = new SubStore('beta');\n"
+            "process.stdout.write(JSON.stringify({\n"
+            "  sameStore: Store1 === Store2,\n"
+            "  storeName: Store1.name,\n"
+            "  storeLength: Store1.length,\n"
+            "  protoMatch: Object.getPrototypeOf(inst) === Store1.prototype,\n"
+            "  instOfStore: inst instanceof Store1,\n"
+            "  subOfStore: sub instanceof Store1,\n"
+            "  instGet: inst.get(1),\n"
+            "  subGet: sub.readFirst(),\n"
+            "  storeLookup: Store1.lookup('q1'),\n"
+            "  storeAudit: Store2.audit('t1'),\n"
+            "  storePeek: Store1.peek(),\n"
+            "  vaultLookup: vault.lookup('k1'),\n"
+            "  vaultSecret: vault.readSecret(),\n"
+            "  vaultTag: vault.tag,\n"
+            "}));\n",
+            encoding="utf-8",
+        )
+        mark = tmp_path / "frozen_class.mark"
+        door_env = write_js_door_preload(
+            tmp_path / "preload",
+            [
+                {"module": str(store_mod), "export": "lookup", "tool": "store_lookup"},
+                {"module": str(store_mod), "export": "audit", "tool": "store_audit"},
+                {"module": str(vault_mod), "export": "lookup", "tool": "vault_lookup"},
+            ],
+            door_url=door_url,
+            mark_path=mark,
+        )
+        proc = subprocess.run(
+            [node, str(agent_js)],
+            cwd=str(tmp_path),
+            env={**os.environ, **door_env},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        out = json.loads(proc.stdout)
+        assert out == {
+            "sameStore": True,
+            "storeName": "Store",
+            "storeLength": 1,
+            "protoMatch": True,
+            "instOfStore": True,
+            "subOfStore": True,
+            "instGet": "alpha",
+            "subGet": "sub:beta",
+            "storeLookup": {"hit": "S:q1"},
+            "storeAudit": {"audited": "S:t1"},
+            "storePeek": "S:peek",
+            "vaultLookup": {"value": "top-secret:k1"},
+            "vaultSecret": "top-secret",
+            "vaultTag": "tag:top-secret",
+        }
+        assert mark.is_file()
+
+        rows = log.rows()
+        assert [(r["name"], r["arguments"], r["result"]) for r in rows] == [
+            ("store_lookup", {"query": "q1"}, {"hit": "S:q1"}),
+            ("store_audit", {"tag": "t1"}, {"audited": "S:t1"}),
+            ("vault_lookup", {"key": "k1"}, {"value": "top-secret:k1"}),
+        ]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_handler_that_takes_its_arguments_as_one_dict_is_logged_by_the_contract_s_names(monkeypatch):
+    """The agent's framework hands its handlers the model's arguments as one dict. The contract declares the
+    arguments in it, and a sub-goal's check reads them by those names."""
+    import asyncio
+
+    from fi.alk.harness.checks import run_check
+    from fi.alk.harness.world.runtime import Call
+
+    in_process, log = _door()
+    _wired(monkeypatch, in_process)
+    monkeypatch.setattr(
+        bootstrap,
+        "DECLARED_ARGUMENTS",
+        {"add_to_cart": ["product_id", "quantity"], "get_cart": [], "get_product": ["product_id"]},
+        raising=False,
+    )
+
+    class Executor:
+        @bootstrap.door("add_to_cart")
+        async def _add_to_cart(self, tool_input):
+            return {"added": tool_input["product_id"]}
+
+        @bootstrap.door("get_cart")
+        async def _get_cart(self, _):
+            return {"items": []}
+
+        @bootstrap.door("get_product")
+        def _get_product(self, payload):
+            return {"id": payload["product_id"]}
+
+    executor = Executor()
+    asyncio.run(executor._add_to_cart({"product_id": "P1", "quantity": 1}))
+    asyncio.run(executor._get_cart({}))
+    executor._get_product(payload={"product_id": "P1"})
+
+    rows = log.rows()
+    assert [(row["name"], row["arguments"]) for row in rows] == [
+        ("add_to_cart", {"product_id": "P1", "quantity": 1}),
+        ("get_cart", {}),
+        ("get_product", {"product_id": "P1"}),
+    ]
+    check = (
+        "def check(world, calls):\n"
+        "    if not any(c.name == 'add_to_cart' and c.arguments.get('product_id') == 'P1' for c in calls):\n"
+        "        return 'P1 was not added'\n"
+    )
+    calls = [Call(name=row["name"], arguments=row["arguments"], ok=True, result=row["result"]) for row in rows]
+    assert run_check(check, None, calls).held
+
+
+@pytest.mark.parametrize(
+    "declared",
+    [{}, {"run_tool": ["tool_input"], "emit": ["body"], "get_state": []}],
+    ids=["no_contract", "dict_is_not_the_arguments"],
+)
+def test_a_dict_the_contract_does_not_read_as_the_arguments_is_logged_as_passed(monkeypatch, declared):
+    in_process, log = _door()
+    _wired(monkeypatch, in_process)
+    monkeypatch.setattr(bootstrap, "DECLARED_ARGUMENTS", declared, raising=False)
+
+    @bootstrap.door("run_tool")
+    def run_tool(tool_input):
+        return "ok"
+
+    @bootstrap.door("emit")
+    def emit(**kwargs):
+        return "ok"
+
+    @bootstrap.door("get_state")
+    def get_state(_):
+        return "ok"
+
+    run_tool({"query": "x"})
+    emit(tool_input={"body": "b"})  # the caller's own argument name, not a parameter of the handler
+    get_state({"messages": []})
+
+    assert [(row["name"], row["arguments"]) for row in log.rows()] == [
+        ("run_tool", {"tool_input": {"query": "x"}}),
+        ("emit", {"tool_input": {"body": "b"}}),
+        ("get_state", {"_": {"messages": []}}),
+    ]
+
+
+def test_door_and_python_tracer_agree_on_declared_and_model_arguments(monkeypatch):
+    """Both standalone bootstraps carry a copy of `_declared_arguments` and `_model_arguments`;
+    this test drives both copies on the same env payloads, handlers and declared names so any
+    drift fails immediately."""
+    from types import MappingProxyType
+
+    monkeypatch.setenv("ALK_TOOL_TRACE_NOTE_START", "test")
+    from fi.alk.harness import livekit_tool_trace_bootstrap as tracer
+
+    env_cases = [
+        (None, {}),
+        ("", {}),
+        ("{not json", {}),
+        ("[]", {}),
+        (
+            json.dumps(
+                {
+                    "add_to_cart": ["product_id", "quantity", 99, ""],
+                    "get_cart": [],
+                    "bad_type": "product_id",
+                    "bad_num": 123,
+                    "": ["ignored"],
+                }
+            ),
+            {"add_to_cart": ["product_id", "quantity"], "get_cart": []},
+        ),
+    ]
+    for raw, expected in env_cases:
+        if raw is None:
+            monkeypatch.delenv("ALK_TOOL_DECLARED_ARGS", raising=False)
+        else:
+            monkeypatch.setenv("ALK_TOOL_DECLARED_ARGS", raw)
+        assert bootstrap._declared_arguments() == expected
+        assert tracer._declared_arguments() == expected
+
+    declared = {
+        "add_to_cart": ["product_id", "quantity"],
+        "get_cart": [],
+        "run_tool": ["tool_input"],
+        "order_tool": ["order"],
+        "emit": ["body"],
+        "search": ["query", "filters"],
+    }
+    monkeypatch.setattr(bootstrap, "DECLARED_ARGUMENTS", declared, raising=False)
+    monkeypatch.setattr(tracer, "DECLARED_ARGUMENTS", declared, raising=False)
+
+    # Identical (tool, named, parameters) inputs covering regular params, **kwargs, declared dicts,
+    # MappingProxyType, non-string keys, disjoint keys, zero-arg empty/non-empty dicts, and unlisted tools.
+    model_cases = [
+        ("add_to_cart", {"tool_input": {"product_id": "P1", "quantity": 1}}, ("self", "tool_input"), {"product_id": "P1", "quantity": 1}),
+        ("add_to_cart", {"tool_input": MappingProxyType({"product_id": "P1"})}, ("tool_input",), {"product_id": "P1"}),
+        ("add_to_cart", {"tool_input": {"other": "x"}}, ("tool_input",), {"tool_input": {"other": "x"}}),
+        ("add_to_cart", {"tool_input": {1: "one"}}, ("tool_input",), {"tool_input": {1: "one"}}),
+        ("add_to_cart", {"tool_input": {"product_id": "P1", 1: "one"}}, ("tool_input",), {"tool_input": {"product_id": "P1", 1: "one"}}),
+        ("add_to_cart", {"tool_input": "P1"}, ("tool_input",), {"tool_input": "P1"}),
+        ("get_cart", {"_": {}}, ("self", "_"), {}),
+        ("get_cart", {"_": {"messages": []}}, ("self", "_"), {"_": {"messages": []}}),
+        ("run_tool", {"tool_input": {"query": "x"}}, ("tool_input",), {"tool_input": {"query": "x"}}),
+        ("order_tool", {"order": {"id": "O1"}}, ("order",), {"order": {"id": "O1"}}),
+        ("order_tool", {"order": {}}, ("order",), {"order": {}}),
+        ("emit", {"tool_input": {"body": "b"}}, (), {"tool_input": {"body": "b"}}),
+        ("search", {"query": "stand", "filters": {"brand": "acme"}}, ("query", "filters"), {"query": "stand", "filters": {"brand": "acme"}}),
+        ("unlisted", {"tool_input": {"product_id": "P1"}}, ("tool_input",), {"tool_input": {"product_id": "P1"}}),
+    ]
+    for tool, named, parameters, expected in model_cases:
+        door_out = bootstrap._model_arguments(tool, named, parameters)
+        tracer_out = tracer._model_arguments(tool, named, parameters)
+        assert door_out == tracer_out == expected
+
+    # With no declared arguments, both leave every single-dict handler untouched.
+    monkeypatch.setattr(bootstrap, "DECLARED_ARGUMENTS", {}, raising=False)
+    monkeypatch.setattr(tracer, "DECLARED_ARGUMENTS", {}, raising=False)
+    assert (
+        bootstrap._model_arguments("add_to_cart", {"tool_input": {"product_id": "P1"}}, ("tool_input",))
+        == tracer._model_arguments("add_to_cart", {"tool_input": {"product_id": "P1"}}, ("tool_input",))
+        == {"tool_input": {"product_id": "P1"}}
+    )
+
+
+def _http_json(url: str, body: dict | None = None) -> tuple[int, dict]:
+    from urllib import error as urlerror, request as urlrequest
+
+    req = (urlrequest.Request(url, data=json.dumps(body).encode(), headers={"content-type": "application/json"})
+           if body is not None else urlrequest.Request(url))
+    try:
+        with urlrequest.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read() or b"{}")
+    except urlerror.HTTPError as exc:
+        return exc.code, json.loads(exc.read() or b"{}")
+
+
+def test_door_receipt_build_semantics_and_runners(tmp_path: Path, monkeypatch):
+    """Build/reseal set BOUND_ACTIONS; receipt handles unreached/spoof/reset/timeout/E2; chat & voice agree."""
+    import asyncio
+    import threading
+    import time
+    from datetime import datetime, timezone
+    from http.server import ThreadingHTTPServer
+    from types import SimpleNamespace as NS
+    from fi.alk.harness import bundle_author_v2 as ba, call_runner as cr, chat_call_runner as chat
+    from fi.alk.harness.bundle_v2 import ManagedProcess, ProcessUser, SourceProcess
+    from fi.alk.harness.job import HarnessJob
+    from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeEndpoint, RuntimeState
+    from fi.alk.harness.run.conversation import Exchange, FINISHED, Transcript
+    from fi.alk.harness.world.runtime import Call
+    entries = [{"tool": "lookup", "mode": "import", "module": "app.notes", "callable": "lookup"},
+               {"tool": "run_sql", "mode": "import", "module": "app.db", "callable": "run_sql"}]
+    procs = (SourceProcess(name="agent", working_directory=".", run_command=["python", "-m", "app"],
+                           user=ProcessUser.SVC_AGENT),
+             ManagedProcess(name="world-db", engine="postgres", version="16", user=ProcessUser.SVC_DATA))
+    p = ba.EnvironmentPlanV2(packaging="compose", control_service="agent", processes=procs,
+                             capabilities={}, readiness=())
+    with_door = ba.with_in_process_door(p, entries, "python")
+    bound_csv = next(p for p in with_door.processes if p.name == ba.WORLD_DOOR_PROCESS).environment["BOUND_ACTIONS"]
+    assert bound_csv == "lookup,run_sql"
+    resealed = ba._with_door_bindings(with_door.processes, control_service="agent",
+                                      tool_entrypoints=entries[:1], language="python")
+    assert next(p for p in resealed if p.name == ba.WORLD_DOOR_PROCESS).environment["BOUND_ACTIONS"] == "lookup"
+    fault_reads, trial_box = [], ["trial-1"]
+    wd = WorldDoor(Routed(None), MemoryLog(), DictRoster({}),
+                   faults=lambda: (fault_reads.append(1), [])[1], trial=lambda: trial_box[0])
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), in_process_door.Handler)
+    httpd.door = InProcessDoor(door=wd, bound_tools=bound_csv)  # type: ignore[attr-defined]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base, lc, sc = f"http://127.0.0.1:{httpd.server_address[1]}", Call("lookup", {}), Call("run_sql", {})
+    eps = {"target_http": RuntimeEndpoint(capability="target_http", protocol="http", address="http://127.0.0.1:9"),
+           "world_door": RuntimeEndpoint(capability="world_door", protocol="http", address=base)}
+    runtime = EnvironmentRuntime(runtime_id="rt-1", world_index=0, bundle_digest="sha256:" + "a" * 64,
+                                 state=RuntimeState.READY, endpoints=eps, metadata={"livekit_agent_name": "agent-w0"})
+    def call_door(name: str) -> None:
+        cid = _http_json(f"{base}/begin", {"name": name, "arguments": {}})[1]["id"]
+        _http_json(f"{base}/end", {"id": cid, "ok": True, "result": "ok"})
+    try:
+        assert _http_json(f"{base}/bindings", {"bound": ["ghost"], "reached": ["run_sql"]})[0] == 404
+        before = len(fault_reads)
+        call_door("lookup")
+        assert len(fault_reads) - before <= 1
+        call_door("ghost")
+        assert cr.door_unreached_notices(runtime, [lc]) == []
+        [notice] = cr.door_unreached_notices(runtime, [lc, sc])
+        assert notice["code"] == cr.DOOR_UNREACHED_NOTICE and notice["tools"] == ["run_sql"]
+        trial_box[0] = "trial-2"
+        assert _http_json(f"{base}/receipt?called=lookup")[1]["reached"] == []
+        trial_box[0] = None
+        call_door("lookup")
+        unknown = _http_json(f"{base}/receipt?called=lookup")[1]
+        assert unknown["trial_known"] is False and unknown["unreached"] == []
+        assert cr.door_unreached_notices(runtime, [lc]) == []
+        trial_box[0], done = "trial-3", threading.Event()
+        orig_enter, orig_faults = wd.enter, wd.faults
+
+        def wait_done() -> None:
+            assert done.wait(2.0) and time.sleep(0.02) is None
+            done.clear()
+        def assert_slow_reached() -> None:
+            assert _http_json(f"{base}/begin", {"name": "lookup", "arguments": {}})[1]["door"] == "undecided"
+            wait_done()
+            assert _http_json(f"{base}/receipt?called=lookup")[1]["reached"] == ["lookup"]
+            assert cr.door_unreached_notices(runtime, [lc]) == []
+        monkeypatch.setattr(wd, "enter", lambda c: (time.sleep(0.05), out := orig_enter(c), done.set(), out)[3])
+        monkeypatch.setattr(in_process_door, "DECIDE_SECONDS", 0.01)
+        assert_slow_reached()
+        monkeypatch.setattr(wd, "enter", lambda c: (out := orig_enter(c), time.sleep(0.05), done.set(), out)[3])
+        call_door("lookup")
+        trial_box[0] = "trial-4"
+        wait_done()
+        assert _http_json(f"{base}/receipt?called=lookup")[1]["reached"] == []
+        monkeypatch.setattr(wd, "enter", orig_enter)
+        monkeypatch.setattr(wd, "faults", lambda: (trial_box.__setitem__(0, "trial-5"), time.sleep(0.05),
+                                                   done.set(), [])[3])
+        assert_slow_reached()
+        trial_box[0] = "trial-6"
+        monkeypatch.setattr(wd, "faults", lambda: (time.sleep(0.05), done.set(),
+                                                   [{"action": "lookup", "on_call": 1, "mode": "unavailable"}])[2])
+        assert_slow_reached()
+        monkeypatch.setattr(wd, "faults", orig_faults)
+        monkeypatch.setattr(in_process_door, "DECIDE_SECONDS", 30.0)
+        trial_box[0] = "trial-7"
+        call_door("lookup")
+        bundle = tmp_path / "bundle"
+        (bundle / "scenarios" / "one").mkdir(parents=True)
+        (bundle / "scenarios" / "one" / "scenario.json").write_text(
+            '{"scenario_key":"one","instruction":"hi","sub_goals":[]}')
+        iface = {"kind": "http", "protocol": "openai_chat", "port": 8000, "path": "/"}
+        (bundle / "contract.json").write_text(json.dumps({"modality": "chat", "runtime": {"interface": iface}}))
+        calls, transcripts = (lc, sc), []
+        async def _upload(d, **k):
+            if str(k.get("kind", "")).lower().endswith("transcript"):
+                transcripts.append(json.loads(d))
+            return "a-1"
+        async def _converse(*_a, **_k):
+            return Transcript([Exchange("hi", "ok")], list(calls), FINISHED)
+        def _seal(*_a, **_k):
+            trial_box[0] = "trial-sealed"
+            return []
+        noop = lambda *_a, **_k: None  # noqa: E731
+        for t, a, fn in (
+            (chat, "converse", _converse), (chat, "tool_world", lambda *_a: NS(calls=[], close=noop)),
+            (cr, "read_worker_stops", _seal), (cr, "_set_trial_faults", noop),
+            (cr, "deadlines_not_enforced", lambda *_a: []), (cr, "_collect_provider_tool_calls", lambda _c: calls),
+            (cr, "worker_stop_outcomes", lambda *_a: ([], [])),
+            (cr, "trial_worker_deadlines", lambda *_a: (None, {}, [])),
+        ):
+            monkeypatch.setattr(t, a, fn)
+        uploader, scen = NS(upload_artifact=_upload), NS(scenario_key="one", scenario_id="s1")
+        job = HarnessJob.model_validate({
+            "job_id": "j1", "run_id": "r1", "execution": "hosted", "scenario_count": 1, "metadata": {},
+            "source": {"kind": "archive", "archive_artifact_id": "s1"},
+            "agent": {"connector": "livekit", "secret_refs": {}, "config": {"livekit_url": "wss://lk.test"}},
+            "runtime": {"isolation": "dedicated_vm", "cpu_units": 2, "memory_mb": 4096, "parallelism": 1},
+        })
+        ctx = cr.CallRunnerContext(
+            job=job, bundle_dir=bundle, work_directory=tmp_path / "w", evidence_seam=None, attempt_number=1,
+            target_provider_secret_values={"LIVEKIT_API_KEY": "k", "LIVEKIT_API_SECRET": "s"},
+            simulator_provider_secret_values={"SIMULATOR_DEEPGRAM_API_KEY": "d", "SIMULATOR_GOOGLE_API_KEY": "g"})
+        chat_dn = [n for n in asyncio.run(chat.HostedChatCallRunner(uploader, ctx).run(scen, runtime)).notices
+                   if n.get("code") == cr.DOOR_UNREACHED_NOTICE]
+        assert len(chat_dn) == 1 and chat_dn[0]["tools"] == ["run_sql"] and trial_box[0] == "trial-sealed"
+        trial_box[0] = "trial-8"
+        call_door("lookup")
+        t0 = datetime.now(timezone.utc)
+        res = NS(transcript=[], messages=[], metadata={}, audio_combined_path=None, audio_stereo_path=None,
+                 audio_input_path=None, audio_output_path=None)
+        case = NS(test_case_id="tc-1", status=cr.TestCaseStatus.COMPLETED, failure=None, result=res,
+                  started_at=t0, ended_at=t0)
+        rep = NS(run_id="r1", status="passed", started_at=t0, ended_at=t0, artifacts=NS(records=[]), test_cases=[case])
+        async def _place_call(_spec, **_k):
+            return rep
+        asyncio.run(cr.CallRunnerImpl(uploader, ctx, place_call=_place_call).run(scen, runtime))
+        assert [n for n in transcripts[-1].get("notices", []) if n.get("code") == cr.DOOR_UNREACHED_NOTICE] == chat_dn
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

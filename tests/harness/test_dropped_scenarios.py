@@ -6,6 +6,7 @@ back. Proving is stubbed: these tests pin what is recorded, restored and reporte
 
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -368,27 +369,40 @@ def test_editing_a_restored_scenario_is_not_refused(tmp_path):
 def _restore_with(tmp_path, monkeypatch, proof_for):
     root = _drop_cancels(_v4(tmp_path))
     _environment(root, cancel=True)
-    monkeypatch.setattr(nudge, "prove", lambda scenario, *_args, **_kwargs: proof_for(scenario.scenario_key))
+
+    def prove(scenario, *_args, as_written=False, **_kwargs):
+        return replace(proof_for(scenario.scenario_key), as_written=as_written)
+
+    monkeypatch.setattr(nudge, "prove", prove)
     server, kept, _ = _suite_turn(root, "v7", "v4")
     said = _call(server, "report_update", {"changed": True, "notes": "restored"})
     assert not said.get("is_error"), said
     return root, kept, _result(root)
 
 
-def test_a_restored_scenario_without_a_negative_control_is_not_restored(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("controls", "reason"),
+    [
+        ([], "no negative control"),
+        ([{**_RAN[0], "ran": True, "failing": ["shared-goal"]}], "booking-cancelled"),
+    ],
+    ids=["missing-control", "misses-case-goal"],
+)
+def test_restore_requires_a_control_that_checks_the_case_goal(tmp_path, monkeypatch, controls, reason):
     def proof_for(key):
-        controls = [] if key == "cancels-a-booking" else _RAN
-        return Proof(ready=True, solvable=True, vacuous=False, controls=controls)
+        if key == "cancels-a-booking":
+            return Proof(ready=True, solvable=True, vacuous=False, controls=controls, case_goals=["booking-cancelled"])
+        return Proof(ready=True, solvable=True, vacuous=False, controls=_RAN)
 
     root, kept, result = _restore_with(tmp_path, monkeypatch, proof_for)
 
     assert [one["key"] for one in result["restored"]] == ["cancels-after-a-change", "cancels-the-only-booking"]
     assert all(one["proof"] == "proved" for one in result["restored"])
     [failed] = result["restore_failed"]
-    assert failed["key"] == "cancels-a-booking" and "no negative control" in failed["why"]
+    assert failed["key"] == "cancels-a-booking" and reason in failed["why"]
     assert "cancels-a-booking" not in {one.scenario_key for one in load_scenarios(root)}
     assert "cancels-a-booking" not in {one.scenario_key for one in kept}
-    assert "no negative control" in dropped.load(root)["cancels-a-booking"]["restore_failed"]
+    assert reason in dropped.load(root)["cancels-a-booking"]["restore_failed"]
 
 
 # The cancel tool runs inside the agent, so its assumed step leaves the world the state check reads unchanged (the

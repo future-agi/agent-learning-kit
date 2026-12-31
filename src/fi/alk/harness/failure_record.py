@@ -1,11 +1,13 @@
 """The structured record of why a hosted check or build failed, written beside its work.
 
 It records, from the error itself, whose failure the harness believes it was: ``domain`` is
-``harness`` (a bug or capacity limit of ours), ``world`` (a process the harness adds to the
-generated world failed for a reason of ours) or ``agent`` (anything else, the agent's code and
-services included). ``message`` is one redacted line of the harness's own text; the agent's
-output, which follows it in the error, is never copied. It adds detail for a reader; the
-platform still decides whose failure it was from the guest log's phase line.
+``harness`` (a bug or capacity limit of ours, including untyped ``phase="scenarios"`` failures
+with no ``ProcessRuntimeError``), ``world`` (a process the harness adds to the generated world
+failed for a reason of ours) or ``agent`` (anything else, including typed ``ProcessRuntimeError``s
+on the agent process during runtime or scenario reset). ``message`` is one redacted line of the
+harness's own text; the agent's output, which follows it in the error, is never copied. It adds
+detail for a reader; the platform still decides whose failure it was from the guest log's phase
+line.
 
 The file is diagnostic only. The tested agent runs under the same OS user and can write
 ``/work``, so nothing may treat ``domain`` as authoritative (for gating a run or deciding who
@@ -42,6 +44,7 @@ _HARNESS_CODES = frozenset(
         "store_statement_failed",
         "resource_capacity_unknown",
         "resource_capacity_unavailable",
+        "runtime_isolation_failed",
     }
 )
 # A seed that failed only for the harness's own fingerprint check.
@@ -79,17 +82,38 @@ def _typed(exc: BaseException) -> tuple[str, str, str | None, str] | None:
     return found.groups() if found else None  # type: ignore[return-value]
 
 
-def _diagnostic_codes(exc: BaseException) -> set[str]:
-    """The codes of the structured diagnostics the failure carries, nearest first."""
+def _diagnostic_codes(exc: BaseException) -> tuple[str, ...]:
+    """The codes of the structured diagnostics the failure carries, nearest first, in order."""
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
         seen.add(id(current))
         diagnostics = getattr(current, "diagnostics", None) or ()
         if diagnostics:
-            return {str(getattr(item, "code", "")) for item in diagnostics}
+            return tuple(str(getattr(item, "code", "")) for item in diagnostics)
         current = current.__cause__ or current.__context__
-    return set()
+    return ()
+
+
+def _soft_problem_codes(exc: BaseException) -> tuple[str, ...]:
+    """The codes of soft problems carried by ``exc`` or its explicit ``__cause__`` chain.
+
+    Deliberately skips ``__context__`` so an unrelated hard exception raised inside an ``except``
+    block never inherits a stale CUA soft-certification code.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        problems = getattr(current, "soft_problems", None) or ()
+        if problems:
+            return tuple(
+                str(getattr(item, "code", "")).strip()
+                for item in problems
+                if str(getattr(item, "code", "")).strip()
+            )
+        current = current.__cause__
+    return ()
 
 
 def _own_text(exc: BaseException) -> str:
@@ -97,9 +121,24 @@ def _own_text(exc: BaseException) -> str:
 
 
 def _domain(
-    phase: str, typed: tuple[str, str, str | None, str] | None, codes: set[str]
+    phase: str,
+    typed: tuple[str, str, str | None, str] | None,
+    codes: set[str],
+    *,
+    soft_codes: tuple[str, ...] = (),
 ) -> str:
     """Whose failure this is, decided here from the error itself: the one rule, which the platform reads as `domain`."""
+    if typed is not None and (
+        typed[1] == "runtime_isolation_failed"
+        or "runtime_spawn_infrastructure_failed" in codes
+    ):
+        return "harness"
+    if typed is None and any(
+        code.startswith("cua_certification_failed") for code in (*soft_codes, *codes)
+    ):
+        return "harness"
+    if phase == "scenarios" and typed is None:
+        return "harness"
     if phase != "runtime" or typed is None:
         return "agent"
     _stage, code, process, _detail = typed
@@ -135,12 +174,36 @@ def record(
             }
         else:
             line = " ".join(redact_outbound_text(_own_text(exc)).split())
+            diag_codes = _diagnostic_codes(exc)
+            soft_codes = _soft_problem_codes(exc)
+            if typed:
+                code: str | None = typed[1]
+            else:
+                first_diag = next(
+                    (item.strip() for item in diag_codes if item.strip()), None
+                )
+                first_soft = next(
+                    (item.strip() for item in soft_codes if item.strip()), None
+                )
+                cause = getattr(exc, "cause", None)
+                cause_value = getattr(cause, "value", None)
+                code = (
+                    first_diag
+                    or first_soft
+                    or (
+                        cause_value
+                        if isinstance(cause_value, str) and cause_value
+                        else None
+                    )
+                )
             body = {
                 "schema_version": SCHEMA_VERSION,
-                "domain": _domain(phase, typed, _diagnostic_codes(exc)),
+                "domain": _domain(
+                    phase, typed, set(diag_codes), soft_codes=soft_codes
+                ),
                 "phase": phase,
                 "stage": typed[0] if typed else None,
-                "code": typed[1] if typed else None,
+                "code": code,
                 "process": typed[2] if typed else None,
                 "message": line[:_MESSAGE_CHARS],
             }

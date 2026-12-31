@@ -43,6 +43,11 @@ all = [
   "ray>=2.0.0",
 ]
 
+# Replaces the `fi` script that ai-evaluation<=1.1.0 installed (it crashed on every call) with a
+# retirement notice. agent-learning-kit declares no `fi` script, so the two do not conflict.
+[project.scripts]
+fi = "ai_evaluation._fi_cli:main"
+
 [project.urls]
 Homepage = "https://github.com/future-agi/agent-learning-kit"
 Repository = "https://github.com/future-agi/agent-learning-kit"

@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import sys
+from types import SimpleNamespace
 
 import pytest
 
 from fi.simulate.agent.wrapper import AgentWrapper
+from fi.simulate.agent.wrappers import OpenAIAgentWrapper
 from fi.simulate.endpoints import actor_sources
 from fi.simulate.endpoints.actor_sources import ActorSourceError
 from fi.simulate.endpoints.profiles import get_profile
@@ -88,33 +91,48 @@ def test_voice_profile_is_not_turn_based() -> None:
 # --------------------------------------------------------------------------- #
 # hosted security posture: caller-code kinds are denied in-process (deny-by-default)
 # --------------------------------------------------------------------------- #
-def _chat_spec(adapter: str, config: dict, secret_refs: dict | None = None) -> SimulationSpec:
+def _chat_spec(
+    adapter: str, config: dict, secret_refs: dict | None = None
+) -> SimulationSpec:
     target = AgentEndpointSpec(adapter=adapter, config=config)
     if secret_refs:
-        target = AgentEndpointSpec(adapter=adapter, config=config, secret_refs=secret_refs)
+        target = AgentEndpointSpec(
+            adapter=adapter, config=config, secret_refs=secret_refs
+        )
     return SimulationSpec(
         run_id="run_actor",
         environment=EnvironmentSpec(
-            adapter="chat", world_kind="conversation",
+            adapter="chat",
+            world_kind="conversation",
             config={"max_turns": 1, "min_turns": 1},
         ),
         target=target,
         simulator=SimulatorPolicySpec(adapter="synthetic_user"),
         scenario=Scenario(
             name="actor",
-            dataset=[Persona(persona={"name": "M"}, situation="s", outcome="status complete")],
+            dataset=[
+                Persona(persona={"name": "M"}, situation="s", outcome="status complete")
+            ],
         ),
     )
 
 
 def test_profile_runs_caller_code_flags() -> None:
-    for kind in ("callable", "python_callable", "import_object", "factory", "framework"):
+    for kind in (
+        "callable",
+        "python_callable",
+        "import_object",
+        "factory",
+        "framework",
+    ):
         assert get_profile(kind).runs_caller_code is True
     for kind in ("http", "system_prompt"):
         assert get_profile(kind).runs_caller_code is False
 
 
-@pytest.mark.parametrize("kind", ["python_callable", "import_object", "factory", "framework"])
+@pytest.mark.parametrize(
+    "kind", ["python_callable", "import_object", "factory", "framework"]
+)
 def test_code_actor_denied_in_hosted(monkeypatch, kind) -> None:
     monkeypatch.delenv("ALK_UNSAFE_INPROCESS_CODE_ACTORS", raising=False)
     spec = _chat_spec(kind, {"target": "builtins:exec"})
@@ -168,3 +186,49 @@ def test_local_import_object_end_to_end(monkeypatch) -> None:
     )
     report = asyncio.run(SimulationRunner().run(spec, target=target))
     assert report.status == RunStatus.COMPLETED
+
+
+class _RecordingCompletions:
+    def __init__(self) -> None:
+        self.requests: list[dict] = []
+
+    def create(self, **kwargs):
+        self.requests.append(kwargs)
+        message = SimpleNamespace(content="ok", tool_calls=None)
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+
+def test_openai_wrapper_default_model_is_served() -> None:
+    completions = _RecordingCompletions()
+    client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    asyncio.run(OpenAIAgentWrapper(client).call(SimpleNamespace(messages=[])))
+    assert completions.requests[0]["model"] == "gpt-5.6-sol"
+
+
+def test_system_prompt_actor_default_model_is_served(monkeypatch) -> None:
+    fake_openai = SimpleNamespace(AsyncOpenAI=lambda **kwargs: object())
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    actor = actor_sources.resolve_system_prompt({"system_prompt": "hi"})
+    assert actor.model == "gpt-5.6-sol"
+
+
+def test_openai_wrapper_and_system_prompt_actor_preserve_explicit_model(
+    monkeypatch,
+) -> None:
+    completions = _RecordingCompletions()
+    client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    asyncio.run(
+        OpenAIAgentWrapper(client, model="custom-model").call(
+            SimpleNamespace(messages=[])
+        )
+    )
+    assert completions.requests[0]["model"] == "custom-model"
+
+    fake_openai = SimpleNamespace(AsyncOpenAI=lambda **kwargs: object())
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    actor = actor_sources.resolve_system_prompt(
+        {"system_prompt": "hi", "model": "custom-model"}
+    )
+    assert actor.model == "custom-model"

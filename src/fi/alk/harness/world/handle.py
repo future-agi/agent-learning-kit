@@ -11,6 +11,7 @@ message naming what it did wrong rather than a `KeyError` or a driver traceback 
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import random
 import time
@@ -23,11 +24,14 @@ from typing import Any
 
 import requests
 
+from .. import adopted_state
 from .errors import (
     WorldQueryRejected,
     WorldReadOnly,
     WorldReservedName,
+    WorldStateInvalid,
     WorldStateTooLarge,
+    WorldStateWriteUnsupported,
     WorldUnavailable,
     WorldUsageError,
 )
@@ -77,6 +81,63 @@ def _catalogue_text(value: Any) -> str:
     return value.decode("utf-8") if isinstance(value, bytes) else str(value)
 
 
+def _refuse_change(*_args: Any, **_kwargs: Any) -> Any:
+    raise WorldReadOnly(
+        "state() on a read-only handle cannot be changed; ready() and check() only ever observe a run. "
+        "Copy it first to work on it."
+    )
+
+
+class _FrozenDict(dict):
+    """A mapping read through the read-only view: every change raises `WorldReadOnly`."""
+
+    __slots__ = ()
+    __init__ = __setitem__ = __delitem__ = __ior__ = _refuse_change
+    clear = pop = popitem = setdefault = update = _refuse_change
+
+    def __copy__(self) -> dict[Any, Any]:
+        return dict(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> dict[Any, Any]:
+        return {
+            copy.deepcopy(key, memo): copy.deepcopy(value, memo)
+            for key, value in self.items()
+        }
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (dict, (dict(self),))
+
+
+class _FrozenList(list):
+    """A list read through the read-only view: every change raises `WorldReadOnly`."""
+
+    __slots__ = ()
+    __init__ = __setitem__ = __delitem__ = __iadd__ = __imul__ = _refuse_change
+    append = extend = insert = pop = remove = clear = sort = reverse = _refuse_change
+
+    def __copy__(self) -> list[Any]:
+        return list(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> list[Any]:
+        return [copy.deepcopy(item, memo) for item in self]
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (list, (list(self),))
+
+
+def _frozen(value: Any) -> Any:
+    """``value`` with every mapping and list in it read-only."""
+    if isinstance(value, dict):
+        frozen_dict = dict.__new__(_FrozenDict)
+        dict.update(frozen_dict, ((key, _frozen(item)) for key, item in value.items()))
+        return frozen_dict
+    if isinstance(value, list):
+        frozen_list = list.__new__(_FrozenList)
+        list.extend(frozen_list, (_frozen(item) for item in value))
+        return frozen_list
+    return value
+
+
 @dataclass(frozen=True)
 class WorldCheckpoint:
     """Immutable mid-episode snapshot bundling DB state, workspaces, and live browser/desktop surface state."""
@@ -109,17 +170,14 @@ class HostedWorld(HttpObservationHandle):
         workspace_channel: WorkspaceClient | None = None,
         endpoints: Mapping[str, str] | None = None,
         observations=None,
-        isolated: bool = False,
+        isolated: bool = True,
         browser: Any = None,
         desktop: Any = None,
+        adopted_shapes: Mapping[str, Mapping[str, str]] | None = None,
     ) -> None:
         """Wrap `store` as the `World` surface for one scenario.
 
-        `isolated` is set for a world of a sealed environment release: its setup, ready and checks
-        are authored with that environment, so they run in the isolated child its handlers do.
-
-        In a phase worker, `workspace_channel` stands in for `workspace_roots`: the harness
-        process serves the workspace files (`workspace_channel.py`).
+        Hosted scenarios always require a namespace, even if a caller passes `isolated=False`.
 
         `baseline_row_counts` is keyed by the bare `pg_tables.tablename` value — no schema
         prefix, no quoting — for every table `public` held when the baseline was frozen. A
@@ -160,6 +218,11 @@ class HostedWorld(HttpObservationHandle):
             else (getattr(desktop, "browser", None) if desktop is not None else None)
         )
         self._desktop = desktop
+        self._adopted_shapes = (
+            {str(name): dict(shape) for name, shape in adopted_shapes.items()}
+            if adopted_shapes is not None
+            else None
+        )
         if _validate_baseline:
             self._require_baseline_coverage(self._visible_tables())
 
@@ -352,16 +415,15 @@ class HostedWorld(HttpObservationHandle):
         return {
             **self._http_client._execution_state(),
             "kind": "hosted",
-            "dsn": self._store.dsn(),
-            # How the world's store resets (`attached_world_store`): the phase worker's store does the same.
-            "admin_dsn": getattr(self._store, "_admin_dsn", None),
-            "restore_as_role": bool(getattr(self._store, "_restore_as_role", False)),
-            "reader_dsn": getattr(self._store, "_reader_dsn", None),
-            "log_dsn": getattr(self._store, "_log_dsn", None),
             "world_index": self.world_index,
             "rng": self.rng.getstate(),
-            "baseline": self._baseline_row_counts,
+            "capabilities": self.capabilities,
             "read_only": False,
+            **(
+                {"adopted_shapes": self._adopted_shapes}
+                if self._adopted_shapes is not None
+                else {}
+            ),
         }
 
     def _workspace_service(self, *, read_only: bool = False) -> WorkspaceService | None:
@@ -417,7 +479,34 @@ class HostedWorld(HttpObservationHandle):
             snapshots[name] = entries
         return snapshots
 
-    def state(self, table: str | None = None) -> dict[str, list[dict[str, Any]]]:
+    def state(self, table: str | None = None) -> dict[str, Any]:
+        """A snapshot of the public schema, or of one table in it, as scenario code reads it.
+
+        Every table is its rows (`_table_state`), except a collection the world carries from the
+        agent's own frozen state, which comes back in the shape the authoring world gives it.
+        """
+        return self._read_back(self._table_state(table), frozen=False)
+
+    def _read_back(
+        self, state: dict[str, list[dict[str, Any]]], *, frozen: bool
+    ) -> dict[str, Any]:
+        """``state`` with each carried collection in its authored shape, read-only when ``frozen``."""
+        if self._adopted_shapes is None:
+            return state
+        shaped: dict[str, Any] = {}
+        for name, rows in state.items():
+            shape = self._adopted_shapes.get(name)
+            if shape is None:
+                shaped[name] = rows
+                continue
+            try:
+                held = adopted_state.read_back(name, rows, shape)
+            except adopted_state.AdoptedStateError as exc:
+                raise WorldStateInvalid(f"{WorldStateInvalid.code}: {exc}") from None
+            shaped[name] = _frozen(held) if frozen else held
+        return shaped
+
+    def _table_state(self, table: str | None = None) -> dict[str, list[dict[str, Any]]]:
         """A snapshot of the public schema, or of one table in it.
 
         Bare `state()` leaves an over-cap table out of the snapshot rather than raising through
@@ -565,6 +654,7 @@ class HostedWorld(HttpObservationHandle):
         cannot silently acquire different semantics after moving to hosted Postgres.
         """
         self._reject_reserved(collection)
+        self._reject_carried("put", collection)
         if collection not in self._visible_tables():
             raise WorldUsageError(
                 f"{collection!r} is not a table in this world; hosted worlds cannot invent "
@@ -592,6 +682,7 @@ class HostedWorld(HttpObservationHandle):
     ) -> int:
         """Update matching records; return how many changed."""
         self._reject_reserved(collection)
+        self._reject_carried("change", collection)
         if collection not in self._visible_tables():
             raise WorldUsageError(
                 f"{collection!r} is not a table in this world; hosted worlds cannot invent "
@@ -608,6 +699,7 @@ class HostedWorld(HttpObservationHandle):
     def drop(self, collection: str, key: str = "", *, by: str = "") -> int:
         """Delete matching records, or every record when `key` is empty; return the count."""
         self._reject_reserved(collection)
+        self._reject_carried("drop", collection)
         if collection not in self._visible_tables():
             raise WorldUsageError(
                 f"{collection!r} is not a table in this world; hosted worlds cannot invent "
@@ -864,7 +956,16 @@ class HostedWorld(HttpObservationHandle):
             desktop=desktop_state,
         )
 
-    def revert(self, checkpoint: Any) -> None:
+    def _workspace_checkpoint(self):
+        if self._workspace_channel is not None:
+            return self._workspace_channel.request("checkpoint")["digest"]
+        return self._workspace_snapshot() if self._workspace_roots else None
+
+    def _paired_checkpoint(self, workspaces):
+        database = self._store.freeze()
+        return database if workspaces is None else (database, workspaces)
+
+    def revert(self, checkpoint: Any, *, expected_workspace=None) -> None:
         """Restore a checkpoint captured by ``checkpoint()`` (including surface state when present)."""
 
         if isinstance(checkpoint, WorldCheckpoint):
@@ -872,13 +973,22 @@ class HostedWorld(HttpObservationHandle):
                 checkpoint.workspace_mode == "channel"
                 and self._workspace_channel is not None
             ):
-                self._workspace_channel.request("revert", digest=checkpoint.workspaces)
+                fields = (
+                    {}
+                    if expected_workspace is None
+                    else {"expected": expected_workspace}
+                )
+                self._workspace_channel.request(
+                    "revert", digest=checkpoint.workspaces, **fields
+                )
             elif (
                 checkpoint.workspace_mode == "local"
                 and self._workspace_roots
                 and checkpoint.workspaces
             ):
-                self._workspace_restore(checkpoint.workspaces)
+                self._workspace_restore(
+                    checkpoint.workspaces, expected=expected_workspace
+                )
             self._store.restore(checkpoint.database)
             desktop_browser = (
                 getattr(self._desktop, "browser", None)
@@ -911,14 +1021,17 @@ class HostedWorld(HttpObservationHandle):
 
         if self._workspace_channel is not None:
             database, digest = checkpoint
-            self._workspace_channel.request("revert", digest=digest)
+            fields = (
+                {} if expected_workspace is None else {"expected": expected_workspace}
+            )
+            self._workspace_channel.request("revert", digest=digest, **fields)
             self._store.restore(database)
             return
         if not self._workspace_roots:
             self._store.restore(checkpoint)
             return
         database, workspaces = checkpoint
-        self._workspace_restore(workspaces)
+        self._workspace_restore(workspaces, expected=expected_workspace)
         self._store.restore(database)
 
     def fork(
@@ -936,9 +1049,17 @@ class HostedWorld(HttpObservationHandle):
         target.revert(snap)
         return target
 
-    def _workspace_restore(self, workspaces) -> None:
+    def _workspace_restore(self, workspaces, *, expected=None) -> None:
+        # Resolve and check every root before touching the first one. A later
+        # root can refuse its snapshot (e.g. on size) just as the first can.
+        current = self._workspace_snapshot()
+        if current.keys() != workspaces.keys():
+            raise WorldUsageError("checkpoint does not cover this world's workspaces")
+        if expected is not None and current != expected:
+            raise WorldReadOnly("workspace changed after the observation")
         for name, saved in workspaces.items():
-            files.restore(self._workspace(name), saved)
+            if saved != current[name]:
+                files.restore(self._workspace(name), saved, current=current[name])
 
     # -- internal -----------------------------------------------------------------------------
 
@@ -947,6 +1068,15 @@ class HostedWorld(HttpObservationHandle):
             raise WorldReservedName(
                 f"{collection!r} is the harness's own conformance canary, not scenario data; "
                 "it never appears to scenario code."
+            )
+
+    def _reject_carried(self, verb: str, collection: str) -> None:
+        """Refuse every write to a collection carried from the agent's own frozen state."""
+        if self._adopted_shapes is not None and collection in self._adopted_shapes:
+            raise WorldStateWriteUnsupported(
+                f"{WorldStateWriteUnsupported.code}: {verb}({str(collection)[:40]!r}) "
+                f"names a collection carried from the agent's own state; "
+                f"{adopted_state.WRITE_TEXT}"
             )
 
     def _require_nonempty_schema(self, visible: list[str]) -> None:
@@ -1052,19 +1182,34 @@ class ReadOnlyWorld(HttpObservationHandle):
         self.world_index = world.world_index
         self.rng = world.rng
         self.isolated = bool(getattr(world, "isolated", False))
+        self.requires_namespace = getattr(world, "requires_namespace", True)
 
     def read_file(self, workspace: str, path: str) -> str:
         return self.__world.read_file(workspace, path)
 
+    def request(self, capability, method, path, **kwargs):
+        return self._guard_http(
+            self._http_client.request, capability, method, path, **kwargs
+        )
+
     def observe(self, name, parameters=None):
+        return self._guard_http(self._http_client.observe, name, parameters)
+
+    def _guard_http(self, operation, *args, **kwargs):
         checkpoint = self.__world.checkpoint()
-        changed = False
         try:
-            result = self._http_client.observe(name, parameters)
+            result = operation(*args, **kwargs)
         finally:
-            changed = self.__world.checkpoint() != checkpoint
+            # Keep the observed workspace even if the database is too large to freeze.
+            # If the workspace itself cannot be captured, neither side may be restored.
+            observed = self.__world._workspace_checkpoint()
+            try:
+                changed = self.__world._paired_checkpoint(observed) != checkpoint
+            except WorldStateTooLarge:
+                self.__world.revert(checkpoint, expected_workspace=observed)
+                raise
             if changed:
-                self.__world.revert(checkpoint)
+                self.__world.revert(checkpoint, expected_workspace=observed)
         if changed:
             raise WorldReadOnly("observation changed the world")
         return result
@@ -1072,8 +1217,11 @@ class ReadOnlyWorld(HttpObservationHandle):
     def write_file(self, workspace: str, path: str, content: str) -> None:
         raise WorldReadOnly("write_file reached a read-only handle")
 
-    def state(self, table: str | None = None) -> dict[str, list[dict[str, Any]]]:
-        return self.__world.state(table)
+    def state(self, table: str | None = None) -> dict[str, Any]:
+        return self.__world._read_back(self.__world._table_state(table), frozen=True)
+
+    def _table_state(self, table: str | None = None) -> dict[str, list[dict[str, Any]]]:
+        return self.__world._table_state(table)
 
     def _execution_state(self) -> dict[str, Any]:
         return {**self.__world._execution_state(), "read_only": True}

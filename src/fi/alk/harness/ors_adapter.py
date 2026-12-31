@@ -45,13 +45,26 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
+from .. import media as _media
 from .episode_driver import (
     Episode,
     EndReason,
     EpisodeClosed,
     PublicObservation,
     PublicTool,
+    TerminalSpec,
     ToolNotPermitted,
+)
+from .reward_weighting import (
+    COMPUTATION_FAILED,
+    DUPLICATE_WRITE,
+    GUARD_VIOLATED,
+    NOT_SUPPORTED,
+    OFF_SCRIPT,
+    TRAIN_ONLY,
+    UNGRADED,
+    no_value,
+    scored_reward,
 )
 from .terminal_verdict import REWARD_DEFINITION, Decision, Status, reward_for
 
@@ -71,6 +84,9 @@ GRADING_FIELD = "futureagi_grading"
 # Our extension on the terminal result: what the episode used, for the platform to bill as it bills a
 # chat simulation (`text_call`, amount = the simulated people's tokens).
 USAGE_FIELD = "futureagi_usage"
+
+# Maximum UTF-8 byte length for an answer submitted via an answer-carrying terminal tool.
+MAX_TERMINAL_ANSWER_BYTES = 64 * 1024
 
 # The terminal tool a client calls to end a rollout. Not in the model-visible `tools` list; it is
 # advertised only as `terminal_tool`. `terminal_tool_name` keeps it clear of any published tool.
@@ -106,6 +122,13 @@ class SplitType(str, Enum):
     TEST = "test"
 
 
+def is_train_split(split: Any) -> bool:
+    """Whether a split name or SplitType refers to the training split."""
+    if isinstance(split, SplitType):
+        return split is SplitType.TRAIN
+    return str(split or "") == SplitType.TRAIN.value
+
+
 class OrsError(RuntimeError):
     """A protocol-level refusal, carrying the status the spec assigns it.
 
@@ -139,6 +162,8 @@ class Session:
     deleted: bool = False
     # Set by the terminal tool. Every later call is `episode_finished`.
     finished: bool = False
+    # Weighted reward definition id requested at `/create`, or None for plain sessions.
+    weighted_reward: str | None = None
     # Completed action results (the `RunToolOutput` JSON), keyed by task_id, for replay.
     results: dict[str, str] = field(default_factory=dict)
     # What each task_id asked for (tool and arguments), so a reused id that asks for something else is a conflict.
@@ -256,23 +281,33 @@ def tasks_response(env_name: str, handles: list[str]) -> dict[str, Any]:
     return {"env_name": env_name, "tasks": list(handles)}
 
 
+def _validated_wire_blocks(blocks: Sequence[Mapping[str, Any] | _media.Media]) -> list[dict[str, Any]]:
+    """Normalize and size-check ORS observation blocks before emitting them on the wire."""
+    try:
+        return _media.validate_wire_blocks(blocks)
+    except _media.MediaError as exc:
+        raise OrsError(500, str(exc), code="media_limit_exceeded") from exc
+
+
 def prompt_blocks(observation: PublicObservation) -> list[dict[str, Any]]:
-    """The prompt as ORS Blocks (text plus any multimodal image/DOM blocks on CUA episodes)."""
+    """The prompt as ORS Blocks (text plus any multimodal image/audio/DOM blocks)."""
     # An episode with a customer has no prompt of its own: the customer's opening is the first block.
-    blocks: list[dict[str, Any]] = [{"type": "text", "text": observation.prompt}] if observation.prompt else []
+    blocks: list[Mapping[str, Any] | _media.Media] = (
+        [{"type": "text", "text": observation.prompt}] if observation.prompt else []
+    )
     blocks.extend({"type": "text", "text": message} for message in observation.messages)
-    blocks.extend(dict(block) for block in getattr(observation, "blocks", ()))
-    return blocks
+    blocks.extend(getattr(observation, "blocks", ()))
+    return _validated_wire_blocks(blocks)
 
 
-def terminal_tool_name(published: Iterable[str]) -> str:
+def terminal_tool_name(published: Iterable[str], *, preferred: str | None = None) -> str:
     """The terminal tool's name, never one a release publishes.
 
     A collision would let a published tool shadow the end of the episode, or the other way
     round, so the name moves rather than the release's tools.
     """
     taken = set(published)
-    name = TERMINAL_TOOL
+    name = preferred or TERMINAL_TOOL
     while name in taken:
         name += "_"
     return name
@@ -379,17 +414,33 @@ def _in_format(
 _UNSET: Any = object()
 
 
+def _terminal_input_schema(terminal: TerminalSpec | None) -> dict[str, Any]:
+    if terminal is None or not terminal.arg:
+        return _NO_ARGUMENTS
+    return {
+        "type": "object",
+        "properties": {
+            terminal.arg: {
+                "type": "string",
+                "description": "Final answer for this task.",
+            }
+        },
+        "required": [terminal.arg],
+    }
+
+
 def tools_response(
     tools: Sequence[PublicTool],
     fmt: str | None = None,
     *,
     speech_tool: str | None = _UNSET,
+    terminal: TerminalSpec | None = None,
 ) -> dict[str, Any]:
     """The tools in the shape the trainer asked for: `ors` (the default), `openai`, `anthropic`
     or `mcp`. An unknown format raises `UnknownToolFormat`, which names the supported ones.
 
-    The provider shapes carry the terminal tool inside `tools` as well, with no arguments, so the
-    list can be handed to that provider's API as it is; `terminal_tool` still names it.
+    The provider shapes carry the terminal tool inside `tools` as well, so the list can be
+    handed to that provider's API as it is; `terminal_tool` still names it.
 
     `speech_tool=` is given where an episode is known (`task_tools`): the provider shapes then
     carry `speech_tool`, `{"name": ...}` in the same naming as `tools`, or null with no
@@ -399,20 +450,21 @@ def tools_response(
     fmt = (fmt or "ors").strip().lower()
     if fmt not in TOOL_FORMATS:
         raise UnknownToolFormat(fmt)
-    listing = ors_tools_response(tools)
+    listing = ors_tools_response(tools, terminal=terminal)
     if fmt == "ors":
         return listing
-    terminal = listing["terminal_tool"]
+    terminal_dict = listing["terminal_tool"]
+    terminal_schema = _terminal_input_schema(terminal)
     if fmt == "mcp":
         shaped = [
             _in_format(tool["name"], tool["description"], tool["input_schema"], fmt)
             for tool in listing["tools"]
         ]
         shaped.append(
-            _in_format(terminal["name"], terminal["description"], _NO_ARGUMENTS, fmt)
+            _in_format(terminal_dict["name"], terminal_dict["description"], terminal_schema, fmt)
         )
         return _with_speech(
-            {"format": fmt, "tools": shaped, "terminal_tool": terminal},
+            {"format": fmt, "tools": shaped, "terminal_tool": terminal_dict},
             speech_tool,
             None,
         )
@@ -421,7 +473,7 @@ def tools_response(
     provider = {
         real: alias
         for alias, real in provider_tool_names(
-            [*(t["name"] for t in listing["tools"]), terminal["name"]]
+            [*(t["name"] for t in listing["tools"]), terminal_dict["name"]]
         ).items()
     }
     shaped = [
@@ -432,14 +484,17 @@ def tools_response(
     ]
     shaped.append(
         _in_format(
-            provider[terminal["name"]], terminal["description"], _NO_ARGUMENTS, fmt
+            provider[terminal_dict["name"]],
+            terminal_dict["description"],
+            terminal_schema,
+            fmt,
         )
     )
     return _with_speech(
         {
             "format": fmt,
             "tools": shaped,
-            "terminal_tool": {**terminal, "name": provider[terminal["name"]]},
+            "terminal_tool": {**terminal_dict, "name": provider[terminal_dict["name"]]},
         },
         speech_tool,
         provider,
@@ -459,15 +514,27 @@ def _with_speech(
     return shaped
 
 
-def ors_tools_response(tools: Sequence[PublicTool]) -> dict[str, Any]:
+def ors_tools_response(
+    tools: Sequence[PublicTool],
+    *,
+    terminal: TerminalSpec | None = None,
+) -> dict[str, Any]:
     """`ListToolsOutput`: the published tools and the terminal tool.
 
     Each tool is exactly `{name, description, input_schema}`, because the reference client
     builds a `ToolSpec` from it and rejects anything else. The schema is the one the hosted chat
     lane gives its agent for the same tool (typed arguments, `required`), so a trainer's model
-    reads what a hosted agent reads. The terminal tool takes no argument (`arg` null), which the
-    standard defines as "grades from environment state, not from the message".
+    reads what a hosted agent reads. When ``terminal`` is None, the terminal tool takes no
+    argument (`arg` null), which the standard defines as "grades from environment state, not
+    from the message".
     """
+    preferred = terminal.name if terminal is not None else None
+    arg = terminal.arg if terminal is not None else None
+    description = (
+        terminal.description
+        if terminal is not None and terminal.description
+        else _TERMINAL_DESCRIPTION
+    )
     return {
         "tools": [
             {
@@ -478,9 +545,9 @@ def ors_tools_response(tools: Sequence[PublicTool]) -> dict[str, Any]:
             for tool in tools
         ],
         "terminal_tool": {
-            "name": terminal_tool_name(tool.name for tool in tools),
-            "arg": None,
-            "description": _TERMINAL_DESCRIPTION,
+            "name": terminal_tool_name((tool.name for tool in tools), preferred=preferred),
+            "arg": arg,
+            "description": description,
         },
     }
 
@@ -563,6 +630,25 @@ def _read_episode_log(episode: Episode) -> dict[str, Any]:
     reasons = getattr(door, "sub_goal_reasons", None)
     if isinstance(reasons, Mapping):
         out["sub_goal_reasons"] = dict(reasons)
+    # Track D A-D3: include captured CUA document & artifact digests on `/episode_log`
+    # (internal Platform-only endpoint; never exposed on `/trajectory` to trainers).
+    captured = getattr(episode, "_captured_artifacts", None)
+    if captured is not None:
+        files_meta = [
+            {
+                "role": f.role,
+                "path": f.path,
+                "media_type": f.media_type,
+                "sha256": f.sha256,
+                "size": f.size,
+            }
+            for f in (getattr(captured, "files", None) or ())
+        ]
+        out["cua_document"] = {
+            "document": dict(captured.document) if isinstance(getattr(captured, "document", None), Mapping) else None,
+            "files": files_meta,
+            "problem": str(getattr(captured, "problem", "") or ""),
+        }
     return out
 
 
@@ -627,7 +713,56 @@ def delete_session(store: SessionStore, sid: str | None) -> dict[str, Any]:
     return {"sid": sid}
 
 
-def grading_status(decision: Decision) -> dict[str, Any]:
+_HARD_ZERO_REASONS = frozenset({DUPLICATE_WRITE, OFF_SCRIPT, GUARD_VIOLATED})
+
+
+def _use_scored_form(decision: Decision) -> bool:
+    """Whether a scored decision should be graded with the continuous score form instead of a sub-goal block.
+
+    ``Decision`` carries no duplicate-write or off-script flag, so a future scored grader without a ``_Trial``
+    must zero duplicate writes and off-script trials itself before returning a score.
+    """
+    if decision.score is None:
+        return False
+    if decision.weighted is None:
+        return True
+    sub_goals = decision.weighted.get("sub_goals")
+    if sub_goals is None or len(sub_goals) > 0:
+        return False
+    return decision.weighted.get("reason") not in _HARD_ZERO_REASONS
+
+
+def weighted_block(definition: str | None, decision: Decision) -> dict[str, Any] | None:
+    """The weighted reward block for a session that asked for one, else None."""
+    if definition is None:
+        return None
+    if not decision.graded:
+        return no_value(UNGRADED)
+    try:
+        if _use_scored_form(decision):
+            # A verifier-scored trial (no sub-goal block, or 0 sub-goals without a hard zero). Train split only.
+            if not is_train_split((decision.provenance or {}).get("split")):
+                return no_value(TRAIN_ONLY)
+            return scored_reward(
+                passed=decision.status is Status.PASSED,
+                score=decision.score,
+                verifier=decision.score_verifier,
+                gate=decision.score_gate,
+                threshold=decision.score_threshold,
+            )
+        if decision.weighted is not None:
+            return dict(decision.weighted)
+        return no_value(NOT_SUPPORTED)
+    except Exception:  # noqa: BLE001 - a weighted-reward bug never loses or alters the official decision
+        logger.exception("weighted_block computation failed; preserving official decision")
+        return no_value(COMPUTATION_FAILED)
+
+
+def grading_status(
+    decision: Decision,
+    *,
+    weighted: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Our extension: what the reward means, since ORS leaves null undefined.
 
     `graded` is the field a trainer must branch on. When it is false the reward is null and the
@@ -641,11 +776,23 @@ def grading_status(decision: Decision) -> dict[str, Any]:
         # Which rules produced this reward: a trainer must not pool rewards across definitions.
         "reward_definition": REWARD_DEFINITION,
     }
+    world_state: Any = None
     if decision.provenance is not None:
-        status["provenance"] = dict(decision.provenance)
+        prov = dict(decision.provenance)
+        had_world_state = "world_state" in prov
+        world_state = prov.pop("world_state", None)
+        if prov or not had_world_state:
+            status["provenance"] = prov
+    observations: dict[str, Any] = {}
     if decision.sub_goals is not None:
         # Labelled as observations: what each sub-goal came to, never a second reward to add up.
-        status["observations"] = {"sub_goals": dict(decision.sub_goals)}
+        observations["sub_goals"] = dict(decision.sub_goals)
+    if world_state is not None:
+        observations["world_state"] = world_state
+    if observations:
+        status["observations"] = observations
+    if weighted is not None:
+        status["weighted_reward"] = dict(weighted)
     return status
 
 
@@ -713,6 +860,7 @@ def terminal_output(
     *,
     ended: str | None = None,
     usage: Mapping[str, Any] | None = None,
+    weighted: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The terminal tool's result: the reward, `finished`, and what the reward means.
 
@@ -724,7 +872,7 @@ def terminal_output(
     metadata: dict[str, Any] = {
         # How the episode stopped (completed, step_limit, customer_done, ...), apart from its verdict.
         GRADING_FIELD: {
-            **grading_status(decision),
+            **grading_status(decision, weighted=weighted),
             **({"ended": ended} if ended else {}),
         }
     }
@@ -853,14 +1001,45 @@ def _run_tool(
     episode = require_episode(session)
     if session.finished or session.deleted:
         return run_tool_error("the episode is finished", "episode_finished")
-    published = {tool.name for tool in episode.observe().tools}
-    terminal = terminal_tool_name(published)
+    seen = episode.observe()
+    published = {tool.name for tool in seen.tools}
+    terminal_spec = seen.terminal
+    terminal = terminal_tool_name(
+        published,
+        preferred=terminal_spec.name if terminal_spec is not None else None,
+    )
     # A model fed the OpenAI or Anthropic listing calls back with the provider name; the map the
     # listing used resolves it, and a name the providers accept is its own.
     name = provider_tool_names([*published, terminal]).get(name, name)
 
     if name == terminal:
-        return _finish(session, episode, grade)
+        answer: str | None = None
+        if terminal_spec is not None and terminal_spec.arg:
+            arg_name = terminal_spec.arg
+            unknown = sorted(set(arguments) - {arg_name})
+            if unknown:
+                return run_tool_error(
+                    f"{terminal!r} does not declare the argument(s) {', '.join(unknown)}",
+                    "input_validation",
+                )
+            if arg_name not in arguments:
+                return run_tool_error(
+                    f"{terminal!r} needs the argument {arg_name}",
+                    "input_validation",
+                )
+            raw_answer = arguments[arg_name]
+            if not isinstance(raw_answer, str):
+                return run_tool_error(
+                    f"{terminal!r} argument {arg_name} must be a string",
+                    "input_validation",
+                )
+            if len(raw_answer.encode("utf-8")) > MAX_TERMINAL_ANSWER_BYTES:
+                return run_tool_error(
+                    f"{terminal!r} argument {arg_name} exceeds {MAX_TERMINAL_ANSWER_BYTES} bytes",
+                    "input_validation",
+                )
+            answer = raw_answer
+        return _finish(session, episode, grade, answer=answer)
 
     try:
         receipt = episode.step(action_id=action_id, tool=name, arguments=arguments)
@@ -881,11 +1060,15 @@ def _run_tool(
                 [{"type": "text", "text": refusal_error(name, public.error)}],
             )
         return run_tool_error(refusal_error(name, public.error))
-    blocks = (
-        [dict(block) for block in public.blocks]
+    raw_blocks = (
+        list(public.blocks)
         if getattr(public, "blocks", ())
         else [{"type": "text", "text": json.dumps(public.output)}]
     )
+    try:
+        blocks = _validated_wire_blocks(raw_blocks)
+    except OrsError as exc:
+        return run_tool_error(exc.detail, exc.code or "media_limit_exceeded")
     if episode.observe().end_reason in _CONVERSATION_OVER:
         # The conversation is over, so this line is the episode's last: grade now and
         # put the reward on it, as a stock client expects, rather than refusing its next call.
@@ -899,12 +1082,16 @@ def _finish(
     episode: Episode,
     grade: Callable[[Episode], Decision | None],
     blocks: Sequence[Mapping[str, Any]] = (),
+    *,
+    answer: str | None = None,
 ) -> dict[str, Any]:
     """Freeze, grade and mark the session finished; the result carries the reward.
 
     Freeze before grading so nothing lands between the two, and mark finished only once grading
     returned: a grader that raised leaves the episode gradable through the terminal tool.
     """
+    if answer is not None:
+        episode.set_answer(answer)
     ended = episode.freeze().end_reason
     decision = grade(episode) or _UNGRADED
     session.finished = True
@@ -914,6 +1101,7 @@ def _finish(
         blocks,
         ended=getattr(ended, "value", ended),
         usage=_usage_record(episode),
+        weighted=weighted_block(session.weighted_reward, decision),
     )
 
 

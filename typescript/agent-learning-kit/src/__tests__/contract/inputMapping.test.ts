@@ -27,6 +27,8 @@ const FAKE_REGISTRY = [
 
 beforeEach(() => {
     __clearRegistryCache();
+    // The registry fetches through a private axios.create() instance.
+    mockedAxios.create.mockReturnValue(mockedAxios as any);
     mockedAxios.get.mockResolvedValue({ data: { result: FAKE_REGISTRY } } as any);
 });
 

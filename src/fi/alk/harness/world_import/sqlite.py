@@ -9,13 +9,15 @@ from __future__ import annotations
 
 import ast
 import base64
+import calendar
 import hashlib
 import json
 import math
+import re
 import sqlite3
 from collections import Counter
 from collections.abc import Iterable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any
 
@@ -286,30 +288,220 @@ def array_value(value: Any, element_type: LogicalType | None = None) -> list[Any
     return items
 
 
-def _convert(column: SourceColumn, value: Any) -> Any:
+_RELATIVE_ANCHOR_RE = re.compile(
+    r"^(?:now\s*\(\s*\)|current_timestamp(?:\s*\(\s*\))?|current_date"
+    r"|clock_timestamp\s*\(\s*\)|statement_timestamp\s*\(\s*\)"
+    r"|transaction_timestamp\s*\(\s*\))",
+    re.IGNORECASE,
+)
+_RELATIVE_STEP_RE = re.compile(
+    r"^\s*(?P<op>[+-])\s*(?:"
+    r"interval\s*'(?P<interval_body>[^']+)'"
+    r"|'(?P<cast_body>[^']+)'\s*::\s*interval"
+    r"|(?P<days_int>\d+)"
+    r")",
+    re.IGNORECASE,
+)
+_INTERVAL_TERM_RE = re.compile(
+    r"(?P<sign>[+-]?)\s*(?P<amount>\d+(?:\.\d+)?)\s*(?P<unit>[a-z]+)",
+    re.IGNORECASE,
+)
+_SQLITE_FUNC_RE = re.compile(
+    r"^(?P<func>datetime|date)\s*\(\s*'now'(?P<mods>(?:\s*,\s*'[^']+')*)\s*\)$",
+    re.IGNORECASE,
+)
+_SQLITE_MOD_RE = re.compile(r"'([^']+)'")
+
+_INTERVAL_UNITS: dict[str, str] = {
+    "us": "microseconds",
+    "usec": "microseconds",
+    "usecs": "microseconds",
+    "microsecond": "microseconds",
+    "microseconds": "microseconds",
+    "ms": "milliseconds",
+    "msec": "milliseconds",
+    "msecs": "milliseconds",
+    "millisecond": "milliseconds",
+    "milliseconds": "milliseconds",
+    "s": "seconds",
+    "sec": "seconds",
+    "secs": "seconds",
+    "second": "seconds",
+    "seconds": "seconds",
+    "m": "minutes",
+    "min": "minutes",
+    "mins": "minutes",
+    "minute": "minutes",
+    "minutes": "minutes",
+    "h": "hours",
+    "hr": "hours",
+    "hrs": "hours",
+    "hour": "hours",
+    "hours": "hours",
+    "d": "days",
+    "day": "days",
+    "days": "days",
+    "w": "weeks",
+    "wk": "weeks",
+    "wks": "weeks",
+    "week": "weeks",
+    "weeks": "weeks",
+    "mon": "months",
+    "mons": "months",
+    "month": "months",
+    "months": "months",
+    "y": "years",
+    "yr": "years",
+    "yrs": "years",
+    "year": "years",
+    "years": "years",
+}
+
+
+def _add_months(dt: datetime, months: int) -> datetime:
+    total = (dt.year * 12 + (dt.month - 1)) + months
+    year, month_zero = divmod(total, 12)
+    month = month_zero + 1
+    day = min(dt.day, calendar.monthrange(year, month)[1])
+    return dt.replace(year=year, month=month, day=day)
+
+
+def _apply_interval_spec(dt: datetime, spec: str, sign: int) -> datetime | None:
+    pos = 0
+    matched_any = False
+    text = spec.strip()
+    if not text:
+        return None
+    while pos < len(text):
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        if pos >= len(text):
+            break
+        match = _INTERVAL_TERM_RE.match(text, pos)
+        if match is None:
+            return None
+        matched_any = True
+        pos = match.end()
+        term_sign = -1 if match.group("sign") == "-" else 1
+        effective_sign = sign * term_sign
+        amount = float(match.group("amount"))
+        if not math.isfinite(amount):
+            return None
+        unit = _INTERVAL_UNITS.get(match.group("unit").lower())
+        if unit is None:
+            return None
+        try:
+            if unit == "months":
+                if not amount.is_integer():
+                    return None
+                dt = _add_months(dt, effective_sign * int(amount))
+            elif unit == "years":
+                if not amount.is_integer():
+                    return None
+                dt = _add_months(dt, effective_sign * int(amount) * 12)
+            else:
+                dt = dt + timedelta(**{unit: effective_sign * amount})
+        except (OverflowError, ValueError):
+            return None
+    return dt if matched_any else None
+
+
+def _evaluate_relative_sql_datetime(
+    raw: str, *, reference_now: datetime, allow_bare_day_int: bool
+) -> datetime | None:
+    text = raw.strip()
+    if not text:
+        return None
+    while text.startswith("(") and text.endswith(")"):
+        inner = text[1:-1].strip()
+        if not inner:
+            return None
+        text = inner
+
+    sqlite_match = _SQLITE_FUNC_RE.match(text)
+    if sqlite_match is not None:
+        current = reference_now
+        for mod in _SQLITE_MOD_RE.findall(sqlite_match.group("mods")):
+            mod_text = mod.strip()
+            if mod_text.lower() == "utc":
+                continue
+            current = _apply_interval_spec(current, mod_text, 1)
+            if current is None:
+                return None
+        return current
+
+    anchor_match = _RELATIVE_ANCHOR_RE.match(text)
+    if anchor_match is None:
+        return None
+    anchor_text = anchor_match.group(0).strip().lower()
+    if anchor_text == "current_date":
+        current = reference_now.replace(hour=0, minute=0, second=0, microsecond=0)
+    else:
+        current = reference_now
+
+    rest = text[anchor_match.end() :]
+    while rest.strip():
+        step = _RELATIVE_STEP_RE.match(rest)
+        if step is None:
+            return None
+        step_sign = -1 if step.group("op") == "-" else 1
+        body = step.group("interval_body") or step.group("cast_body")
+        days_int = step.group("days_int")
+        if body is not None:
+            current = _apply_interval_spec(current, body, step_sign)
+        elif days_int is not None and (
+            allow_bare_day_int or anchor_text == "current_date"
+        ):
+            try:
+                current = current + timedelta(days=step_sign * int(days_int))
+            except (OverflowError, ValueError):
+                return None
+        else:
+            return None
+        if current is None:
+            return None
+        rest = rest[step.end() :]
+    return current
+
+
+def _convert(
+    column: SourceColumn, value: Any, *, reference_now: datetime | None = None
+) -> Any:
+    resolved = (
+        datetime.now(timezone.utc).replace(microsecond=0)
+        if reference_now is None
+        else reference_now
+    )
+    converted, _ = _convert_with_decision(column, value, reference_now=resolved)
+    return converted
+
+
+def _convert_with_decision(
+    column: SourceColumn, value: Any, *, reference_now: datetime
+) -> tuple[Any, str | None]:
     logical = column.logical_type
     if logical is LogicalType.BOOLEAN:
         if isinstance(value, bool):
-            return value
+            return value, None
         if isinstance(value, int) and value in (0, 1):
-            return bool(value)
+            return bool(value), None
         if isinstance(value, str) and value.strip().lower() in {
             "true",
             "false",
             "0",
             "1",
         }:
-            return value.strip().lower() in {"true", "1"}
+            return value.strip().lower() in {"true", "1"}, None
         raise ValueError("boolean_value_invalid")
     if logical is LogicalType.INTEGER:
         if isinstance(value, int) and not isinstance(value, bool):
-            return value
+            return value, None
         raise ValueError("integer_value_invalid")
     if logical is LogicalType.NUMBER:
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             if isinstance(value, float) and not math.isfinite(value):
                 raise ValueError("number_value_invalid")
-            return value
+            return value, None
         raise ValueError("number_value_invalid")
     if logical is LogicalType.TIMESTAMP:
         if not isinstance(value, str):
@@ -317,7 +509,12 @@ def _convert(column: SourceColumn, value: Any) -> Any:
         try:
             parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         except ValueError as exc:
-            raise ValueError("timestamp_value_invalid") from exc
+            evaluated = _evaluate_relative_sql_datetime(
+                value, reference_now=reference_now, allow_bare_day_int=False
+            )
+            if evaluated is None:
+                raise ValueError("timestamp_value_invalid") from exc
+            return evaluated.isoformat(), "legacy_relative_timestamp_evaluated"
         # SQLite has no native timestamp-with-time-zone representation. Legacy
         # authoring databases commonly contain ISO wall-clock values even when
         # the source model was discovered from PostgreSQL. The World IR requires
@@ -325,15 +522,24 @@ def _convert(column: SourceColumn, value: Any) -> Any:
         # boundary instead of rejecting otherwise valid authored rows.
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone.utc)
-        return parsed.isoformat()
+        normalized = parsed.isoformat()
+        decision = (
+            "legacy_naive_timestamp_normalized_to_utc" if normalized != value else None
+        )
+        return normalized, decision
     if logical is LogicalType.DATE:
         if not isinstance(value, str):
             raise ValueError("date_value_invalid")
         try:
             datetime.fromisoformat(value).date()
         except ValueError as exc:
-            raise ValueError("date_value_invalid") from exc
-        return value
+            evaluated = _evaluate_relative_sql_datetime(
+                value, reference_now=reference_now, allow_bare_day_int=True
+            )
+            if evaluated is None:
+                raise ValueError("date_value_invalid") from exc
+            return evaluated.date().isoformat(), "legacy_relative_date_evaluated"
+        return value, None
     if logical in {
         LogicalType.STRING,
         LogicalType.UUID,
@@ -341,17 +547,17 @@ def _convert(column: SourceColumn, value: Any) -> Any:
     }:
         if not isinstance(value, str):
             raise ValueError(f"{logical.value}_value_invalid")
-        return value
+        return value, None
     if logical is LogicalType.ARRAY:
-        return array_value(value, column.element_type)
+        return array_value(value, column.element_type), None
     if logical is LogicalType.JSON:
-        return json_value(value)
+        return json_value(value), None
     if logical is LogicalType.BINARY:
         if isinstance(value, bytes):
-            return base64.b64encode(value).decode("ascii")
+            return base64.b64encode(value).decode("ascii"), None
         if isinstance(value, str):
             base64.b64decode(value, validate=True)
-            return value
+            return value, None
         raise ValueError("binary_value_invalid")
     raise ValueError("logical_type_unsupported")
 
@@ -362,8 +568,16 @@ def import_sqlite_world(
     *,
     null_policy: SQLiteNullPolicy = SQLiteNullPolicy.LEGACY_ABSENT,
     validate: bool = True,
+    reference_now: datetime | None = None,
 ) -> SQLiteWorldImportResult:
     """Import rows against authoritative source facts and validate the resulting World IR."""
+
+    if reference_now is None:
+        resolved_now = datetime.now(timezone.utc).replace(microsecond=0)
+    elif reference_now.tzinfo is None:
+        resolved_now = reference_now.replace(tzinfo=timezone.utc)
+    else:
+        resolved_now = reference_now.astimezone(timezone.utc)
 
     source_tables = {table.name: table for table in source.tables}
     sqlite_tables = _sqlite_tables(connection)
@@ -416,7 +630,9 @@ def import_sqlite_world(
                         values[column.name] = WorldValue.null(column.logical_type)
                     continue
                 try:
-                    converted = _convert(column, raw_value)
+                    converted, decision_code = _convert_with_decision(
+                        column, raw_value, reference_now=resolved_now
+                    )
                 except (TypeError, ValueError) as exc:
                     code = str(exc) or "value_conversion_failed"
                     raise SQLiteWorldImportError(
@@ -440,14 +656,10 @@ def import_sqlite_world(
                             column=column.name,
                         )
                     )
-                if (
-                    column.logical_type is LogicalType.TIMESTAMP
-                    and isinstance(raw_value, str)
-                    and converted != raw_value
-                ):
+                if decision_code is not None:
                     decisions.append(
                         SQLiteImportDecision(
-                            code="legacy_naive_timestamp_normalized_to_utc",
+                            code=decision_code,
                             table=table_name,
                             row_identity=identity,
                             column=column.name,
@@ -569,9 +781,10 @@ def write_sqlite_world(
 
 def _numbered(column: SourceColumn) -> bool:
     """Whether the source numbers the column from a sequence (a serial), as a rowid would."""
-    return column.logical_type is LogicalType.INTEGER and "nextval(" in (
-        column.default_expression or ""
-    ).lower()
+    return (
+        column.logical_type is LogicalType.INTEGER
+        and "nextval(" in (column.default_expression or "").lower()
+    )
 
 
 def world_holds(stored: WorldIR, world: WorldIR, source: SourceModel) -> bool:

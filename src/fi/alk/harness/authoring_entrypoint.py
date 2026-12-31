@@ -716,6 +716,28 @@ def _saved_world_outgrew_world_ir(output: Path) -> bool:
     return False
 
 
+def _starting_contract(
+    job: HarnessJob, output: Path, seed: Path | None
+) -> Any | None:
+    """Load the contract a build starts from: existing ``output/contract.json``, else matching seed."""
+    from .contract import AgentContract
+    from .seed_contract import differs, read_seed
+    from .understand import load
+
+    if (output / "contract.json").exists() or seed is None:
+        try:
+            return load(output)
+        except (OSError, ValueError):
+            return None
+    try:
+        body, problem, _ = read_seed(seed)
+        if problem is not None or body is None or differs(body, job):
+            return None
+        return AgentContract.model_validate(body)
+    except (OSError, ValueError):
+        return None
+
+
 def _starting_environment_failure(
     job: HarnessJob, output: Path, seed: Path | None
 ) -> HarnessFailure | None:
@@ -724,20 +746,26 @@ def _starting_environment_failure(
     seed; else the platform's seed, when it matches this job (one that doesn't is read again, and
     the new reading is checked once saved). A contract that can't be read is left to the steps
     that read it."""
-    from .browser_environment import environment_failure, saved_contract_failure
-    from .contract import AgentContract
-    from .seed_contract import differs, read_seed
+    from .browser_environment import environment_failure
 
-    if (output / "contract.json").exists() or seed is None:
-        return saved_contract_failure(output, job.metadata)
-    try:
-        body, problem, _ = read_seed(seed)
-        if problem is not None or body is None or differs(body, job):
-            return None
-        contract = AgentContract.model_validate(body)
-    except (OSError, ValueError):
+    contract = _starting_contract(job, output, seed)
+    return None if contract is None else environment_failure(contract, job.metadata)
+
+
+def _starting_source_manifest_failure(
+    job: HarnessJob, output: Path, seed: Path | None, source: Path
+) -> HarnessFailure | None:
+    """Refuse a starting contract whose native JS source lockfiles cannot be built."""
+    if job.source.kind in (SourceKind.PROVIDER, SourceKind.WEBSITE):
         return None
-    return environment_failure(contract, job.metadata)
+    from .bundle_author_v2 import native_js_lockfile_refusal
+
+    contract = _starting_contract(job, output, seed)
+    if contract is None:
+        return None
+    return native_js_lockfile_refusal(
+        source, contract, subfolder=job.source.subfolder or ""
+    )
 
 
 def _refresh_source_facts(job: HarnessJob, source: Path, output: Path) -> list[str]:
@@ -796,6 +824,50 @@ def _discard_certify_report(path: Path) -> None:
         ) from exc
 
 
+def _read_prior_provider_metadata(output: Path) -> dict[str, Any]:
+    """Read the provider records (``PROVIDER_METADATA_KEYS``) of an existing sealed bundle manifest."""
+    from .authoring_runtime_validation import (
+        PROVIDER_METADATA_KEYS,
+        RuntimeValidationError,
+    )
+
+    manifest_path = output / "environment-bundle" / "manifest.json"
+    if not manifest_path.is_file():
+        return {}
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeValidationError(
+            "environment",
+            f"provider_import_prior_manifest_unreadable: {_one_line(exc)}",
+        ) from exc
+    metadata = manifest.get("metadata") if isinstance(manifest, dict) else None
+    if not isinstance(metadata, dict):
+        return {}
+    preserved: dict[str, Any] = {}
+    for key in PROVIDER_METADATA_KEYS:
+        value = metadata.get(key)
+        if isinstance(value, dict):
+            preserved[key] = dict(value)
+    if "provider_import" in preserved:
+        contract_path = output / "contract.json"
+        if contract_path.is_file():
+            from .bundle_author_v2 import _environment_tools
+
+            try:
+                contract_body = json.loads(contract_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise RuntimeValidationError(
+                    "environment",
+                    f"provider_import_contract_unreadable: {_one_line(exc)}",
+                ) from exc
+            if isinstance(contract_body, dict):
+                preserved["provider_import"]["environment_tools"] = _environment_tools(
+                    contract_body
+                )
+    return preserved
+
+
 def _certify_only(args: argparse.Namespace) -> int:
     """Certify an assembled environment and suite, then seal its bundle. No model calls.
 
@@ -827,6 +899,8 @@ def _certify_only(args: argparse.Namespace) -> int:
         raise RuntimeValidationError(
             "environment", f"Certify-only could not clear stale files: {_one_line(exc)}"
         ) from exc
+    # Read only once the one-shot credential is gone: an unreadable prior manifest stops the run here.
+    prior_provider_metadata = _read_prior_provider_metadata(output)
     try:
         job = HarnessJob.model_validate_json(args.job.read_text(encoding="utf-8"))
     except Exception as exc:
@@ -882,15 +956,21 @@ def _certify_only(args: argparse.Namespace) -> int:
         raise RuntimeValidationError(phase, "Certify-only does not repair")
 
     invariant_warnings: list[str] = []
+    # The sealed bundle recorded a provider agent: its records are sealed into the new bundle before it is
+    # certified, and its tools stay the provider's to run, as its build read them.
+    certify = partial(
+        validate_once,
+        reuse_invariants_only=True,
+        provider_metadata=prior_provider_metadata,
+    )
     validator = (
         partial(
-            validate_once,
-            reuse_invariants_only=True,
+            certify,
             warn_on_source_invariants=True,
             invariant_warnings=invariant_warnings,
         )
         if warn_only_invariants
-        else partial(validate_once, reuse_invariants_only=True)
+        else certify
     )
     from .input_requests import AwaitingInput
 
@@ -901,7 +981,7 @@ def _certify_only(args: argparse.Namespace) -> int:
                 source,
                 output,
                 validate=(
-                    partial(validate_once, reuse_invariants_only=True, skip_invariants=True)
+                    partial(certify, skip_invariants=True)
                     if provided
                     else validator
                 ),
@@ -1148,19 +1228,24 @@ def _load_provider_import_profile(
 
 
 def agent_source_kind(job: HarnessJob, profile: dict[str, object] | None) -> str:
-    """How authoring reads the agent: `provider`, `repo` or `spec`.
+    """How authoring reads the agent: `provider`, `cua_endpoint`, `repo` or `spec`.
 
     Transport kinds such as ``archive`` and ``github`` describe how the platform acquired the
-    source. Once extracted, they are repositories. A source-free connect-only provider is the
-    exception: its fetched definition is the source of truth and must never be represented by
-    the intentionally empty /work/source directory.
+    source. Once extracted, they are repositories. A source-free connect-only provider or a
+    remote ``cua_endpoint`` is the exception: neither has customer code in ``/work/source``.
     """
+    from .browser_environment import remote_cua_surface
+
+    if job.source.kind is SourceKind.WEBSITE:
+        return "website"
     if (
         job.source.kind is SourceKind.PROVIDER
         and job.agent.mode is ProviderExecutionMode.CONNECT_ONLY
         and profile is not None
     ):
         return "provider"
+    if remote_cua_surface(job) is not None:
+        return "cua_endpoint"
     kind = str(job.metadata.get("source_kind") or "repo")
     return kind if kind in {"repo", "spec"} else "repo"
 
@@ -1217,13 +1302,18 @@ def _review_while_writing(
     """Run the source data review against the saved world while the harness writes scenarios.
 
     Best effort: whatever it does not finish, validation reviews exactly as before."""
-    from .authoring_runtime_validation import validate_once
+    from .authoring_runtime_validation import (
+        RuntimeValidationError,
+        early_readiness_refusal,
+        validate_once,
+    )
     from .contract import holds_no_business_state
     from .source_data_invariants import review_while_writing, world_digest
     from .understand import load as load_contract
     from .world.snapshot import saved as world_saved
 
     failures: dict[str, int] = {}
+    probed_worlds: set[str] = set()
     while not done.is_set():
         if not world_saved(output):
             time.sleep(5)
@@ -1248,6 +1338,9 @@ def _review_while_writing(
             with tempfile.TemporaryDirectory(
                 prefix="early-review-", dir=output.parent
             ) as root:
+                # mkdtemp makes this 0700; a declared agent user must pass through it
+                # (not list it), as in process_runtime._open_for_declared_users.
+                Path(root).chmod(0o711)
                 staging = Path(root) / "authoring"
                 shutil.copytree(
                     output,
@@ -1271,14 +1364,31 @@ def _review_while_writing(
                         )
                     )
 
-                asyncio.run(
-                    validate_once(
-                        job.model_copy(update={"scenario_count": 0}),
-                        source,
-                        staging,
-                        review=review,
+                review._probe_readiness = world_key not in probed_worlds  # type: ignore[attr-defined]
+                try:
+                    asyncio.run(
+                        validate_once(
+                            job.model_copy(update={"scenario_count": 0}),
+                            source,
+                            staging,
+                            review=review,
+                        )
                     )
-                )
+                except RuntimeValidationError as exc:
+                    failure = early_readiness_refusal(
+                        exc, job=job, source=source, authoring=staging
+                    )
+                    if failure is not None:
+                        print(
+                            f"early runtime readiness failed ({failure.code}): "
+                            f"{failure.message}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        write_failure_file(failure, output)
+                        return
+                    raise
+                probed_worlds.add(world_key)
         except Exception as exc:  # noqa: BLE001 - validation reviews whatever this did not
             failures[world_key] = failures.get(world_key, 0) + 1
             note = output / "generic-harness" / "source-data-review-early-error.txt"
@@ -1545,10 +1655,13 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
         return EXIT_REFUSED
     from .seed_contract import SEED_ACCEPTED
 
+    # Website URL builds run the deterministic URL capture pipeline in `_auto` rather than
+    # waiting on the code-agent conversation harness, even when `--await-harness` is supplied.
+    await_harness = bool(args.await_harness) and job.source.kind is not SourceKind.WEBSITE
     # Cleared before the seed checks: a mark an earlier command left must not pass for this one's yes.
     (args.output / SEED_ACCEPTED).unlink(missing_ok=True)
     if args.seed_contract is not None:
-        if args.await_harness:
+        if await_harness:
             from .seed_contract import validate_seed
 
             refused = validate_seed(args.seed_contract, args.output)
@@ -1561,18 +1674,28 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
             )
     # Before anything is installed: the contract this build starts from may need what the job
     # doesn't give. A reading made in this build is checked once it is saved.
+    starting_seed = (
+        args.seed_contract
+        if args.seed_contract is not None and await_harness
+        else None
+    )
     starting = _starting_environment_failure(
         job,
         args.output.resolve(),
-        args.seed_contract
-        if args.seed_contract is not None and args.await_harness
-        else None,
+        starting_seed,
     )
+    if starting is None:
+        starting = _starting_source_manifest_failure(
+            job,
+            args.output.resolve(),
+            starting_seed,
+            args.source.resolve(),
+        )
     if starting is not None:
         write_failure_file(starting, args.output.resolve())
         print(f"{starting.code}: {starting.message}", file=sys.stderr, flush=True)
         return EXIT_REFUSED
-    if args.seed_contract is not None and args.await_harness:
+    if args.seed_contract is not None and await_harness:
         from .seed_contract import mark_seed_accepted
 
         mark_seed_accepted(args.output)
@@ -1658,13 +1781,14 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
         early = threading.Event()
         reviewer = None
         if (
-            args.await_harness
+            await_harness
             and resume_stage != "validation"
             and validate_runtime
             and reviewed is None
             and job.metadata.get("generic_harness_v1") is True
             and not source_free_provider
-            and job.source.kind is not SourceKind.PROVIDER
+            and source_kind != "cua_endpoint"
+            and job.source.kind not in (SourceKind.PROVIDER, SourceKind.WEBSITE)
         ):
             reviewer = threading.Thread(
                 target=_review_while_writing,
@@ -1676,7 +1800,7 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
         from . import input_requests
         from .input_requests import AwaitingInput, EXIT_AWAITING_INPUT, InputPolicy
 
-        if not args.await_harness:
+        if not await_harness:
             input_requests.clear_request()
 
         skipped_authoring = False
@@ -1686,7 +1810,7 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                     fallback_stage, written, wanted = _validation_resume_fallback(
                         output_dir,
                         job.scenario_count,
-                        await_harness=args.await_harness,
+                        await_harness=await_harness,
                     )
                     if fallback_stage is None:
                         skipped_authoring = True
@@ -1701,7 +1825,7 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                         namespace.resume_stage = fallback_stage
                         with input_requests.use_input_policy(InputPolicy.from_job(job)):
                             status = asyncio.run(_auto(namespace))
-                elif args.await_harness:
+                elif await_harness:
                     status = _await_harness(output_dir)
                 else:
                     with input_requests.use_input_policy(InputPolicy.from_job(job)):
@@ -1754,11 +1878,14 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                             )
                         ),
                     }
+                from .browser_environment import remote_cua_surface
+
                 if (
                     reviewed is None
-                    and (args.await_harness or skipped_authoring)
+                    and (await_harness or skipped_authoring)
                     and runtime_job.metadata.get("generic_harness_v1") is True
-                    and runtime_job.source.kind is not SourceKind.PROVIDER
+                    and runtime_job.source.kind not in (SourceKind.PROVIDER, SourceKind.WEBSITE)
+                    and remote_cua_surface(runtime_job) is None
                 ):
                     try:
                         contract = load_contract(args.output.resolve())

@@ -8,10 +8,11 @@ import logging
 import re
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from fi._diagnostics import _SECRET_FIELD, sanitize_diagnostic
@@ -22,12 +23,16 @@ from fi.simulate.agent.wrappers.http import (
 )
 
 from .chat_transport import create_chat_wrapper, filter_request_variables
+from .diagnostic_adapters.postgres import db_error_reason, extract_sqlstates, missing_role_name
 from .diagnostics import (
+    FAILURE_RULE_STATUS_PATH_EVIDENCE_REF,
     PROVIDER_CREDENTIALS_MISSING,
     PROVIDER_UNCONFIGURED,
     DiagnosticLocation,
     HarnessDiagnostic,
     RepairOwner,
+    UnfillableCallable,
+    is_local_companion_connection_error,
 )
 from .egress_failure import (
     EGRESS_BLOCKED,
@@ -65,6 +70,136 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _MISSING_MODULE_RE = re.compile(r"ModuleNotFoundError|No module named")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_NPM_SCRIPT_BANNER_LINE = re.compile(r"^>\s+\S+")
+_JSONRPC_ERROR_KEYS = frozenset({"jsonrpc", "id", "error"})
+_JSONRPC_ERROR_FIELD_KEYS = frozenset({"code", "message", "data"})
+_JSONRPC_NOTIFICATION_KEYS = frozenset({"jsonrpc", "method", "params"})
+
+
+def _jsonrpc_error_object_detail(obj: object) -> str | None:
+    """Return a concise description when ``obj`` is a strict JSON-RPC 2.0 Section 5 error object."""
+    if not isinstance(obj, dict) or obj.keys() != _JSONRPC_ERROR_KEYS:
+        return None
+    if obj["jsonrpc"] != "2.0":
+        return None
+    req_id = obj["id"]
+    if req_id is not None and (
+        isinstance(req_id, bool) or not isinstance(req_id, (str, int))
+    ):
+        return None
+    error = obj["error"]
+    if not isinstance(error, dict) or not (error.keys() <= _JSONRPC_ERROR_FIELD_KEYS):
+        return None
+    code = error.get("code")
+    message = error.get("message")
+    if isinstance(code, bool) or not isinstance(code, int) or not isinstance(message, str):
+        return None
+    detail = f"code={code}, message={message[:200]}"
+    data = error.get("data")
+    if isinstance(data, str) and data.strip():
+        detail += f": {data.strip()[:200]}"
+    return detail
+
+
+def _is_jsonrpc_notification(obj: object) -> bool:
+    """Return True when ``obj`` is a strict JSON-RPC 2.0 Section 4.1 notification."""
+    return (
+        isinstance(obj, dict)
+        and obj.get("jsonrpc") == "2.0"
+        and isinstance(obj.get("method"), str)
+        and bool(obj["method"])
+        and obj.keys() <= _JSONRPC_NOTIFICATION_KEYS
+    )
+
+
+def _jsonrpc_error_value_detail(parsed: object) -> tuple[bool, str | None]:
+    """Return ``(valid_frame, first_error_detail)`` for a parsed JSON-RPC frame or batch."""
+    single = _jsonrpc_error_object_detail(parsed)
+    if single is not None:
+        return True, single
+    if _is_jsonrpc_notification(parsed):
+        return True, None
+    if isinstance(parsed, list) and parsed:
+        first_detail: str | None = None
+        for elem in parsed:
+            elem_detail = _jsonrpc_error_object_detail(elem)
+            if elem_detail is not None:
+                if first_detail is None:
+                    first_detail = elem_detail
+                continue
+            if not _is_jsonrpc_notification(elem):
+                return False, None
+        return True, first_detail
+    return False, None
+
+
+def _jsonrpc_error_detail(text: str) -> str | None:
+    """Return a summary when ``text`` consists strictly of JSON-RPC 2.0 error envelope(s)."""
+    cleaned = _ANSI_ESCAPE_RE.sub("", text).strip()
+    if not cleaned or len(cleaned) > 100_000:
+        return None
+    lines = cleaned.splitlines()
+    start = 0
+    while start < len(lines):
+        stripped = lines[start].strip()
+        if not stripped or _NPM_SCRIPT_BANNER_LINE.match(stripped):
+            start += 1
+            continue
+        break
+    payload = "\n".join(lines[start:]).strip()
+    if not payload or not payload.startswith(("{", "[")):
+        return None
+    try:
+        parsed = json.loads(payload)
+    except ValueError:
+        non_empty = [line.strip() for line in payload.splitlines() if line.strip()]
+        if len(non_empty) < 2:
+            return None
+        first_detail: str | None = None
+        for line in non_empty:
+            if not line.startswith(("{", "[")):
+                return None
+            try:
+                item = json.loads(line)
+            except ValueError:
+                return None
+            valid, line_detail = _jsonrpc_error_value_detail(item)
+            if not valid:
+                return None
+            if first_detail is None and line_detail is not None:
+                first_detail = line_detail
+        return first_detail
+    valid, detail = _jsonrpc_error_value_detail(parsed)
+    return detail if valid else None
+
+
+def _jsonrpc_protocol_workflow_error(transcript_text: str) -> str | None:
+    if not transcript_text:
+        return None
+    try:
+        parsed = json.loads(transcript_text)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(parsed, Mapping):
+        return None
+    raw_messages = parsed.get("messages")
+    if not isinstance(raw_messages, list):
+        return None
+    assistant_replies = [
+        str(item.get("content") or "").strip()
+        for item in raw_messages
+        if isinstance(item, Mapping) and item.get("role") == "assistant"
+    ]
+    if not assistant_replies:
+        return None
+    errors = [_jsonrpc_error_detail(reply) for reply in assistant_replies]
+    if all(err is not None for err in errors):
+        return (
+            "Chat target returned raw JSON-RPC 2.0 protocol error(s) across all "
+            f"{len(assistant_replies)} turn(s) instead of answering ({errors[0]})."
+        )
+    return None
 
 
 def _tool_not_bound_failure(
@@ -106,6 +241,10 @@ def _tool_not_bound_failure(
 
     parts: list[str] = []
     for name, call, verdict in effective[:5]:
+        # Avoid `name: detail` when a tool's name matches `_SECRET_FIELD` (e.g. `get_secret`,
+        # `verify_token`), otherwise `sanitize_diagnostic`'s `_FIELD` regex mistakes the tool name
+        # for a credential key-value pair and wipes out the error detail and trailing guidance.
+        sep = " -> " if _SECRET_FIELD.search(name) else ": "
         if verdict.code is Binding.FACTORY_CREATED:
             entry = contract.entry_for(name)
             factory = (
@@ -119,14 +258,14 @@ def _tool_not_bound_failure(
                 site = f" in {verdict.path}"
             else:
                 site = ""
-            line = f"{name}: factory-created ({factory}{site} builds it each conversation)"
+            line = f"{name}{sep}factory-created ({factory}{site} builds it each conversation)"
         elif verdict.code is Binding.NOT_MODULE_LEVEL:
             site = f" in {verdict.path}" if verdict.path else ""
-            line = f"{name}: not defined at module level{site}"
+            line = f"{name}{sep}not defined at module level{site}"
         elif verdict.code is Binding.NO_ENTRYPOINT:
-            line = f"{name}: no implementation entrypoint was found"
+            line = f"{name}{sep}no implementation entrypoint was found"
         elif verdict.code is Binding.STARTED_AS_SCRIPT:
-            line = f"{name}: agent started as a script, so the world's door cannot reach it"
+            line = f"{name}{sep}agent started as a script, so the world's door cannot reach it"
         elif verdict.code is Binding.IMPORT_FAILED:
             # Shared Platform/docs vocabulary; reserved for future build-time import classification.
             site = (
@@ -134,10 +273,10 @@ def _tool_not_bound_failure(
                 if verdict.path and verdict.line
                 else ""
             )
-            line = f"{name}: module failed to import{site}"
+            line = f"{name}{sep}module failed to import{site}"
         else:
             detail = call.refusal_code or call.error or NO_ERROR_GIVEN
-            line = f"{name}: {detail}"
+            line = f"{name}{sep}{detail}"
         parts.append(line[:200])
 
     has_unbindable = any(
@@ -210,7 +349,60 @@ def _chat_target_cause(trace):
     return None
 
 
-def _failure_code(trace):
+_HARNESS_ENDPOINT_ADDRESS_FIELDS = (
+    "address",
+    "tool_address",
+    "door_address",
+    "store_address",
+    "log_address",
+    "reader_address",
+)
+
+
+def _port_from_address(value: object) -> int | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        port = urlsplit(value.strip()).port
+    except ValueError:
+        return None
+    return port if isinstance(port, int) and port > 0 else None
+
+
+def _runtime_harness_loopback_ports(
+    runtime: Any,
+    *,
+    endpoint: str | None = None,
+    interface: Any = None,
+) -> frozenset[int]:
+    """Return every loopback port owned by the harness or target agent for ``runtime``."""
+    ports: set[int] = set()
+    proxy_server = getattr(getattr(runtime, "_egress_proxy", None), "server", None)
+    server_address = getattr(proxy_server, "server_address", None)
+    if (
+        isinstance(server_address, tuple)
+        and len(server_address) >= 2
+        and isinstance(server_address[1], int)
+        and server_address[1] > 0
+    ):
+        ports.add(server_address[1])
+    endpoints = getattr(runtime, "endpoints", None)
+    if isinstance(endpoints, Mapping):
+        for ep in endpoints.values():
+            for field in _HARNESS_ENDPOINT_ADDRESS_FIELDS:
+                port = _port_from_address(getattr(ep, field, None))
+                if port is not None:
+                    ports.add(port)
+    ep_port = _port_from_address(endpoint)
+    if ep_port is not None:
+        ports.add(ep_port)
+    iface_port = getattr(interface, "port", None)
+    if isinstance(iface_port, int) and not isinstance(iface_port, bool) and iface_port > 0:
+        ports.add(iface_port)
+    return frozenset(ports)
+
+
+def _failure_code(trace, *, excluded_ports: Iterable[int] = ()):
     if trace.get("timeout_error") is True:
         return "chat_ingress_timeout"
     status = trace.get("status_code", 0)
@@ -236,9 +428,19 @@ def _failure_code(trace):
         status in {502, 503, 504}
         and stage != "tool_events"
         and not trace.get("network_error")
-        and (PROVIDER_CREDENTIALS_MISSING.search(body) or PROVIDER_UNCONFIGURED.search(body))
+        and (
+            PROVIDER_CREDENTIALS_MISSING.search(body)
+            or PROVIDER_UNCONFIGURED.search(body)
+        )
     ):
         return "chat_ingress_failed"
+    if (
+        status in {502, 503, 504}
+        and stage != "tool_events"
+        and not trace.get("network_error")
+        and is_local_companion_connection_error(body, excluded_ports=excluded_ports)
+    ):
+        return "local_companion_service_unavailable"
     if (
         stage != "tool_events"
         and not trace.get("network_error")
@@ -261,14 +463,49 @@ def _failure_code(trace):
     return "chat_ingress_failed"
 
 
+def _repair_evidence_refs(interface, trace) -> tuple[str, ...]:
+    """What the transport or the kit's own callback adapter reported about a failed request."""
+    refs = []
+    if trace.get("failure_rule_status_path_error") is True:
+        refs.append(FAILURE_RULE_STATUS_PATH_EVIDENCE_REF)
+    if (unfillable := _unfillable_callable(interface, trace)) is not None:
+        refs.append(unfillable.evidence_ref())
+    return tuple(refs)
+
+
+def _unfillable_callable(interface, trace) -> UnfillableCallable | None:
+    if (
+        interface is None
+        or interface.kind != "callable"
+        or trace.get("failure_stage") != "http"
+        or trace.get("status_code") != 500
+    ):
+        return None
+    try:
+        body = json.loads(trace.get("response_excerpt") or "")
+    except ValueError:
+        return None
+    report = body.get("unfillable_callable") if isinstance(body, dict) else None
+    if not isinstance(report, dict):
+        return None
+    name, missing = report.get("callable"), report.get("missing")
+    if not isinstance(missing, list) or not all(
+        isinstance(item, str) and item.isidentifier() for item in (name, *missing)
+    ):
+        return None
+    owner = (interface.entrypoint or "").removesuffix(f".{name}")
+    return UnfillableCallable(owner, name, tuple(missing))
+
+
 # A worker's call the world's door refused for that worker's own limits came through its channel to the door.
 _WORKER_LIMIT_REFUSALS = frozenset({"not_permitted", "deadline_passed"})
 
 
 def _reached_world(call):
-    """Whether a recorded call reached the world: it succeeded, the world's own rule refused it, or the door refused a
-    worker's call for that worker's limits (its channel is bound; its permitted tools are the environment's design)."""
-    if call.ok:
+    """Whether a recorded call reached the world: it succeeded, PostgreSQL answered it with an agent-class database
+    error, the world's own rule refused it, or the door refused a worker's call for that worker's limits (its channel
+    is bound; its permitted tools are the environment's design)."""
+    if call.ok or getattr(call, "db_error", False):
         return True
     code = getattr(call, "refusal_code", "") if call.refused else ""
     return code == "world_rule" or (code in _WORKER_LIMIT_REFUSALS and bool(getattr(call, "worker_id", "")))
@@ -301,6 +538,36 @@ def _usable_tool_call(call):
         except ValueError:
             return False
     return isinstance(name, str) and bool(name.strip()) and isinstance(arguments, dict)
+
+
+MISSING_POSTGRES_ROLE = "agent_postgres_role_missing"
+
+
+def missing_postgres_role(calls: Iterable[Call]) -> str | None:
+    """The role a recorded agent call could not switch to because the world database never created it.
+
+    Only a call recorded as a PostgreSQL error is read, and never one whose SQLSTATE is not 22023."""
+    for call in calls:
+        if not getattr(call, "db_error", False) or call.refusal_code == "world_rule":
+            continue
+        texts = (str(call.error or ""), db_error_reason(call.result))
+        codes = {str(getattr(call, "sqlstate", "") or "").strip().upper()}
+        codes.update(code for text in texts for code in extract_sqlstates(text))
+        if codes - {"", "22023"}:
+            continue
+        for text in texts:
+            role = missing_role_name(text)
+            if role and len(role) <= 63 and role.isprintable():
+                return role
+    return None
+
+
+def missing_postgres_role_message(role: str) -> str:
+    return (
+        f'The agent switches to PostgreSQL role "{role}", which the world database never creates. '
+        f'Add a roles file creating "{role}" with only the privileges the agent needs, and list it '
+        "in the data store's schema files."
+    )
 
 
 async def probe_chat_ingress(
@@ -384,21 +651,38 @@ async def probe_chat_ingress(
             )
         }
         valid_tools = all(_usable_tool_call(call) for call in response.tool_calls or [])
+        jsonrpc_error = (
+            _jsonrpc_error_detail(response.content)
+            if bool(trace.get("success")) and valid_tools and not response.tool_calls
+            else None
+        )
         if (
             not trace.get("success")
             or not valid_tools
             or not (response.content.strip() or response.tool_calls)
+            or jsonrpc_error is not None
         ):
             code = (
-                _failure_code(trace)
+                _failure_code(
+                    trace,
+                    excluded_ports=_runtime_harness_loopback_ports(
+                        runtime, endpoint=endpoint, interface=interface
+                    ),
+                )
                 if not trace.get("success")
                 else "chat_ingress_failed"
             )
-            detail = trace.get("error") or (
-                "Chat returned malformed tool calls"
-                if not valid_tools
-                else "Chat returned no text or tool calls"
-            )
+            if jsonrpc_error is not None:
+                detail = (
+                    "Chat target returned a raw JSON-RPC 2.0 protocol error instead of "
+                    f"answering ({jsonrpc_error})"
+                )
+            else:
+                detail = trace.get("error") or (
+                    "Chat returned malformed tool calls"
+                    if not valid_tools
+                    else "Chat returned no text or tool calls"
+                )
             detail = _enrich_422_detail(trace, str(detail))
             if code == "chat_ingress_timeout":
                 detail = f"Chat ingress request timed out with a {timeout:g}s deadline"
@@ -439,11 +723,17 @@ async def probe_chat_ingress(
                     max_length=4000,
                 )
                 receipt["blocked_egress_note_hosts"] = list(detection.note_hosts)
+            evidence_refs = (
+                _repair_evidence_refs(interface, trace)
+                if code == "chat_ingress_failed" and not trace.get("success")
+                else ()
+            )
             diagnostic = HarnessDiagnostic.create(
                 stage=HarnessStage.CONNECTING_AGENT,
                 component="chat_ingress",
                 code=code,
                 message=diagnostic_message,
+                evidence_refs=evidence_refs,
             )
             receipt["diagnostic"] = diagnostic.model_dump(mode="json")
             raise RuntimeValidationError(
@@ -636,6 +926,7 @@ async def probe_chat_workflow(
     from .chat_call_runner import HostedChatCallRunner, _scenario_document, chat_conversation_timeout, handler_child_for
     from .handler_child import HandlerChannel
     from .hosted_scheduler import CallAborted
+    from .process_diagnostics import filter_harness_diagnostic_redactions
 
     # Each reply keeps the agent's own deadline (the runner applies it); the conversation gets one per turn.
     try:
@@ -644,7 +935,7 @@ async def probe_chat_workflow(
         turns = _DEFAULT_TURNS
     timeout = chat_conversation_timeout(job, timeout, turns)
     redactions = {
-        **(secret_values or {}),
+        **(filter_harness_diagnostic_redactions(secret_values, target_only=True) or {}),
         **(redaction_values or {}),
         **getattr(runtime, "_local_auth_values", {}),
     }
@@ -674,6 +965,7 @@ async def probe_chat_workflow(
         *,
         retryable_probe_candidate=False,
         reason=None,
+        evidence_refs=(),
     ):
         if confirmed_blocked_hosts:
             egress_failure = egress_blocked_failure(
@@ -740,6 +1032,7 @@ async def probe_chat_workflow(
             component="chat_ingress",
             code=code,
             message=detail,
+            evidence_refs=evidence_refs,
         )
         receipt["diagnostic"] = diagnostic.model_dump(mode="json")
         return RuntimeValidationError(
@@ -819,6 +1112,7 @@ async def probe_chat_workflow(
                 raise
 
     handlers = None
+    runner = None
     try:
         context = CallRunnerContext(
             job=job,
@@ -863,6 +1157,25 @@ async def probe_chat_workflow(
             outcome.turns == 0 or (not graded and requires_tool_evidence)
         ):
             raise simulator_failure(simulator_error)
+        jsonrpc_workflow_error = _jsonrpc_protocol_workflow_error(artifacts.transcript)
+        if jsonrpc_workflow_error is not None:
+            raise failure("chat_ingress_failed", jsonrpc_workflow_error)
+        from .call_runner import _find_postgres_endpoint
+
+        missing_role = (
+            missing_postgres_role(outcome.calls)
+            if _find_postgres_endpoint(runtime) is not None
+            else None
+        )
+        if missing_role is not None:
+            # The source owns this: the reason outlives a repair that could not find a roles file.
+            raise failure(
+                MISSING_POSTGRES_ROLE,
+                missing_postgres_role_message(missing_role),
+                reason=FailureReason(
+                    code=ReasonCode.AGENT_POSTGRES_ROLE_MISSING, owner=RepairOwner.SOURCE
+                ),
+            )
         if not graded and requires_tool_evidence:
             raise failure(
                 "chat_tool_evidence_unverified",
@@ -914,8 +1227,19 @@ async def probe_chat_workflow(
             observed_calls = tuple(exc.partial.calls)
             receipt["tool_call_count"] = len(graded_calls(exc.partial.calls))
             receipt["turns"] = exc.partial.turns
+        contract = getattr(runner, "_contract", None)
+        interface = (
+            contract.runtime.interface if contract and contract.runtime else None
+        )
+        failure_code = _failure_code(
+            artifacts.trace,
+            excluded_ports=_runtime_harness_loopback_ports(
+                runtime,
+                interface=interface,
+            ),
+        )
         raise failure(
-            _failure_code(artifacts.trace),
+            failure_code,
             str(exc),
             cause=_chat_target_cause(artifacts.trace),
             confirmed_blocked_hosts=(
@@ -924,6 +1248,11 @@ async def probe_chat_workflow(
                 else ()
             ),
             noted_blocked_hosts=getattr(exc, "blocked_egress_notes", ()),
+            evidence_refs=(
+                _repair_evidence_refs(interface, artifacts.trace)
+                if artifacts.trace and failure_code == "chat_ingress_failed"
+                else ()
+            ),
         ) from exc
     except asyncio.CancelledError as exc:
         receipt["status"] = "cancelled"

@@ -110,7 +110,7 @@ def test_snapshot_catalog_matches_engine_contract():
         (root / "hosted-snapshot" / "catalog.json").read_text(encoding="utf-8")
     )
     assert catalog["runtimes"] == {
-        "python": ["3.11", "3.12", "3.13"],
+        "python": ["3.11", "3.12", "3.13", "3.14"],
         "node": ["20", "22"],
     }
     assert catalog["binaries"] == ["git", "ffmpeg", "make", "gcc", "g++", "corepack"]

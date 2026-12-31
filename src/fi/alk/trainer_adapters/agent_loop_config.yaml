@@ -1,2 +1,4 @@
 - name: futureagi
   _target_: fi.alk.trainer_adapters.verl.FutureAgiAgentLoop
+- name: futureagi_path_b
+  _target_: fi.alk.trainer_adapters.verl.FutureAgiPathBAgentLoop

@@ -49,6 +49,7 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -823,11 +824,16 @@ def can_drop_privileges() -> bool:
 
 
 def safe_chown(path: Path, uid: int | None, gid: int | None) -> None:
-    """Chown ``path`` when running with privilege-drop authority."""
+    """Chown ``path`` without following symlinks when running with privilege-drop authority."""
     if uid is None or gid is None or not can_drop_privileges():
         return
+    from . import user_files
+
     try:
-        os.chown(path, uid, gid)
+        if path.is_symlink():
+            logger.warning("refusing to chown symlink %s", path)
+            return
+        user_files.chown_no_follow(path, uid, gid)
     except OSError as exc:
         logger.warning("chown %s -> %s:%s failed: %s", path, uid, gid, exc)
 
@@ -2884,6 +2890,156 @@ class CdpProxy:
         self._door_thread = None
 
 
+_CDP_MODIFIER_BITS: dict[str, int] = {
+    "alt": 1,
+    "option": 1,
+    "ctrl": 2,
+    "control": 2,
+    "meta": 4,
+    "cmd": 4,
+    "command": 4,
+    "super": 4,
+    "shift": 8,
+}
+
+_KEY_TABLE: dict[str, tuple[str, str, int, str]] = {
+    "enter": ("Enter", "Enter", 13, "\r"),
+    "return": ("Enter", "Enter", 13, "\r"),
+    "tab": ("Tab", "Tab", 9, ""),
+    "escape": ("Escape", "Escape", 27, ""),
+    "esc": ("Escape", "Escape", 27, ""),
+    "backspace": ("Backspace", "Backspace", 8, ""),
+    "delete": ("Delete", "Delete", 46, ""),
+    "del": ("Delete", "Delete", 46, ""),
+    "space": (" ", "Space", 32, " "),
+    " ": (" ", "Space", 32, " "),
+    "arrowup": ("ArrowUp", "ArrowUp", 38, ""),
+    "up": ("ArrowUp", "ArrowUp", 38, ""),
+    "arrowdown": ("ArrowDown", "ArrowDown", 40, ""),
+    "down": ("ArrowDown", "ArrowDown", 40, ""),
+    "arrowleft": ("ArrowLeft", "ArrowLeft", 37, ""),
+    "left": ("ArrowLeft", "ArrowLeft", 37, ""),
+    "arrowright": ("ArrowRight", "ArrowRight", 39, ""),
+    "right": ("ArrowRight", "ArrowRight", 39, ""),
+    "home": ("Home", "Home", 36, ""),
+    "end": ("End", "End", 35, ""),
+    "pageup": ("PageUp", "PageUp", 33, ""),
+    "pagedown": ("PageDown", "PageDown", 34, ""),
+    "insert": ("Insert", "Insert", 45, ""),
+    "-": ("-", "Minus", 189, "-"),
+    "_": ("_", "Minus", 189, "_"),
+    "=": ("=", "Equal", 187, "="),
+    "+": ("+", "Equal", 187, "+"),
+    "plus": ("+", "Equal", 187, "+"),
+    "minus": ("-", "Minus", 189, "-"),
+    "[": ("[", "BracketLeft", 219, "["),
+    "{": ("{", "BracketLeft", 219, "{"),
+    "]": ("]", "BracketRight", 221, "]"),
+    "}": ("}", "BracketRight", 221, "}"),
+    "\\": ("\\", "Backslash", 220, "\\"),
+    "|": ("|", "Backslash", 220, "|"),
+    ";": (";", "Semicolon", 186, ";"),
+    ":": (":", "Semicolon", 186, ":"),
+    "'": ("'", "Quote", 222, "'"),
+    '"': ('"', "Quote", 222, '"'),
+    ",": (",", "Comma", 188, ","),
+    "<": ("<", "Comma", 188, "<"),
+    ".": (".", "Period", 190, "."),
+    ">": (">", "Period", 190, ">"),
+    "/": ("/", "Slash", 191, "/"),
+    "?": ("?", "Slash", 191, "?"),
+    "`": ("`", "Backquote", 192, "`"),
+    "~": ("~", "Backquote", 192, "~"),
+    "shift": ("Shift", "ShiftLeft", 16, ""),
+    "control": ("Control", "ControlLeft", 17, ""),
+    "ctrl": ("Control", "ControlLeft", 17, ""),
+    "alt": ("Alt", "AltLeft", 18, ""),
+    "meta": ("Meta", "MetaLeft", 91, ""),
+}
+for _fn_idx in range(1, 13):
+    _KEY_TABLE[f"f{_fn_idx}"] = (f"F{_fn_idx}", f"F{_fn_idx}", 111 + _fn_idx, "")
+
+
+def modifier_bitmask(modifiers: Sequence[str] | str | None) -> int:
+    """Convert modifier names (e.g. ``['ctrl', 'shift']``) to a CDP bitmask (Alt=1, Ctrl=2, Meta=4, Shift=8)."""
+    if not modifiers:
+        return 0
+    items = [modifiers] if isinstance(modifiers, str) else list(modifiers)
+    mask = 0
+    for item in items:
+        name = str(item or "").strip().lower()
+        if not name:
+            continue
+        bit = _CDP_MODIFIER_BITS.get(name)
+        if bit is None:
+            raise ValueError(f"unsupported modifier {item!r}")
+        mask |= bit
+    return mask
+
+
+def parse_key_chord(chord: str) -> dict[str, Any]:
+    """Parse a key or modifier chord (e.g. ``'ctrl+a'``, ``'Shift+Tab'``, ``'Escape'``) into CDP fields."""
+    raw = str(chord or "")
+    if not raw.strip():
+        raise ValueError("key chord must be non-empty")
+    if raw == "+":
+        parts = ["+"]
+    elif raw.endswith("++"):
+        prefix = [p.strip() for p in raw[:-2].split("+") if p.strip()]
+        parts = [*prefix, "+"]
+    else:
+        parts = [p.strip() for p in raw.split("+") if p.strip()]
+    if not parts:
+        raise ValueError(f"invalid key chord {chord!r}")
+
+    mod_mask = 0
+    for token in parts[:-1]:
+        bit = _CDP_MODIFIER_BITS.get(token.lower())
+        if bit is None:
+            raise ValueError(f"unsupported modifier {token!r} in key chord {chord!r}")
+        mod_mask |= bit
+
+    key_token = parts[-1]
+    lower = key_token.lower()
+    if lower in _KEY_TABLE:
+        key_name, code, vk, text = _KEY_TABLE[lower]
+    elif len(key_token) == 1 and "a" <= lower <= "z":
+        is_upper = key_token.isupper()
+        if is_upper:
+            mod_mask |= _CDP_MODIFIER_BITS["shift"]
+        key_name = key_token.upper() if (mod_mask & _CDP_MODIFIER_BITS["shift"]) else lower
+        code = f"Key{lower.upper()}"
+        vk = ord(lower.upper())
+        text = key_name
+    elif len(key_token) == 1 and "0" <= key_token <= "9":
+        key_name = key_token
+        code = f"Digit{key_token}"
+        vk = ord(key_token)
+        text = key_token
+    elif len(key_token) == 1 and 32 <= ord(key_token) <= 126:
+        key_name = key_token
+        code = ""
+        vk = ord(key_token.upper())
+        text = key_token
+    else:
+        key_name = key_token
+        code = key_token
+        vk = 0
+        text = ""
+
+    # Suppress text insertion for non-Shift shortcut chords (Ctrl/Alt/Meta).
+    if mod_mask & (_CDP_MODIFIER_BITS["alt"] | _CDP_MODIFIER_BITS["ctrl"] | _CDP_MODIFIER_BITS["meta"]):
+        text = ""
+
+    return {
+        "key": key_name,
+        "code": code,
+        "windowsVirtualKeyCode": vk,
+        "modifiers": mod_mask,
+        "text": text,
+    }
+
+
 class BrowserSession:
     """One per-world managed Chromium process behind ``CdpPipeTransport`` + ``CdpProxy``."""
 
@@ -2922,6 +3078,7 @@ class BrowserSession:
         transport_factory: Callable[[], CdpTransport] | None = None,
         on_reset: Callable[[], CdpTransport] | None = None,
         isolated_context_supported: bool = True,
+        extra_args: Sequence[str] = (),
     ) -> None:
         self.work_dir = Path(work_dir)
         self.browser_dir = self.work_dir / "browser"
@@ -2944,6 +3101,7 @@ class BrowserSession:
         self._transport_factory = transport_factory
         self._on_reset = on_reset
         self._isolated_context_supported = bool(isolated_context_supported)
+        self._extra_args: tuple[str, ...] = tuple(str(a) for a in (extra_args or ()) if a)
         self._context_mode: str = "isolated"
         self.headless = headless
         self.display = display
@@ -3878,33 +4036,113 @@ class BrowserSession:
             self.close()
         self.profile_dir.mkdir(parents=True, exist_ok=True)
         self.downloads_dir.mkdir(parents=True, exist_ok=True)
-        default_profile = self.profile_dir / "Default"
-        default_profile.mkdir(parents=True, exist_ok=True)
-        prefs_path = default_profile / "Preferences"
-        if not prefs_path.exists():
-            prefs_path.write_text(
-                json.dumps(
-                    {
-                        "credentials_enable_service": False,
-                        "profile": {
-                            "password_manager_enabled": False,
-                            "password_manager_leak_detection": False,
-                        },
-                        "safebrowsing": {"enabled": False, "enhanced": False},
-                        "browser": {"enable_spellchecking": False},
-                        "spellcheck": {
-                            "dictionaries": [],
-                            "use_spelling_service": False,
-                        },
-                        "net": {"network_prediction_options": 2},
-                        "component_updater": {"component_updates_enabled": False},
-                    }
-                ),
-                encoding="utf-8",
-            )
         browser_uid, browser_gid = _resolve_browser_ugid(
             self._agent_uid, self._agent_gid
         )
+        default_prefs = json.dumps(
+            {
+                "credentials_enable_service": False,
+                "profile": {
+                    "password_manager_enabled": False,
+                    "password_manager_leak_detection": False,
+                },
+                "safebrowsing": {"enabled": False, "enhanced": False},
+                "browser": {"enable_spellchecking": False},
+                "spellcheck": {
+                    "dictionaries": [],
+                    "use_spelling_service": False,
+                },
+                "net": {"network_prediction_options": 2},
+                "component_updater": {"component_updates_enabled": False},
+            }
+        )
+        # Create and chown Default/ and Default/Preferences via dir_fd + O_NOFOLLOW so an
+        # unprivileged browser/agent user reusing profile_dir on respawn cannot swap a symlink
+        # or hard link into the path before root/svc-control writes or chowns it.
+        from . import user_files
+
+        dir_flags = (
+            os.O_RDONLY
+            | os.O_DIRECTORY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        file_flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            profile_fd = os.open(self.profile_dir, dir_flags)
+        except OSError as exc:
+            raise RuntimeError(
+                f"unsafe or inaccessible browser profile directory {self.profile_dir}: {exc}"
+            ) from exc
+        try:
+            try:
+                os.mkdir("Default", 0o700, dir_fd=profile_fd)
+            except FileExistsError:
+                pass
+            try:
+                default_fd = os.open("Default", dir_flags, dir_fd=profile_fd)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"unsafe browser Default profile directory under {self.profile_dir}: {exc}"
+                ) from exc
+            try:
+                try:
+                    pref_fd = os.open("Preferences", file_flags, 0o600, dir_fd=default_fd)
+                except FileExistsError:
+                    pass
+                else:
+                    with os.fdopen(pref_fd, "w", encoding="utf-8") as handle:
+                        handle.write(default_prefs)
+                if (
+                    browser_uid is not None
+                    and browser_gid is not None
+                    and can_drop_privileges()
+                ):
+                    try:
+                        os.fchown(default_fd, browser_uid, browser_gid)
+                    except OSError as exc:
+                        logger.warning(
+                            "chown %s/Default -> %s:%s failed: %s",
+                            self.profile_dir,
+                            browser_uid,
+                            browser_gid,
+                            exc,
+                        )
+                    try:
+                        pref_info = os.lstat("Preferences", dir_fd=default_fd)
+                        if (
+                            stat.S_ISREG(pref_info.st_mode)
+                            and pref_info.st_nlink == 1
+                        ):
+                            user_files.chown_no_follow(
+                                "Preferences",
+                                browser_uid,
+                                browser_gid,
+                                dir_fd=default_fd,
+                            )
+                        else:
+                            logger.warning(
+                                "refusing to chown non-regular or multi-linked Preferences under %s/Default",
+                                self.profile_dir,
+                            )
+                    except OSError as exc:
+                        logger.warning(
+                            "chown %s/Default/Preferences -> %s:%s failed: %s",
+                            self.profile_dir,
+                            browser_uid,
+                            browser_gid,
+                            exc,
+                        )
+            finally:
+                os.close(default_fd)
+        finally:
+            os.close(profile_fd)
         safe_chown(self.browser_dir, browser_uid, browser_gid)
         safe_chown(self.profile_dir, browser_uid, browser_gid)
         safe_chown(self.downloads_dir, browser_uid, browser_gid)
@@ -3991,11 +4229,29 @@ class BrowserSession:
                 f"MAP {host} 127.0.0.1" for host in sorted(self.host_overrides)
             )
             args.append(f"--host-resolver-rules={rules}")
+        if self._extra_args:
+            if any(
+                a.startswith("--use-gl=") or a == "--enable-webgl"
+                for a in self._extra_args
+            ):
+                args = [a for a in args if a != "--disable-gpu"]
+            for extra in self._extra_args:
+                if extra not in args:
+                    args.append(extra)
         args.append("about:blank")
 
+        drop = (
+            can_drop_privileges()
+            and browser_uid is not None
+            and browser_gid is not None
+        )
         extra_env: dict[str, str] = {"HOME": str(self.profile_dir)}
         if self._temp_dir is not None:
             extra_env["TMPDIR"] = str(self._temp_dir)
+        if drop:
+            # Never inherit svc-control's 0700 /run/user/<uid> or private TMPDIR into svc-browser.
+            extra_env["XDG_RUNTIME_DIR"] = str(self._temp_dir or self.profile_dir)
+            extra_env.setdefault("TMPDIR", "/tmp")
         if self.display:
             extra_env["DISPLAY"] = self.display
         if self.xauthority:
@@ -4009,11 +4265,6 @@ class BrowserSession:
 
         r_to, w_to = os.pipe()
         r_from, w_from = os.pipe()
-        drop = (
-            can_drop_privileges()
-            and browser_uid is not None
-            and browser_gid is not None
-        )
         popen_kwargs: dict[str, Any] = {
             "env": env,
             "close_fds": True,
@@ -4568,6 +4819,57 @@ class BrowserSession:
                 x=int(x),
                 y=int(y),
             )
+
+    def pointer(self, events: Sequence[Mapping[str, Any]]) -> None:
+        """Dispatch a sequence of agent-attributed CDP pointer events (``internal=False``)."""
+        valid_types = ("mouseMoved", "mousePressed", "mouseReleased", "mouseWheel")
+        for ev in events:
+            if not isinstance(ev, Mapping):
+                raise TypeError("pointer event must be a mapping")
+            ev_type = str(ev.get("type") or "").strip()
+            if ev_type not in valid_types:
+                raise ValueError(f"unsupported pointer event type {ev_type!r}")
+            payload: dict[str, Any] = {
+                "type": ev_type,
+                "x": float(ev.get("x", 0.0)),
+                "y": float(ev.get("y", 0.0)),
+            }
+            if ev_type in ("mousePressed", "mouseReleased"):
+                payload["button"] = str(ev.get("button") or "left")
+                payload["clickCount"] = max(1, int(ev.get("clickCount", 1)))
+            elif "button" in ev and ev["button"] is not None:
+                payload["button"] = str(ev["button"])
+            if "buttons" in ev and ev["buttons"] is not None:
+                payload["buttons"] = int(ev["buttons"])
+            if ev.get("modifiers"):
+                payload["modifiers"] = int(ev["modifiers"])
+            if ev_type == "mouseWheel":
+                payload["deltaX"] = float(ev.get("deltaX", 0.0))
+                payload["deltaY"] = float(ev.get("deltaY", 0.0))
+            self.cdp_call("Input.dispatchMouseEvent", payload, internal=False)
+
+    def press(self, chord: str) -> None:
+        """Dispatch an agent-attributed CDP key press or chord (``internal=False``)."""
+        spec = parse_key_chord(chord)
+        down_payload: dict[str, Any] = {
+            "type": "keyDown",
+            "key": spec["key"],
+            "code": spec["code"],
+            "windowsVirtualKeyCode": spec["windowsVirtualKeyCode"],
+            "modifiers": spec["modifiers"],
+        }
+        if spec.get("text"):
+            down_payload["text"] = spec["text"]
+            down_payload["unmodifiedText"] = spec["text"]
+        up_payload: dict[str, Any] = {
+            "type": "keyUp",
+            "key": spec["key"],
+            "code": spec["code"],
+            "windowsVirtualKeyCode": spec["windowsVirtualKeyCode"],
+            "modifiers": spec["modifiers"],
+        }
+        self.cdp_call("Input.dispatchKeyEvent", down_payload, internal=False)
+        self.cdp_call("Input.dispatchKeyEvent", up_payload, internal=False)
 
     def click_selector(self, selector: str) -> bool:
         before = self.screenshot() if self._recorder is not None else None

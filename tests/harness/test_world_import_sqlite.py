@@ -554,3 +554,97 @@ def test_unreadable_json_columns_reads_every_value_whatever_the_collation(
     assert unreadable_json_columns(connection, {("users", "payload")}) == [
         "users.payload"
     ]
+
+
+def test_import_evaluates_postgres_relative_timestamp_expressions() -> None:
+    from datetime import datetime, timezone
+
+    source = _source(
+        _column("id", LogicalType.STRING),
+        _column("issued_at", LogicalType.TIMESTAMP),
+    )
+    connection = sqlite3.connect(":memory:")
+    connection.execute("CREATE TABLE users (id TEXT, issued_at TEXT)")
+    connection.executemany(
+        "INSERT INTO users VALUES (?, ?)",
+        [
+            ("e1", "now() - interval '35 minutes'"),
+            ("e2", "CURRENT_TIMESTAMP + INTERVAL '2 days 3 hours'"),
+            ("e3", "now() - '15 seconds'::interval"),
+            ("e4", "now()"),
+            ("e5", "datetime('now', '-1 hour', '+10 minutes')"),
+            ("e6", "now() - interval '1 month'"),
+        ],
+    )
+    ref = datetime(2026, 3, 31, 12, 0, 0, tzinfo=timezone.utc)
+    result = import_sqlite_world(connection, source, reference_now=ref)
+
+    by_id = {
+        row.values["id"].value: row.values["issued_at"].value
+        for row in result.world.tables[0].rows
+    }
+    assert by_id == {
+        "e1": "2026-03-31T11:25:00+00:00",
+        "e2": "2026-04-02T15:00:00+00:00",
+        "e3": "2026-03-31T11:59:45+00:00",
+        "e4": "2026-03-31T12:00:00+00:00",
+        "e5": "2026-03-31T11:10:00+00:00",
+        "e6": "2026-02-28T12:00:00+00:00",
+    }
+    assert [decision.code for decision in result.decisions] == [
+        "legacy_relative_timestamp_evaluated"
+    ] * 6
+
+
+def test_import_evaluates_relative_date_expressions() -> None:
+    from datetime import datetime, timezone
+
+    source = _source(
+        _column("id", LogicalType.STRING),
+        _column("due_on", LogicalType.DATE),
+    )
+    connection = sqlite3.connect(":memory:")
+    connection.execute("CREATE TABLE users (id TEXT, due_on TEXT)")
+    connection.executemany(
+        "INSERT INTO users VALUES (?, ?)",
+        [
+            ("d1", "CURRENT_DATE - INTERVAL '7 days'"),
+            ("d2", "CURRENT_DATE + 3"),
+            ("d3", "date('now', '-2 days')"),
+        ],
+    )
+    ref = datetime(2026, 3, 31, 12, 0, 0, tzinfo=timezone.utc)
+    result = import_sqlite_world(connection, source, reference_now=ref)
+
+    by_id = {
+        row.values["id"].value: row.values["due_on"].value
+        for row in result.world.tables[0].rows
+    }
+    assert by_id == {
+        "d1": "2026-03-24",
+        "d2": "2026-04-03",
+        "d3": "2026-03-29",
+    }
+    assert [decision.code for decision in result.decisions] == [
+        "legacy_relative_date_evaluated"
+    ] * 3
+
+
+def test_import_rejects_malformed_or_unsupported_timestamp_expressions() -> None:
+    source = _source(
+        _column("id", LogicalType.STRING),
+        _column("issued_at", LogicalType.TIMESTAMP),
+    )
+    for bad in (
+        "now() - interval '35 fortnights'",
+        "now(); DROP TABLE users;",
+        "not-a-timestamp",
+        "now() - 5",
+    ):
+        connection = sqlite3.connect(":memory:")
+        connection.execute("CREATE TABLE users (id TEXT, issued_at TEXT)")
+        connection.execute("INSERT INTO users VALUES (?, ?)", ("bad-1", bad))
+        with pytest.raises(SQLiteWorldImportError) as raised:
+            import_sqlite_world(connection, source)
+        assert raised.value.code == "timestamp_value_invalid"
+        assert bad not in str(raised.value)

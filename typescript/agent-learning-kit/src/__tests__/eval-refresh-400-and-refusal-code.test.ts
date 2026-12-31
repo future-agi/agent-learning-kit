@@ -16,7 +16,7 @@ describe("ALK TS eval refresh 400 no-retry and refusal_code exposure", () => {
                 return {
                     status: 400,
                     statusText: "Bad Request",
-                    data: { message: "invalid eval_id" },
+                    data: { status: false, message: "Evaluation not found." },
                     config: { url: "http://127.0.0.1:9/sdk/api/v1/eval-result/" },
                 };
             }),

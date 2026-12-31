@@ -128,7 +128,7 @@ class LaneRunResult:
     within_variance: float | None
     divergence_step: int | None
     determinism: dict              # {distinct_trajectory_count, trajectory_entropy}
-    quarantined_repeats: int       # lane_infra rows excluded from stats (R§1 #7 validate-then-score)
+    quarantined_repeats: int       # non-agent failures excluded from stats
     required_env: list[str]        # NAMES only, never values
     end_state_diff: dict | None    # before/after snapshot (R§1 #14 Saber)
     # --- run identity + budget mechanics (ARCH §4) — open details, simplest
@@ -169,7 +169,7 @@ def run_repeated(
     framework: str | None = None,
     version_requirement: str | None = None,
 ) -> LaneRunResult:
-    """Repeat executor. lane_infra rows are quarantined (excluded from the
+    """Repeat executor. Non-agent failures are quarantined (excluded from the
     score matrix AND counted); verifier evidence is mandatory per repeat —
     a repeat with no programmatic/judge/end-state verdict is itself
     lane_infra (R§1 #5: sampling without verification is the documented gap).
@@ -180,8 +180,7 @@ def run_repeated(
       fail     — every non-quarantined repeat failed
       unstable — mixed outcomes, or icc < floor; quarantined like a flaky
                  test with fork evidence attached, never a red/green coin flip
-      void     — lane_infra consumed the sample (no scoreable repeats);
-                 the ONLY source of `void` (PRD §4.1).
+      void     — no scoreable repeats remain.
     """
 
     if evidence_class not in EVIDENCE_CLASSES:
@@ -241,7 +240,7 @@ def run_repeated(
             outcome.setdefault(
                 "detail", "no verifier evidence for this repeat"
             )
-        quarantined = failure_layer == "lane_infra"
+        quarantined = failure_layer not in (None, "agent_behavior")
         score = outcome.get("score")
         if score is None and not quarantined:
             score = 1.0 if passed else 0.0
@@ -313,12 +312,13 @@ def run_repeated(
     verdict_reason: str | None = None
     if not scoreable:
         verdict = "void"
-        verdict_reason = "lane_infra_consumed_sample"
+        infra_only = all(row.failure_layer == "lane_infra" for row in rows)
+        verdict_reason = "lane_infra_consumed_sample" if infra_only else "no_scoreable_repeats"
         findings.append(
             {
-                "type": "live_lane_infra_void",
+                "type": "live_lane_infra_void" if infra_only else "live_lane_unscored_void",
                 "level": "error",
-                "detail": "lane_infra consumed the sample (no scoreable repeats)",
+                "detail": "no scoreable repeats",
             }
         )
     elif all(row.passed for row in scoreable):

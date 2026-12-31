@@ -22,9 +22,9 @@ RUN apt-get update \
       redis-server slirp4netns socat uidmap xz-utils \
       xvfb openbox x11vnc xauth xdotool scrot x11-utils wmctrl xclip \
       at-spi2-core python3-gi gir1.2-atspi-2.0 dbus-x11 python3-tk \
-      xterm mousepad pcmanfm fonts-dejavu-core \
+      xterm mousepad pcmanfm inkscape fontconfig fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/* \
-    && command -v Xvfb && command -v xdotool && command -v xauth && command -v x11vnc
+    && command -v Xvfb && command -v xdotool && command -v xauth && command -v x11vnc && command -v inkscape
 
 COPY --from=node20 /usr/local/bin/node /opt/node20/bin/node
 COPY --from=node20 /usr/local/lib/node_modules/npm /opt/node20/lib/node_modules/npm
@@ -153,14 +153,16 @@ ENV PIP_DEFAULT_TIMEOUT=300 \
 # The ADK instrumentor is installed without its declared dependencies: it still pins
 # google-genai<2 while google-adk 2.7 needs >=2.12, and it works against 2.12. An absent or
 # broken instrumentor is skipped at runtime, so a failure here costs tracing, never a run.
+# Keep claude-agent-sdk's _bundled/claude intact: ALK's hosted builder (ClaudeBackend) requires it.
 RUN --mount=type=cache,target=/root/.cache/uv \
     export UV_LINK_MODE=copy \
     && uv export --frozen --no-dev --no-emit-project \
       --extra livekit --extra harness-browser --extra harness-ui --extra harness-stores --extra hosted-tracing \
-      --extra documents --extra environment-inputs \
+      --extra documents --extra environment-inputs --extra port-envs \
       --output-file /tmp/alk-requirements.txt \
     && uv pip install --python /opt/alk-venv/bin/python -r /tmp/alk-requirements.txt \
     && uv pip install --python /opt/alk-venv/bin/python --no-deps 'traceai-google-adk==0.1.5' \
+    && /opt/alk-venv/bin/python -c 'import claude_agent_sdk, os, pathlib; p = pathlib.Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude"; assert p.is_file() and os.access(p, os.X_OK), f"missing claude_agent_sdk bundled CLI: {p}"' \
     && rm /tmp/alk-requirements.txt \
     && chmod -R a-w /opt/alk-venv
 
@@ -171,6 +173,51 @@ RUN cd /opt/mcp-servers/filesystem \
     && npm22 ci --omit=dev --ignore-scripts --no-audit --no-fund \
     && chmod -R a-w /opt/mcp-servers
 
+# Pinned open-source coding CLI harnesses for Path B multi-harness RL (Codex, OpenCode,
+# Mini-SWE-Agent), installed from committed lockfiles and kept off the global PATH
+# (fi.alk.harness.cli_harness.HARNESSES invokes them by absolute path).
+# OQ-L1 (Legal Compliance): gates ONLY the optional Path B Claude Code CLI harness
+# under /opt/cli-harnesses (not claude_agent_sdk/_bundled used by hosted ClaudeBackend).
+ARG ALK_INCLUDE_PROPRIETARY_CLAUDE_CODE=0
+COPY cli-harnesses/package.json cli-harnesses/package-lock.json /opt/cli-harnesses/npm/
+COPY cli-harnesses/mini-swe-agent.txt /opt/cli-harnesses/mini-swe-agent.txt
+RUN --mount=type=cache,target=/root/.cache/uv \
+    cd /opt/cli-harnesses/npm \
+    && npm22 ci --omit=dev --ignore-scripts --no-audit --no-fund \
+    && install -d -o root -g root -m 0755 /opt/cli-harnesses/codex/bin /opt/cli-harnesses/opencode/bin \
+    && printf '#!/bin/sh\nexec /opt/node22/bin/node /opt/cli-harnesses/npm/node_modules/@openai/codex/bin/codex.js "$@"\n' \
+       > /opt/cli-harnesses/codex/bin/codex \
+    && chmod 0555 /opt/cli-harnesses/codex/bin/codex \
+    && test -f /opt/cli-harnesses/npm/node_modules/opencode-linux-x64-baseline/bin/opencode \
+    && chmod 0555 /opt/cli-harnesses/npm/node_modules/opencode-linux-x64-baseline/bin/opencode \
+    && ln -s /opt/cli-harnesses/npm/node_modules/opencode-linux-x64-baseline/bin/opencode \
+       /opt/cli-harnesses/opencode/bin/opencode \
+    && python3.12 -m venv /opt/cli-harnesses/mini-swe-agent \
+    && UV_LINK_MODE=copy uv pip install --python /opt/cli-harnesses/mini-swe-agent/bin/python \
+       --require-hashes -r /opt/cli-harnesses/mini-swe-agent.txt \
+    && test -x /opt/cli-harnesses/mini-swe-agent/bin/mini-swe-agent \
+    && if [ "${ALK_INCLUDE_PROPRIETARY_CLAUDE_CODE}" = "1" ]; then \
+         install -d -o root -g root -m 0755 /opt/cli-harnesses/claude-code-npm /opt/cli-harnesses/claude-code/bin \
+         && cd /opt/cli-harnesses/claude-code-npm \
+         && npm22 install --omit=dev --ignore-scripts --no-audit --no-fund --no-save \
+            @anthropic-ai/claude-code@2.1.270 \
+         && test -f /opt/cli-harnesses/claude-code-npm/node_modules/@anthropic-ai/claude-code-linux-x64/claude \
+         && chmod 0555 /opt/cli-harnesses/claude-code-npm/node_modules/@anthropic-ai/claude-code-linux-x64/claude \
+         && ln -s /opt/cli-harnesses/claude-code-npm/node_modules/@anthropic-ai/claude-code-linux-x64/claude \
+            /opt/cli-harnesses/claude-code/bin/claude; \
+       fi \
+    && /opt/alk-venv/bin/python -c 'import json, os, pathlib; \
+       m = { \
+         "codex": {"version": "0.154.0", "binary": "/opt/cli-harnesses/codex/bin/codex"}, \
+         "opencode": {"version": "1.18.31", "binary": "/opt/cli-harnesses/opencode/bin/opencode"}, \
+         "mini-swe-agent": {"version": "2.4.6", "binary": "/opt/cli-harnesses/mini-swe-agent/bin/mini-swe-agent"}, \
+       }; \
+       (m.__setitem__("claude-code", {"version": "2.1.270", "binary": "/opt/cli-harnesses/claude-code/bin/claude"}) \
+         if os.environ.get("ALK_INCLUDE_PROPRIETARY_CLAUDE_CODE") == "1" else None); \
+       pathlib.Path("/opt/alk/cli-harnesses.json").write_text(json.dumps(m, indent=2, sort_keys=True) + "\n", encoding="utf-8")' \
+    && chmod 0444 /opt/alk/cli-harnesses.json \
+    && chmod -R a+rX,a-w /opt/cli-harnesses
+
 # Pre-installed React/Vite frontend template for `build_site_bundle`: baked with locked
 # dependencies so authoring builds run completely offline with zero runtime npm egress.
 COPY src/fi/alk/harness/url_gym/frontend_template/ /opt/url-gym-frontend-template/
@@ -179,33 +226,181 @@ RUN cd /opt/url-gym-frontend-template \
     && chmod -R a+rX,a-w /opt/url-gym-frontend-template
 ENV ALK_URL_GYM_TEMPLATE_DIR=/opt/url-gym-frontend-template
 
+# Build-time fetched Watercolour vendor JS assets (OQ-P2-L1: never committed to git).
+# Fetched with pinned SHA-256 digests alongside upstream LICENSE files into /opt/watercolour-vendor/.
+RUN install -d -o root -g root -m 0755 /opt/watercolour-vendor \
+    && curl -fsSL -o /opt/watercolour-vendor/p5.min.js \
+       "https://cdn.jsdelivr.net/npm/p5@2.3.2/lib/p5.min.js" \
+    && curl -fsSL -o /opt/watercolour-vendor/p5.LICENSE.txt \
+       "https://cdn.jsdelivr.net/npm/p5@2.3.2/license.txt" \
+    && curl -fsSL -o /opt/watercolour-vendor/p5.brush.js \
+       "https://cdn.jsdelivr.net/npm/p5.brush@2.2.1/dist/p5.brush.js" \
+    && curl -fsSL -o /opt/watercolour-vendor/p5.brush.LICENSE.md \
+       "https://cdn.jsdelivr.net/npm/p5.brush@2.2.1/LICENSE.md" \
+    && printf '%s\n' \
+       '87adc350e8ec0e9bced22d4f03c181bdd208dc997d3956ab3ec2e90537643c9a  /opt/watercolour-vendor/p5.min.js' \
+       'eb2f25f8f165d5f20682c1ce7e99ce69144ecfd80fbed8c17dfd327ecd8b6cb6  /opt/watercolour-vendor/p5.LICENSE.txt' \
+       '9c6e271a78e5dcb23c9cfa9d085775317fe5fb2188f976465c83c1f7965d1ec8  /opt/watercolour-vendor/p5.brush.js' \
+       'cabbece1a276329fa28ab40f1c99af3af2b7852a329551a9a485b2199616583a  /opt/watercolour-vendor/p5.brush.LICENSE.md' \
+       | sha256sum -c - \
+    && /opt/alk-venv/bin/python -c 'import json, pathlib; \
+       manifest = { \
+         "schema_version": "futureagi.watercolour-vendor-licenses.v1", \
+         "files": { \
+           "p5.min.js": { \
+             "url": "https://cdn.jsdelivr.net/npm/p5@2.3.2/lib/p5.min.js", \
+             "sha256": "87adc350e8ec0e9bced22d4f03c181bdd208dc997d3956ab3ec2e90537643c9a", \
+             "spdx": "LGPL-2.1-or-later", \
+             "version": "2.3.2", \
+             "license_file": "p5.LICENSE.txt", \
+           }, \
+           "p5.LICENSE.txt": { \
+             "url": "https://cdn.jsdelivr.net/npm/p5@2.3.2/license.txt", \
+             "sha256": "eb2f25f8f165d5f20682c1ce7e99ce69144ecfd80fbed8c17dfd327ecd8b6cb6", \
+             "spdx": "LGPL-2.1-or-later", \
+             "version": "2.3.2", \
+           }, \
+           "p5.brush.js": { \
+             "url": "https://cdn.jsdelivr.net/npm/p5.brush@2.2.1/dist/p5.brush.js", \
+             "sha256": "9c6e271a78e5dcb23c9cfa9d085775317fe5fb2188f976465c83c1f7965d1ec8", \
+             "spdx": "MIT", \
+             "version": "2.2.1", \
+             "license_file": "p5.brush.LICENSE.md", \
+           }, \
+           "p5.brush.LICENSE.md": { \
+             "url": "https://cdn.jsdelivr.net/npm/p5.brush@2.2.1/LICENSE.md", \
+             "sha256": "cabbece1a276329fa28ab40f1c99af3af2b7852a329551a9a485b2199616583a", \
+             "spdx": "MIT", \
+             "version": "2.2.1", \
+           }, \
+         }, \
+       }; \
+       pathlib.Path("/opt/watercolour-vendor/licenses.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")' \
+    && chmod -R a+rX,a-w /opt/watercolour-vendor
+ENV ALK_WATERCOLOUR_VENDOR_DIR=/opt/watercolour-vendor
+
+# Build-time fetched DesignWorld OFL-1.1 font families (never committed to git).
+# Pinned to google/fonts commit 214da10a99e5a6d390cb7465c4bd217f4d3f41ce alongside OFL.txt files.
+RUN install -d -o root -g root -m 0755 \
+       /opt/designworld-fonts/inter \
+       /opt/designworld-fonts/source-serif-4 \
+       /opt/designworld-fonts/jetbrains-mono \
+       /opt/designworld-fonts/noto-sans \
+    && curl -fsSL -o /opt/designworld-fonts/inter/Inter-Variable.ttf \
+       "https://raw.githubusercontent.com/google/fonts/214da10a99e5a6d390cb7465c4bd217f4d3f41ce/ofl/inter/Inter%5Bopsz,wght%5D.ttf" \
+    && curl -fsSL -o /opt/designworld-fonts/inter/Inter-Italic-Variable.ttf \
+       "https://raw.githubusercontent.com/google/fonts/214da10a99e5a6d390cb7465c4bd217f4d3f41ce/ofl/inter/Inter-Italic%5Bopsz,wght%5D.ttf" \
+    && curl -fsSL -o /opt/designworld-fonts/inter/OFL.txt \
+       "https://raw.githubusercontent.com/google/fonts/214da10a99e5a6d390cb7465c4bd217f4d3f41ce/ofl/inter/OFL.txt" \
+    && curl -fsSL -o /opt/designworld-fonts/source-serif-4/SourceSerif4-Variable.ttf \
+       "https://raw.githubusercontent.com/google/fonts/214da10a99e5a6d390cb7465c4bd217f4d3f41ce/ofl/sourceserif4/SourceSerif4%5Bopsz,wght%5D.ttf" \
+    && curl -fsSL -o /opt/designworld-fonts/source-serif-4/SourceSerif4-Italic-Variable.ttf \
+       "https://raw.githubusercontent.com/google/fonts/214da10a99e5a6d390cb7465c4bd217f4d3f41ce/ofl/sourceserif4/SourceSerif4-Italic%5Bopsz,wght%5D.ttf" \
+    && curl -fsSL -o /opt/designworld-fonts/source-serif-4/OFL.txt \
+       "https://raw.githubusercontent.com/google/fonts/214da10a99e5a6d390cb7465c4bd217f4d3f41ce/ofl/sourceserif4/OFL.txt" \
+    && curl -fsSL -o /opt/designworld-fonts/jetbrains-mono/JetBrainsMono-Variable.ttf \
+       "https://raw.githubusercontent.com/google/fonts/214da10a99e5a6d390cb7465c4bd217f4d3f41ce/ofl/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf" \
+    && curl -fsSL -o /opt/designworld-fonts/jetbrains-mono/JetBrainsMono-Italic-Variable.ttf \
+       "https://raw.githubusercontent.com/google/fonts/214da10a99e5a6d390cb7465c4bd217f4d3f41ce/ofl/jetbrainsmono/JetBrainsMono-Italic%5Bwght%5D.ttf" \
+    && curl -fsSL -o /opt/designworld-fonts/jetbrains-mono/OFL.txt \
+       "https://raw.githubusercontent.com/google/fonts/214da10a99e5a6d390cb7465c4bd217f4d3f41ce/ofl/jetbrainsmono/OFL.txt" \
+    && curl -fsSL -o /opt/designworld-fonts/noto-sans/NotoSans-Variable.ttf \
+       "https://raw.githubusercontent.com/google/fonts/214da10a99e5a6d390cb7465c4bd217f4d3f41ce/ofl/notosans/NotoSans%5Bwdth,wght%5D.ttf" \
+    && curl -fsSL -o /opt/designworld-fonts/noto-sans/NotoSans-Italic-Variable.ttf \
+       "https://raw.githubusercontent.com/google/fonts/214da10a99e5a6d390cb7465c4bd217f4d3f41ce/ofl/notosans/NotoSans-Italic%5Bwdth,wght%5D.ttf" \
+    && curl -fsSL -o /opt/designworld-fonts/noto-sans/OFL.txt \
+       "https://raw.githubusercontent.com/google/fonts/214da10a99e5a6d390cb7465c4bd217f4d3f41ce/ofl/notosans/OFL.txt" \
+    && printf '%s\n' \
+       '29160a80ff49ddcab2c97711247e08b1fab27a484a329ce8b813d820dc559031  /opt/designworld-fonts/inter/Inter-Variable.ttf' \
+       'acd98e64795781b2058f07b18475e0ecee2a0fe2b42a49e2f9e37d0d6bf66ce6  /opt/designworld-fonts/inter/Inter-Italic-Variable.ttf' \
+       '5b9321a4298cfeb6b34354164a1c3afc3db114569984c502b9b35d988fd58c57  /opt/designworld-fonts/inter/OFL.txt' \
+       '97b2d4da6e3cb494b5a1e66ae176914d852ccabef49e0c02c0df25f3e39aca0b  /opt/designworld-fonts/source-serif-4/SourceSerif4-Variable.ttf' \
+       '15fbc7e4679489a501998c3669272637a6646388ef7e4bd77eebb5bf967a1f42  /opt/designworld-fonts/source-serif-4/SourceSerif4-Italic-Variable.ttf' \
+       '5f94c3fd3a23131a417ab5a0c8452de57e70c3cfb9f604d88241f7065ebf9fd9  /opt/designworld-fonts/source-serif-4/OFL.txt' \
+       '48715a42ec242c21e9f02692891e147d022299a52e48d5e413e1a942193ffeda  /opt/designworld-fonts/jetbrains-mono/JetBrainsMono-Variable.ttf' \
+       '85ae2a5cd3f56baf1ce1c21a851322c58e3d8fbe8e8ad4a4d090a820dd7fe558  /opt/designworld-fonts/jetbrains-mono/JetBrainsMono-Italic-Variable.ttf' \
+       'b2fe5e8987594e9ffd1d2ca52a2f5d73eb8335243893c5d6254b5ad69269591d  /opt/designworld-fonts/jetbrains-mono/OFL.txt' \
+       'bfb7bb691513f12e734dc346c03a03f784912432d7e3fa8e56efcf906fe86b3d  /opt/designworld-fonts/noto-sans/NotoSans-Variable.ttf' \
+       '58e6e0ebd1931b29a365aa2d3e2ee9a9e831a3af7cf3ad1462d4e72154f0b291  /opt/designworld-fonts/noto-sans/NotoSans-Italic-Variable.ttf' \
+       'cee9892f9f0cc8fe882c9e9537ee6a89621d86ee7ceaf70b02e2b2b1c25c061a  /opt/designworld-fonts/noto-sans/OFL.txt' \
+       | sha256sum -c - \
+    && /opt/alk-venv/bin/python -c 'import json, pathlib; \
+       base = "https://raw.githubusercontent.com/google/fonts/214da10a99e5a6d390cb7465c4bd217f4d3f41ce/ofl"; \
+       manifest = { \
+         "schema_version": "futureagi.designworld-fonts-licenses.v1", \
+         "spdx": "OFL-1.1", \
+         "families": { \
+           "Inter": {"subdir": "inter", "spdx": "OFL-1.1", "license_file": "inter/OFL.txt"}, \
+           "Source Serif 4": {"subdir": "source-serif-4", "spdx": "OFL-1.1", "license_file": "source-serif-4/OFL.txt"}, \
+           "JetBrains Mono": {"subdir": "jetbrains-mono", "spdx": "OFL-1.1", "license_file": "jetbrains-mono/OFL.txt"}, \
+           "Noto Sans": {"subdir": "noto-sans", "spdx": "OFL-1.1", "license_file": "noto-sans/OFL.txt"}, \
+         }, \
+         "files": { \
+           "inter/Inter-Variable.ttf": {"family": "Inter", "url": f"{base}/inter/Inter%5Bopsz,wght%5D.ttf", "sha256": "29160a80ff49ddcab2c97711247e08b1fab27a484a329ce8b813d820dc559031", "spdx": "OFL-1.1"}, \
+           "inter/Inter-Italic-Variable.ttf": {"family": "Inter", "url": f"{base}/inter/Inter-Italic%5Bopsz,wght%5D.ttf", "sha256": "acd98e64795781b2058f07b18475e0ecee2a0fe2b42a49e2f9e37d0d6bf66ce6", "spdx": "OFL-1.1"}, \
+           "inter/OFL.txt": {"family": "Inter", "url": f"{base}/inter/OFL.txt", "sha256": "5b9321a4298cfeb6b34354164a1c3afc3db114569984c502b9b35d988fd58c57", "spdx": "OFL-1.1"}, \
+           "source-serif-4/SourceSerif4-Variable.ttf": {"family": "Source Serif 4", "url": f"{base}/sourceserif4/SourceSerif4%5Bopsz,wght%5D.ttf", "sha256": "97b2d4da6e3cb494b5a1e66ae176914d852ccabef49e0c02c0df25f3e39aca0b", "spdx": "OFL-1.1"}, \
+           "source-serif-4/SourceSerif4-Italic-Variable.ttf": {"family": "Source Serif 4", "url": f"{base}/sourceserif4/SourceSerif4-Italic%5Bopsz,wght%5D.ttf", "sha256": "15fbc7e4679489a501998c3669272637a6646388ef7e4bd77eebb5bf967a1f42", "spdx": "OFL-1.1"}, \
+           "source-serif-4/OFL.txt": {"family": "Source Serif 4", "url": f"{base}/sourceserif4/OFL.txt", "sha256": "5f94c3fd3a23131a417ab5a0c8452de57e70c3cfb9f604d88241f7065ebf9fd9", "spdx": "OFL-1.1"}, \
+           "jetbrains-mono/JetBrainsMono-Variable.ttf": {"family": "JetBrains Mono", "url": f"{base}/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf", "sha256": "48715a42ec242c21e9f02692891e147d022299a52e48d5e413e1a942193ffeda", "spdx": "OFL-1.1"}, \
+           "jetbrains-mono/JetBrainsMono-Italic-Variable.ttf": {"family": "JetBrains Mono", "url": f"{base}/jetbrainsmono/JetBrainsMono-Italic%5Bwght%5D.ttf", "sha256": "85ae2a5cd3f56baf1ce1c21a851322c58e3d8fbe8e8ad4a4d090a820dd7fe558", "spdx": "OFL-1.1"}, \
+           "jetbrains-mono/OFL.txt": {"family": "JetBrains Mono", "url": f"{base}/jetbrainsmono/OFL.txt", "sha256": "b2fe5e8987594e9ffd1d2ca52a2f5d73eb8335243893c5d6254b5ad69269591d", "spdx": "OFL-1.1"}, \
+           "noto-sans/NotoSans-Variable.ttf": {"family": "Noto Sans", "url": f"{base}/notosans/NotoSans%5Bwdth,wght%5D.ttf", "sha256": "bfb7bb691513f12e734dc346c03a03f784912432d7e3fa8e56efcf906fe86b3d", "spdx": "OFL-1.1"}, \
+           "noto-sans/NotoSans-Italic-Variable.ttf": {"family": "Noto Sans", "url": f"{base}/notosans/NotoSans-Italic%5Bwdth,wght%5D.ttf", "sha256": "58e6e0ebd1931b29a365aa2d3e2ee9a9e831a3af7cf3ad1462d4e72154f0b291", "spdx": "OFL-1.1"}, \
+           "noto-sans/OFL.txt": {"family": "Noto Sans", "url": f"{base}/notosans/OFL.txt", "sha256": "cee9892f9f0cc8fe882c9e9537ee6a89621d86ee7ceaf70b02e2b2b1c25c061a", "spdx": "OFL-1.1"}, \
+         }, \
+       }; \
+       pathlib.Path("/opt/designworld-fonts/licenses.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")' \
+    && printf '%s\n' \
+       '<?xml version="1.0"?>' \
+       '<!DOCTYPE fontconfig SYSTEM "fonts.dtd">' \
+       '<fontconfig><dir>/opt/designworld-fonts</dir></fontconfig>' \
+       > /etc/fonts/conf.d/99-alk-designworld-fonts.conf \
+    && fc-cache -f /opt/designworld-fonts \
+    && chmod -R a+rX,a-w /opt/designworld-fonts
+ENV ALK_DESIGNWORLD_FONTS_DIR=/opt/designworld-fonts
+
 # Daytona's direct-image builder can reuse an image when only build-context
 # files change.  Bump this source revision whenever guest code changes so a
 # hosted test cannot silently execute an older installed ALK.
-ARG ALK_HOSTED_SOURCE_REVISION=20261215-unified-desktop-runtime
+ARG ALK_HOSTED_SOURCE_REVISION=20261216-fineenvs-port
 LABEL io.futureagi.alk-source-revision="${ALK_HOSTED_SOURCE_REVISION}"
 # The build id a reading records (made_by.build_id). It travels with the image, so a template or
 # snapshot made from this image later can't stamp another commit on it. The default above fails
 # the id's hex rule, so an image built without the argument records "".
 ENV ALK_BUILD_ID=${ALK_HOSTED_SOURCE_REVISION}
+ARG ALK_TEMPLATE_NAME=alk-hosted
+ENV ALK_HOSTED_TEMPLATE_NAME=${ALK_TEMPLATE_NAME}
+COPY NOTICE /opt/alk/NOTICE
 COPY src ./src
 # Wheel force-include inputs (pyproject.toml [tool.hatch.build.targets.wheel.force-include]).
 COPY examples/eval_suite.json examples/run_manifest.json examples/optimization_manifest.json examples/redteam_manifest.json ./examples/
+COPY examples/bench_suites/coding_starter.json examples/bench_suites/coding_command_starter.json examples/bench_suites/voice_starter.json examples/bench_suites/pull_starter.json ./examples/bench_suites/
+COPY hosted-snapshot/catalog.json ./hosted-snapshot/catalog.json
 COPY hosted-snapshot/catalog.json /opt/alk/hosted-snapshot-catalog.json
 # Only the files this install creates are made read-only: a recursive chmod of the whole venv in
 # this layer would copy every file of the dependency layer into it.
 # /opt/alk/process-isolation tells the platform this harness can run each customer process as
 # its own OS user (`privilege.py`); a platform starts it with that grant only when it is present.
 # /opt/alk/desktop-runtime marks that the Desktop CUA X11/AT-SPI toolchain is installed.
+# /opt/alk/template-name carries the immutable template identity read by harbor_bundle._detect_running_template_name().
 RUN --mount=type=cache,target=/root/.cache/uv \
     touch /tmp/alk-install-start \
     && UV_LINK_MODE=copy uv pip install --python /opt/alk-venv/bin/python --no-deps . \
     && find /opt/alk-venv -cnewer /tmp/alk-install-start -exec chmod a-w {} + \
     && install -m 0444 /dev/null /opt/alk/process-isolation \
     && install -m 0444 /dev/null /opt/alk/desktop-runtime \
+    && printf '\n---\nRuntime Image Vendor Notice (LGPL-2.1 Source Offer)\n\np5.js v2.3.2 (LGPL-2.1-or-later, /opt/watercolour-vendor/p5.min.js; license at /opt/watercolour-vendor/p5.LICENSE.txt).\nCorresponding source code is available at https://github.com/processing/p5.js/archive/refs/tags/v2.3.2.tar.gz or upon written request to hello@futureagi.io for at least three years under LGPL-2.1 Section 6.\np5.brush v2.2.1 (MIT, /opt/watercolour-vendor/p5.brush.js; license at /opt/watercolour-vendor/p5.brush.LICENSE.md).\nDesignWorld OFL-1.1 fonts (Inter, Source Serif 4, JetBrains Mono, Noto Sans) are installed under /opt/designworld-fonts/ with their respective OFL.txt licenses.\n' >> /opt/alk/NOTICE \
+    && chmod 0444 /opt/alk/NOTICE \
+    && printf '%s\n' "${ALK_TEMPLATE_NAME}" > /opt/alk/template-name \
+    && chmod 0444 /opt/alk/template-name \
     && printf '%s\n' "${ALK_HOSTED_SOURCE_REVISION}" > /opt/alk/build-id \
     && chmod 0444 /opt/alk/build-id \
     && chmod -R a-w /opt/alk \
+    && if [ "${ALK_INCLUDE_PROPRIETARY_CLAUDE_CODE}" != "1" ]; then \
+         found="$(find /opt/cli-harnesses -type f -name 'claude' -perm /111 2>/dev/null || true)"; \
+         test -z "$found" || { echo "FORBIDDEN proprietary claude CLI harness binary found: $found" >&2; exit 1; }; \
+       fi \
     && rm /tmp/alk-install-start
 
 # ALK_HANDLER_ISOLATION: a designed or released environment's handlers run in a user namespace as
@@ -221,7 +416,8 @@ RUN (/opt/alk-venv/bin/python -m compileall -q -j 0 --invalidation-mode unchecke
 ENV PATH="/opt/alk-venv/bin:/usr/lib/postgresql/16/bin:/opt/erlang/bin:/opt/rabbitmq/sbin:/opt/node22/bin:${PATH}" \
     PYTHONDONTWRITEBYTECODE=1 \
     XDG_RUNTIME_DIR=/run/user/2000 \
-    ALK_HANDLER_ISOLATION=namespace
+    ALK_HANDLER_ISOLATION=namespace \
+    ALK_BENCH_AGENT_USER=svc-agent-0
 
 # Defence in depth: lock root's password, strip setuid from interactive elevation tools,
 # and strip utempter's setgid bit (pulled in by xterm; xterm runs fine without utmp writes).

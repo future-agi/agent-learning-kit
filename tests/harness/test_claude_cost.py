@@ -1378,3 +1378,631 @@ def test_provider_error_redacts_credentials_before_truncation():
     said = _why_it_failed(_done(_session(), result))
     assert "Quota exceeded" in said
     assert "private-password" not in said and "private-key" not in said
+
+
+def test_claude_session_stop_bounds_hanging_disconnect(monkeypatch, caplog):
+    class _HangingDisconnect(_NoProcess):
+        async def disconnect(self):
+            await asyncio.Future()
+
+    monkeypatch.setattr(claude_backend, "ClaudeSDKClient", _HangingDisconnect)
+    monkeypatch.setattr(claude_backend, "_DISCONNECT_TIMEOUT_SECONDS", 0.05)
+    caplog.set_level(logging.WARNING, logger="fi.alk.harness.backends.claude")
+    session = _session()
+
+    async def run():
+        await session.start()
+        started = time.monotonic()
+        await session.stop()
+        return time.monotonic() - started
+
+    elapsed = asyncio.run(run())
+
+    assert elapsed < 1.0
+    assert session._client is None
+    assert "disconnect timed out" in caplog.text
+
+
+# -- the reading's direct gateway route, on the real CLI -----------------------------------------
+
+_ROUTE_GATEWAY_KEY = "direct-gateway-placeholder-alpha"
+_ROUTE_BACKEND_TOKEN = "backend-route-placeholder-beta"
+_BACKEND_PREFIX = "/simulate/api/agent-reading-model"
+
+
+class _RoutedReadingStub(_DelegatingStub):
+    """Serves both the gateway root and the backend prefix on one stub server."""
+
+    protocol_version = "HTTP/1.1"
+    gateway_calls: list[dict] = []
+    backend_calls: list[dict] = []
+    gw_streamed_ok = 0
+    refuse_gateway_after_streamed: int | None = None
+    refuse_readers_barrier: threading.Barrier | None = None
+    refuse_backend_401 = False
+    cut_gateway_replies = 0
+    gw_streamed_cut = 0
+
+    def _json(
+        self,
+        body: dict,
+        *,
+        status: int = 200,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        encoded = json.dumps(body).encode("utf-8")
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        if headers:
+            for key, value in headers.items():
+                self.send_header(key, value)
+        self.send_header("content-length", str(len(encoded)))
+        self.send_header("connection", "close")
+        self.end_headers()
+        self.wfile.write(encoded)
+        self.wfile.flush()
+        self.close_connection = True
+
+    def do_POST(self) -> None:
+        self.close_connection = True
+        side = "backend" if self.path.startswith(_BACKEND_PREFIX) else "gateway"
+        expected_secret = (
+            _ROUTE_BACKEND_TOKEN if side == "backend" else _ROUTE_GATEWAY_KEY
+        )
+        auth = self.headers.get("authorization") or ""
+        raw = self.rfile.read(int(self.headers.get("content-length") or 0))
+        try:
+            request = json.loads(raw)
+        except ValueError:
+            request = {}
+
+        def record(who: str, streamed: bool, status: int) -> None:
+            entry = {
+                "path": self.path,
+                "auth": auth,
+                "who": who,
+                "streamed": streamed,
+                "status": status,
+            }
+            with _DelegatingStub.lock:
+                if side == "gateway":
+                    _RoutedReadingStub.gateway_calls.append(entry)
+                else:
+                    _RoutedReadingStub.backend_calls.append(entry)
+
+        if auth != f"Bearer {expected_secret}":
+            record("unauth", False, 401)
+            self._json(
+                {
+                    "error": {
+                        "type": "authentication_error",
+                        "code": "invalid_api_key",
+                        "message": "unexpected credential",
+                    }
+                },
+                status=401,
+            )
+            return
+
+        if "count_tokens" in self.path:
+            record("count_tokens", False, 200)
+            self._json({"input_tokens": 10})
+            return
+
+        who = (
+            "reader"
+            if "You trace an agent's tools" in json.dumps(request.get("system"))
+            else "main"
+        )
+        offered = {tool.get("name") for tool in request.get("tools") or []}
+        streamed = bool(request.get("stream") and offered)
+
+        if not streamed:
+            record("other", False, 200)
+            _DelegatingStub.served_by.append("other")
+            self._json(
+                {
+                    "id": f"msg_other_{len(_DelegatingStub.served_by)}",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": request.get("model") or M,
+                    "content": [{"type": "text", "text": "ok"}],
+                    "stop_reason": "end_turn",
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 10, "output_tokens": 1},
+                }
+            )
+            return
+
+        if side == "gateway" and _RoutedReadingStub.cut_gateway_replies > 0:
+            with _DelegatingStub.lock:
+                _RoutedReadingStub.gw_streamed_cut += 1
+                attempt = _RoutedReadingStub.gw_streamed_cut
+            if attempt <= _RoutedReadingStub.cut_gateway_replies:
+                record(who, True, 200)
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.send_header("transfer-encoding", "chunked")
+                self.send_header("connection", "close")
+                self.end_headers()
+                start_event = (
+                    "event: message_start\n"
+                    "data: "
+                    + json.dumps(
+                        {
+                            "type": "message_start",
+                            "message": {
+                                "id": "msg_cut",
+                                "type": "message",
+                                "role": "assistant",
+                                "model": request.get("model") or M,
+                                "content": [],
+                                "stop_reason": None,
+                                "stop_sequence": None,
+                                "usage": {
+                                    "input_tokens": 100,
+                                    "output_tokens": 1,
+                                    "cache_read_input_tokens": 0,
+                                },
+                            },
+                        }
+                    )
+                    + "\n\n"
+                ).encode("utf-8")
+                self.wfile.write(
+                    f"{len(start_event):x}\r\n".encode("ascii") + start_event + b"\r\n"
+                )
+                self.wfile.flush()
+                self.close_connection = True
+                return
+            record(who, True, 500)
+            self._json(
+                {
+                    "error": {
+                        "type": "api_error",
+                        "code": "internal_error",
+                        "message": "gateway stream aborted",
+                    }
+                },
+                status=500,
+                headers={"x-should-retry": "false"},
+            )
+            return
+
+        if side == "gateway":
+            refuse = False
+            barrier = _RoutedReadingStub.refuse_readers_barrier
+            if who == "reader" and barrier is not None:
+                try:
+                    barrier.wait()
+                except threading.BrokenBarrierError:
+                    pass
+                refuse = True
+            elif _RoutedReadingStub.refuse_gateway_after_streamed is not None:
+                with _DelegatingStub.lock:
+                    if (
+                        _RoutedReadingStub.gw_streamed_ok
+                        >= _RoutedReadingStub.refuse_gateway_after_streamed
+                    ):
+                        refuse = True
+            if refuse:
+                record(who, True, 401)
+                self._json(
+                    {
+                        "error": {
+                            "type": "authentication_error",
+                            "code": "invalid_api_key",
+                            "message": "api key revoked",
+                        }
+                    },
+                    status=401,
+                )
+                return
+
+        if side == "backend" and _RoutedReadingStub.refuse_backend_401:
+            record(who, True, 401)
+            self._json(
+                {
+                    "error": {
+                        "type": "authentication_error",
+                        "code": "invalid_api_key",
+                        "message": "run token invalid",
+                    }
+                },
+                status=401,
+            )
+            return
+
+        with _DelegatingStub.lock:
+            if side == "gateway":
+                _RoutedReadingStub.gw_streamed_ok += 1
+            _DelegatingStub.served_by.append(who)
+            n = len(_DelegatingStub.served_by)
+            call = sum(1 for each in _DelegatingStub.served_by if each != "other")
+            messages = request.get("messages") or []
+            earlier = sum(
+                1 for message in messages if message.get("role") == "assistant"
+            )
+            _DelegatingStub.seen.append((who, earlier, _DelegatingStub.running))
+            if who == "reader":
+                _DelegatingStub.running += 1
+                _DelegatingStub.most_running = max(
+                    _DelegatingStub.most_running, _DelegatingStub.running
+                )
+        record(who, True, 200)
+        try:
+            self._reply(request, who, offered, n, call)
+        finally:
+            if who == "reader":
+                with _DelegatingStub.lock:
+                    _DelegatingStub.running -= 1
+
+
+def _reset_routed_stub(
+    *,
+    fan_out: int = 1,
+    hold: float = 0.0,
+    save_at: int = 0,
+    main_plan: tuple[str, ...] = (),
+    reader_answers_after: int = 0,
+    reader_says: str = "The reader is done.",
+    refuse_gateway_after_streamed: int | None = None,
+    refuse_readers_barrier: threading.Barrier | None = None,
+    refuse_backend_401: bool = False,
+    cut_gateway_replies: int = 0,
+) -> None:
+    _DelegatingStub.served_by = []
+    _DelegatingStub.seen = []
+    _DelegatingStub.fan_out = fan_out
+    _DelegatingStub.hold = hold
+    _DelegatingStub.save_at = save_at
+    _DelegatingStub.main_plan = tuple(main_plan)
+    _DelegatingStub.reader_answers_after = reader_answers_after
+    _DelegatingStub.reader_says = reader_says
+    _DelegatingStub.running = 0
+    _DelegatingStub.most_running = 0
+    _RoutedReadingStub.gateway_calls = []
+    _RoutedReadingStub.backend_calls = []
+    _RoutedReadingStub.gw_streamed_ok = 0
+    _RoutedReadingStub.gw_streamed_cut = 0
+    _RoutedReadingStub.refuse_gateway_after_streamed = refuse_gateway_after_streamed
+    _RoutedReadingStub.refuse_readers_barrier = refuse_readers_barrier
+    _RoutedReadingStub.refuse_backend_401 = refuse_backend_401
+    _RoutedReadingStub.cut_gateway_replies = cut_gateway_replies
+
+
+def _make_reading_fixture(root: Path) -> tuple[Path, Path, Path]:
+    source = root / "source"
+    source.mkdir(parents=True, exist_ok=True)
+    (source / "agent.py").write_text(
+        "def add(a, b):\n    return a + b\n", encoding="utf-8"
+    )
+    job = root / "job.json"
+    job.write_text(
+        json.dumps(
+            {
+                "job_id": "job",
+                "run_id": "run",
+                "execution": "hosted",
+                "source": {
+                    "kind": "github",
+                    "visibility": "public",
+                    "repository": "acme/agent",
+                    "commit_sha": "a" * 40,
+                },
+                "runtime": {"isolation": "dedicated_vm"},
+                "agent": {"connector": "auto"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    output = root / "reading"
+    return job, source, output
+
+
+def _read_through_model_route(
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    budget: int = 20,
+    fan_out: int = 1,
+    hold: float = 0.0,
+    main_plan: tuple[str, ...] = ("glob", "glob", "answer"),
+    reader_answers_after: int = 0,
+    refuse_gateway_after_streamed: int | None = None,
+    refuse_readers_barrier: threading.Barrier | None = None,
+    refuse_backend_401: bool = False,
+    cut_gateway_replies: int = 0,
+    max_duration_seconds: int = 90,
+):
+    from fi.alk.harness import agent_reading, session as harness_session
+    from fi.alk.harness.model_route import ModelRoute
+    from fi.alk.harness.reading_entry import run_reading_mode
+
+    spend._stages.clear()
+    spend.journal_to(None)
+    claude_backend._kept.clear()
+    _reset_routed_stub(
+        fan_out=fan_out,
+        hold=hold,
+        main_plan=main_plan,
+        reader_answers_after=reader_answers_after,
+        refuse_gateway_after_streamed=refuse_gateway_after_streamed,
+        refuse_readers_barrier=refuse_readers_barrier,
+        refuse_backend_401=refuse_backend_401,
+        cut_gateway_replies=cut_gateway_replies,
+    )
+    stub = ThreadingHTTPServer(("127.0.0.1", 0), _RoutedReadingStub)
+    stub.daemon_threads = True
+    threading.Thread(
+        target=stub.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    ).start()
+    stub_root = f"http://127.0.0.1:{stub.server_address[1]}"
+    route = ModelRoute(
+        gateway_base_url=stub_root,
+        gateway_api_key=_ROUTE_GATEWAY_KEY,
+        backend_base_url=f"{stub_root}{_BACKEND_PREFIX}",
+        backend_api_key=_ROUTE_BACKEND_TOKEN,
+    )
+    monkeypatch.setenv("ALK_CLAUDE_GATEWAY_URL", route.base_url)
+    monkeypatch.setenv("ALK_CLAUDE_GATEWAY_API_KEY", route.local_token)
+    monkeypatch.setenv(agent_reading.CALL_LIMIT_ENV, str(budget))
+    monkeypatch.setenv("ALK_READING_MAX_DURATION_SECONDS", str(max_duration_seconds))
+    monkeypatch.setattr(harness_session, "resolve", lambda *a, **k: ClaudeBackend())
+    job, source, output = _make_reading_fixture(root)
+    try:
+        code = run_reading_mode(
+            agent_reading._read_agent(interrupt_wait=10.0),
+            job_path=job,
+            source=source,
+            output=output,
+        )
+    finally:
+        route.close()
+        stub.shutdown()
+        stub.server_close()
+
+    return (
+        code,
+        output,
+        list(_RoutedReadingStub.gateway_calls),
+        list(_RoutedReadingStub.backend_calls),
+    )
+
+
+def test_the_cli_reading_moves_to_backend_when_gateway_key_is_refused_partway(
+    cli, tmp_path, monkeypatch
+):
+    clean_code, clean_out, clean_gw, clean_be = _read_through_model_route(
+        tmp_path / "clean",
+        monkeypatch,
+        main_plan=("glob", "glob", "answer"),
+        refuse_gateway_after_streamed=None,
+    )
+    refused_code, refused_out, refused_gw, refused_be = _read_through_model_route(
+        tmp_path / "refused",
+        monkeypatch,
+        main_plan=("glob", "glob", "answer"),
+        refuse_gateway_after_streamed=1,
+    )
+
+    assert clean_be == []
+    assert clean_gw
+    assert refused_code == clean_code
+    clean_files = sorted(p.name for p in clean_out.iterdir())
+    refused_files = sorted(p.name for p in refused_out.iterdir())
+    assert refused_files == clean_files
+
+    clean_failure = json.loads((clean_out / "failure.json").read_text(encoding="utf-8"))
+    refused_failure = json.loads(
+        (refused_out / "failure.json").read_text(encoding="utf-8")
+    )
+    assert refused_failure == clean_failure
+
+    clean_cost = json.loads((clean_out / "cost.json").read_text(encoding="utf-8"))
+    refused_cost = json.loads((refused_out / "cost.json").read_text(encoding="utf-8"))
+    assert refused_cost["total_usd"] == pytest.approx(clean_cost["total_usd"])
+    assert refused_cost["complete"] == clean_cost["complete"]
+    assert refused_cost["stages"][0]["calls"] == clean_cost["stages"][0]["calls"]
+
+    gw_streamed = [c for c in refused_gw if c["streamed"]]
+    be_streamed = [c for c in refused_be if c["streamed"]]
+    # Call 1 succeeded on gateway, call 2 was refused on gateway, and no later call hit gateway.
+    assert [c["status"] for c in gw_streamed] == [200, 401]
+    assert all(c["auth"] == f"Bearer {_ROUTE_GATEWAY_KEY}" for c in refused_gw)
+    assert len(be_streamed) >= 2
+    assert all(c["status"] == 200 for c in be_streamed)
+    assert all(c["auth"] == f"Bearer {_ROUTE_BACKEND_TOKEN}" for c in refused_be)
+    assert all(c["path"].startswith(_BACKEND_PREFIX) for c in refused_be)
+    # Total successful streamed replies match the unrefused run.
+    assert 1 + len(be_streamed) == len([c for c in clean_gw if c["streamed"]])
+
+
+def test_the_cli_reading_from_hosted_entrypoint_main_uses_direct_key_without_exposing_secrets(
+    cli, tmp_path, monkeypatch
+):
+    import socket
+    from urllib.parse import urlsplit
+
+    from fi.alk.harness import (
+        agent_reading,
+        hosted_authoring_entrypoint as entrypoint,
+        reading_entry,
+        session as harness_session,
+    )
+    from fi.alk.harness.model_route import (
+        DIRECT_GATEWAY_API_KEY_ENV,
+        DIRECT_GATEWAY_URL_ENV,
+    )
+
+    saved_env = dict(os.environ)
+    _reset_routed_stub(main_plan=("glob", "answer"))
+    stub = ThreadingHTTPServer(("127.0.0.1", 0), _RoutedReadingStub)
+    stub.daemon_threads = True
+    threading.Thread(
+        target=stub.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    ).start()
+    stub_root = f"http://127.0.0.1:{stub.server_address[1]}"
+    backend_url = f"{stub_root}{_BACKEND_PREFIX}"
+
+    secrets_file = tmp_path / "secrets.json"
+    sim_secrets_file = tmp_path / "simulator-secrets.json"
+    secrets_file.write_text("{}", encoding="utf-8")
+    sim_secrets_file.write_text(
+        json.dumps(
+            {
+                DIRECT_GATEWAY_URL_ENV: stub_root,
+                DIRECT_GATEWAY_API_KEY_ENV: _ROUTE_GATEWAY_KEY,
+                "ALK_CLAUDE_GATEWAY_URL": backend_url,
+                "ALK_CLAUDE_GATEWAY_API_KEY": _ROUTE_BACKEND_TOKEN,
+                "AGENTCC_BASE_URL": backend_url,
+                "AGENTCC_API_KEY": _ROUTE_BACKEND_TOKEN,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    captured_envs: list[tuple[dict[str, str], dict[str, str]]] = []
+    orig_options = ClaudeBackend._options
+
+    def spy_options(self, spec):
+        options = orig_options(self, spec)
+        captured_envs.append((dict(os.environ), dict(options.env or {})))
+        return options
+
+    monkeypatch.setattr(ClaudeBackend, "_options", spy_options)
+    monkeypatch.setattr(entrypoint, "_SECRETS_PATH", secrets_file)
+    monkeypatch.setattr(entrypoint, "_SIMULATOR_SECRETS_PATH", sim_secrets_file)
+    monkeypatch.setattr(entrypoint, "_ADC_PATH", tmp_path / "adc.json")
+    monkeypatch.setattr(
+        entrypoint, "_FAILURE_CAUSE_PATH", tmp_path / "failure-cause.json"
+    )
+    monkeypatch.setattr(
+        reading_entry, "_SECRET_FILES", (secrets_file, sim_secrets_file)
+    )
+    monkeypatch.setattr(harness_session, "resolve", lambda *a, **k: ClaudeBackend())
+    monkeypatch.setenv(agent_reading.CALL_LIMIT_ENV, "20")
+    monkeypatch.setenv("ALK_READING_MAX_DURATION_SECONDS", "90")
+    for name in (
+        "ALK_CLAUDE_GATEWAY_URL",
+        "ALK_CLAUDE_GATEWAY_API_KEY",
+        "AGENTCC_BASE_URL",
+        "AGENTCC_API_KEY",
+        DIRECT_GATEWAY_URL_ENV,
+        DIRECT_GATEWAY_API_KEY_ENV,
+    ):
+        os.environ.pop(name, None)
+
+    job, source, output = _make_reading_fixture(tmp_path / "entry")
+    try:
+        entrypoint.main(
+            [
+                str(job),
+                "--source",
+                str(source),
+                "--output",
+                str(output),
+                "--read-agent-only",
+            ]
+        )
+    finally:
+        os.environ.clear()
+        os.environ.update(saved_env)
+        stub.shutdown()
+        stub.server_close()
+
+    assert captured_envs
+    proc_env, cli_env = captured_envs[0]
+    merged_client_env = {**proc_env, **cli_env}
+    assert DIRECT_GATEWAY_URL_ENV not in merged_client_env
+    assert DIRECT_GATEWAY_API_KEY_ENV not in merged_client_env
+    assert all(_ROUTE_GATEWAY_KEY not in str(v) for v in merged_client_env.values())
+    assert all(_ROUTE_BACKEND_TOKEN not in str(v) for v in merged_client_env.values())
+
+    gw_streamed = [c for c in _RoutedReadingStub.gateway_calls if c["streamed"]]
+    assert len(gw_streamed) >= 2
+    assert all(c["auth"] == f"Bearer {_ROUTE_GATEWAY_KEY}" for c in gw_streamed)
+    assert _RoutedReadingStub.backend_calls == []
+
+    # Forwarder socket was closed when entrypoint.main returned.
+    forwarder_port = int(urlsplit(cli_env["ANTHROPIC_BASE_URL"]).port or 0)
+    assert forwarder_port > 0
+    with pytest.raises(OSError):
+        with socket.create_connection(("127.0.0.1", forwarder_port), timeout=1.0):
+            pass
+
+
+def test_the_cli_several_readers_refused_at_once_none_is_lost(
+    cli, tmp_path, monkeypatch
+):
+    barrier = threading.Barrier(3, timeout=15.0)
+    _code, output, gw_calls, be_calls = _read_through_model_route(
+        tmp_path / "concurrent",
+        monkeypatch,
+        budget=40,
+        fan_out=3,
+        hold=0.1,
+        main_plan=("agent", "answer"),
+        reader_answers_after=1,
+        refuse_readers_barrier=barrier,
+    )
+
+    gw_streamed = [c for c in gw_calls if c["streamed"]]
+    be_streamed = [c for c in be_calls if c["streamed"]]
+    # Main call 1 succeeded on gateway; 3 concurrent readers were refused at once; none hit gateway after.
+    assert [c["who"] for c in gw_streamed if c["status"] == 200] == ["main"]
+    assert (
+        len([c for c in gw_streamed if c["who"] == "reader" and c["status"] == 401])
+        == 3
+    )
+    # Every one of the 3 readers ran both its tool turn and its answer turn on backend (6 reader calls).
+    be_reader_ok = [
+        c for c in be_streamed if c["who"] == "reader" and c["status"] == 200
+    ]
+    assert len(be_reader_ok) == 6
+    assert _counted(output) == len(_streamed())
+
+
+def test_the_cli_both_routes_refused_401_fails_as_non_retryable_model_error(
+    cli, tmp_path, monkeypatch
+):
+    code, output, gw_calls, be_calls = _read_through_model_route(
+        tmp_path / "both401",
+        monkeypatch,
+        budget=20,
+        main_plan=("glob", "answer"),
+        refuse_gateway_after_streamed=0,
+        refuse_backend_401=True,
+    )
+
+    failure = json.loads((output / "failure.json").read_text(encoding="utf-8"))
+    assert code == 78
+    assert failure["code"] == "agent_reading_model_error"
+    assert failure["details"]["status"] == 401
+    assert failure["retryable"] is False
+    gw_streamed = [c for c in gw_calls if c["streamed"]]
+    be_streamed = [c for c in be_calls if c["streamed"]]
+    assert [c["status"] for c in gw_streamed] == [401]
+    assert [c["status"] for c in be_streamed] == [401]
+
+
+def test_the_cli_reply_cut_partway_fails_without_calling_backend(
+    cli, tmp_path, monkeypatch
+):
+    code, output, gw_calls, be_calls = _read_through_model_route(
+        tmp_path / "cut",
+        monkeypatch,
+        budget=20,
+        main_plan=("glob", "answer"),
+        cut_gateway_replies=2,
+    )
+
+    assert code != 0
+    failure = json.loads((output / "failure.json").read_text(encoding="utf-8"))
+    assert failure["code"] == "agent_reading_model_error"
+    assert not (output / "agent.json").exists()
+    # The CLI treated both cut streams as failures, retried only the gateway, then stopped on the
+    # non-retryable 500 without ever calling the backend.
+    gw_streamed = [c for c in gw_calls if c["streamed"]]
+    assert [c["status"] for c in gw_streamed] == [200, 200, 500]
+    assert be_calls == []

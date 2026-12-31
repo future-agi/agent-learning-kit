@@ -9,7 +9,7 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 
 import httpx
 
-from .errors import WorldUsageError
+from .errors import WorldReadOnly, WorldUsageError
 from .http_session import (
     HttpSession,
     capability_name,
@@ -22,6 +22,7 @@ from .http_session import (
 class HttpObservationHandle:
     """Forward declared HTTP operations to the handle's scoped observation client."""
 
+    requires_namespace = True
     _http_client: ObservationWorld
 
     @property
@@ -39,6 +40,8 @@ class HttpObservationHandle:
 
 
 class ObservationWorld:
+    requires_namespace = True
+
     def __init__(
         self,
         world_index: int,
@@ -47,17 +50,28 @@ class ObservationWorld:
         *,
         read_only=False,
         observations=None,
+        observation_state=None,
     ):
         from ..contract import Runtime
 
-        self._observations = Runtime.model_validate_json(
-            Runtime(observations=observations or {}).model_dump_json()
-        ).observations
+        validated_runtime = Runtime.model_validate_json(
+            Runtime(
+                observations=observations or {},
+                observation_state=observation_state,
+            ).model_dump_json()
+        )
+        self._observations = validated_runtime.observations
+        self._observation_state = validated_runtime.observation_state
         if any(
             spec.capability not in (endpoints or {})
             for spec in self._observations.values()
         ):
             raise WorldUsageError("native_http_observation_capability_unavailable")
+        if self._observation_state is not None and (
+            self._observation_state.snapshot.capability not in (endpoints or {})
+            or self._observation_state.restore.capability not in (endpoints or {})
+        ):
+            raise WorldUsageError("native_http_observation_state_capability_unavailable")
         self.world_index = world_index
         self.rng = rng
         self.calls = []
@@ -78,6 +92,7 @@ class ObservationWorld:
             self._endpoints,
             read_only=True,
             observations=self._observations,
+            observation_state=self._observation_state,
         )
         world._sessions = restore_sessions(self._private_http_state(), self._endpoints)
         world._http_events = self._http_events
@@ -162,8 +177,42 @@ class ObservationWorld:
             capture_headers=capture_headers,
         )
 
+    def _capture_state_snapshot(self):
+        contract = self._observation_state
+        assert contract is not None
+        op = contract.snapshot
+        response = self._request(op.capability, op.method, op.path, json=op.render_body())
+        payload = response.get("json")
+        if response.get("status", 0) < 200 or response.get("status", 0) >= 300 or not isinstance(payload, dict):
+            raise WorldUsageError("native_http_state_snapshot_failed")
+        digest = payload.get(contract.digest_field)
+        if not isinstance(digest, str) or not digest.strip() or len(digest) > 512:
+            raise WorldUsageError("native_http_state_digest_invalid")
+        snapshot_id = payload.get(contract.snapshot_id_field)
+        if snapshot_id is not None and (not isinstance(snapshot_id, str) or not snapshot_id or len(snapshot_id) > 512):
+            raise WorldUsageError("native_http_state_snapshot_id_invalid")
+        return digest, snapshot_id
+
+    def _restore_state_snapshot(self, snapshot_id: str | None):
+        contract = self._observation_state
+        assert contract is not None
+        op = contract.restore
+        try:
+            body = op.render_body(snapshot_id=snapshot_id)
+        except ValueError as exc:
+            raise WorldUsageError(str(exc)) from None
+        response = self._request(op.capability, op.method, op.path, json=body)
+        if response.get("status", 0) < 200 or response.get("status", 0) >= 300:
+            raise WorldUsageError("native_http_state_restore_failed")
+
     def observe(self, name: str, parameters=None):
-        """Invoke a sealed read operation; callers cannot replace its request shape."""
+        """Invoke a sealed read operation; callers cannot replace its request shape.
+
+        When the runtime declares an ``observation_state`` snapshot/restore contract
+        and this handle is read-only, the state digest is compared before and after
+        the observation; any state change triggers restoration and raises
+        ``WorldReadOnly`` regardless of whether responses look identical.
+        """
         if not isinstance(name, str) or name not in self._observations:
             raise WorldUsageError("native_http_observation_unknown")
         spec = self._observations[name]
@@ -171,7 +220,20 @@ class ObservationWorld:
             body = spec.render({} if parameters is None else parameters)
         except ValueError as exc:
             raise WorldUsageError(str(exc)) from None
-        return self._request(spec.capability, "POST", spec.path, json=body)
+        if not self._read_only or self._observation_state is None:
+            return self._request(spec.capability, "POST", spec.path, json=body)
+        before_digest, snapshot_id = self._capture_state_snapshot()
+        changed = False
+        try:
+            result = self._request(spec.capability, "POST", spec.path, json=body)
+        finally:
+            after_digest, _ = self._capture_state_snapshot()
+            changed = after_digest != before_digest
+            if changed:
+                self._restore_state_snapshot(snapshot_id)
+        if changed:
+            raise WorldReadOnly("native_http_observation_mutated_state")
+        return result
 
     def _request(
         self,
@@ -310,6 +372,11 @@ class ObservationWorld:
                 name: spec.model_dump(mode="json")
                 for name, spec in self._observations.items()
             },
+            "observation_state": (
+                self._observation_state.model_dump(mode="json")
+                if self._observation_state is not None
+                else None
+            ),
         }
 
     def _unsupported(self, *args, **kwargs):
@@ -351,9 +418,21 @@ def load_observations(bundle_dir):
     return runtime.observations if runtime else {}
 
 
+def load_observation_state(bundle_dir):
+    from ..contract import AgentContract
+
+    if bundle_dir is None:
+        return None
+    runtime = AgentContract.model_validate_json(
+        (bundle_dir / "contract.json").read_text()
+    ).runtime
+    return runtime.observation_state if runtime else None
+
+
 class ObservationWorldFactory:
     def __init__(self, bundle_dir=None):
         self._observations = load_observations(bundle_dir)
+        self._observation_state = load_observation_state(bundle_dir)
 
     async def create(self, runtime, *, rng):
         return ObservationWorld(
@@ -361,4 +440,5 @@ class ObservationWorldFactory:
             rng,
             http_endpoints(runtime),
             observations=self._observations,
+            observation_state=self._observation_state,
         )

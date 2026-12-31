@@ -1,10 +1,10 @@
 {
   "schema_version": "futureagi.hosted-snapshot-catalog.v1",
   "runtimes": {
-    "python": ["3.11", "3.12", "3.13"],
+    "python": ["3.11", "3.12", "3.13", "3.14"],
     "node": ["20", "22"]
   },
-  "binaries": ["git", "ffmpeg", "make", "gcc", "g++", "corepack"],
+  "binaries": ["git", "ffmpeg", "make", "gcc", "g++", "corepack", "inkscape"],
   "engines": {
     "postgres": {
       "version": "16",

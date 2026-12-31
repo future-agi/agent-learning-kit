@@ -37,6 +37,7 @@ try:  # Beside the proxy in a bundle; the harness package when run from source.
         declared_read,
         forwarded,
         is_timeout,
+        mcp_tool_name,
         method_action,
         read_call_execution_id_file,
         route_values,
@@ -68,6 +69,7 @@ except ImportError:  # pragma: no cover - imported as part of the package
         declared_read,
         forwarded,
         is_timeout,
+        mcp_tool_name,
         method_action,
         read_call_execution_id_file,
         route_values,
@@ -259,8 +261,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
         self._enter()
 
+    do_PUT = do_PATCH = do_HEAD = do_OPTIONS = do_POST  # noqa: N815 - BaseHTTPRequestHandler API
+
     def do_DELETE(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
-        self._not_allowed("GET, POST")
+        route = self.path.split("?", 1)[0]
+        if route == "/mcp" or route.endswith("/mcp"):
+            self._not_allowed("GET, POST")
+            return
+        self._enter()
 
     def _not_allowed(self, allow: str) -> None:
         self.send_response(405)
@@ -328,7 +336,7 @@ class Handler(BaseHTTPRequestHandler):
             content_type=self.headers.get("content-type", "application/json"),
             worker=worker,
             attribution=attribution,
-            tool=action_tool(actions, sealed),
+            tool=action_tool(actions, sealed) or mcp_tool_name(arguments),
             # A templated read (`GET <resource>.{id}`) covers each record it is called for, as an allow-list does.
             effect="read" if declared_read(READ_ACTIONS, sealed, (actions or {}).keys()) else "",
             headers=forwarded(self.headers, MCP_REQUEST_HEADERS),
@@ -367,9 +375,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("content-type", outcome.content_type)
         for header_name, header_value in outcome.headers.items():
             self.send_header(header_name, header_value)
-        self.send_header("content-length", str(len(content)))
+        if self.command != "HEAD":
+            self.send_header("content-length", str(len(content)))
         self.end_headers()
-        self.wfile.write(content)
+        if self.command != "HEAD":
+            self.wfile.write(content)
 
     def _reply(self, status: int, payload: object) -> None:
         self._reply_raw(status, json.dumps(payload).encode())
@@ -379,7 +389,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(content)))
         self.end_headers()
-        self.wfile.write(content)
+        if self.command != "HEAD":
+            self.wfile.write(content)
 
 
 if __name__ == "__main__":

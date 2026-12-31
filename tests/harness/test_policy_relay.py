@@ -383,13 +383,30 @@ def test_only_model_calls_are_forwarded(relay, trainer) -> None:
     environment = relay.environment()
     port = int(environment["OPENAI_BASE_URL"].split(":")[2].split("/")[0])
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    # PolicyRelay v2 answers GET /v1/models locally without forwarding to the trainer.
     connection.request(
         "GET",
         "/v1/models",
         headers={"Authorization": f"Bearer {environment['OPENAI_API_KEY']}"},
     )
-    assert connection.getresponse().status == 501
+    ans = connection.getresponse()
+    assert ans.status == 200
+    body = json.loads(ans.read())
+    assert body["object"] == "list"
     connection.close()
+    assert trainer.seen == []
+    assert relay.calls("call-execution-1") == 0
+
+    # Other GET routes are refused with 501 and never forwarded.
+    conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn2.request(
+        "GET",
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {environment['OPENAI_API_KEY']}"},
+    )
+    assert conn2.getresponse().status == 501
+    conn2.close()
+    assert trainer.seen == []
     assert relay.calls("call-execution-1") == 0
 
 
@@ -983,6 +1000,10 @@ def test_b1a_spawn_world_processes_strips_and_redirects_all_agent_owned_processe
         require_declared_user=False,
         chown=None,
         prober=None,
+        runtime_validation=False,
+        build_inputs={},
+        site_tls={},
+        retain_process_log=None,
     )
     monkeypatch.setattr(pr, "build_endpoints", lambda *args, **kwargs: {})
     monkeypatch.setattr(pr, "configuration_addresses_from_endpoints", lambda _e: {})
@@ -1096,8 +1117,9 @@ def test_dotted_attempt_id_headers_path_and_attempted_calls(call_file, trainer) 
         assert ans3.status == 200
         assert json.loads(trainer.seen[-1]["body"])["model"] == "qwen-served"
         assert trainer.seen[-1]["headers"][ORIGINAL_MODEL_HEADER] == "gpt-4o"
-        assert relay.calls("ep-dotted", "2.1") == 3
-        assert relay.attempted_calls("ep-dotted", "2.1") == 3
+        # D11 fix: /v1/embeddings is NOT counted as a policy call (only chat + responses = 2).
+        assert relay.calls("ep-dotted", "2.1") == 2
+        assert relay.attempted_calls("ep-dotted", "2.1") == 2
     finally:
         relay.close()
 
@@ -1132,7 +1154,10 @@ def test_google_generative_ai_env_vars_handled_in_policy_env_helpers(
         strip_non_policy_llm_env,
     )
 
-    assert is_unsupported_policy_sdk_env("GOOGLE_GENERATIVE_AI_API_KEY") is True
+    # PolicyRelay v2 supports Anthropic and Google GenAI; Cohere remains unsupported.
+    assert is_unsupported_policy_sdk_env("GOOGLE_GENERATIVE_AI_API_KEY") is False
+    assert is_unsupported_policy_sdk_env("ANTHROPIC_API_KEY") is False
+    assert is_unsupported_policy_sdk_env("COHERE_API_KEY") is True
     assert is_known_model_env_var("GOOGLE_GENERATIVE_AI_API_KEY") is True
     assert is_non_policy_llm_env("GOOGLE_GENERATIVE_AI_API_KEY") is True
     assert is_non_policy_llm_env("GOOGLE_GENERATIVE_AI_BASE_URL") is True

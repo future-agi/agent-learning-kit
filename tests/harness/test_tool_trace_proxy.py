@@ -52,6 +52,13 @@ class _World(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(content)
 
+    def do_PATCH(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+        _World.seen.append(f"{self.command} {self.path}")
+        self.send_response(204)
+        self.end_headers()
+
+    do_PUT = do_DELETE = do_HEAD = do_OPTIONS = do_PATCH  # noqa: N815 - BaseHTTPRequestHandler API
+
 
 def _serve(handler: type[BaseHTTPRequestHandler]) -> ThreadingHTTPServer:
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -189,6 +196,17 @@ def test_each_action_is_logged_as_the_agent_s_with_what_the_world_made_of_it(pro
     )
     assert "approval first" in logged[1]["refusal"] and logged[2]["refusal"] is None
     assert len({one["action_id"] for one in logged}) == 3
+
+
+def test_proxy_forwards_and_logs_each_http_method(proxy):
+    url, rows = proxy
+    path = "/orders/1043"
+    methods = ["PATCH", "DELETE", "PUT", "HEAD", "OPTIONS"]
+    for method in methods:
+        with request.urlopen(request.Request(url + path, method=method), timeout=10) as response:
+            assert response.status == 204
+    assert _World.seen == [f"{method} {path}" for method in methods]
+    assert [one["method"] for one in rows()] == methods
 
 
 def test_an_actor_s_retried_action_reaches_the_world_once_and_is_answered_from_the_first_result(

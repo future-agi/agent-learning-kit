@@ -37,6 +37,7 @@ from .bundle import CapabilityProtocol
 from .bundle_v2 import (
     BUNDLE_V2_MANIFEST,
     BUNDLE_V2_SCHEMA_VERSION,
+    REMOTE_CUA_PACKAGING,
     BundleFileV2,
     EnvironmentBundleV2,
     ManagedEngine,
@@ -684,11 +685,15 @@ def _verify_secret_purposes(
         for process in manifest.processes
         if isinstance(process, SourceProcess)
     )
+    remote_cua_claims_target_provider = (
+        manifest.metadata.get("packaging") == REMOTE_CUA_PACKAGING
+    )
     guest_claims_target_provider = (
         process_claims_target_provider
         or lifecycle_claims_target_provider
         or provider_import_claims_target_provider
         or connect_only_claims_target_provider
+        or remote_cua_claims_target_provider
     )
     # On RL Path B, the platform omits the agent's model target_provider key so PolicyRelay supplies
     # the loopback token instead; non-agent processes (e.g. svc-tools) and non-model lifecycle

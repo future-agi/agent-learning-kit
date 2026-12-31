@@ -79,6 +79,13 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--task", dest="tasks", action="append", default=None, help="A task handle; repeat it.")
     p.add_argument("--trials", type=int, default=1)
     p.add_argument("--parallelism", type=int, default=None)
+    p.add_argument(
+        "--harness",
+        dest="harnesses",
+        action="append",
+        default=None,
+        help="Optional CLI harness name(s) (repeat or comma-separate, or pass JSON {names, max_calls, timeout_seconds, context_tokens}).",
+    )
     p.add_argument("--training-run", default=None)
     p.add_argument("--round", type=int, default=None)
     p.add_argument("--checkpoint", default=None)
@@ -97,12 +104,43 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("checkpoint_id")
     p.add_argument("--mode", choices=("policy_only", "hosted_agent"), required=True)
     p.add_argument("--trials", type=int, default=1)
+    p.add_argument(
+        "--harness",
+        dest="harnesses",
+        action="append",
+        default=None,
+        help="CLI harness to evaluate (repeat or comma-separate, or pass JSON {names, max_calls, timeout_seconds, context_tokens}).",
+    )
+    p.add_argument("--training-run", default=None, help="The labelled run this checkpoint came from.")
     p.add_argument("--idempotency-key", default=None)
 
     p = sub.add_parser("eval", parents=[common], help="One held-out evaluation's counts and pass rate.")
     p.add_argument("evaluation_id")
     p.add_argument("--wait", action="store_true", help="Poll until the evaluation ends.")
     p.add_argument("--timeout", type=float, default=None, help="Seconds to wait with --wait.")
+
+    p = sub.add_parser(
+        "eval-card",
+        parents=[common],
+        help="Build a futureagi.eval-card.v1 JSON or Markdown card from an evaluation and/or local episodes.",
+    )
+    p.add_argument("--evaluation", dest="evaluation_id", default=None, help="Platform evaluation ID.")
+    p.add_argument("--episodes", default=None, help="Optional local JSON/JSONL file of episode records.")
+    p.add_argument("--out", default=None, help="Destination file path (.json or .md).")
+    p.add_argument("--format", choices=("json", "markdown"), default="json")
+    p.add_argument("--env", dest="environment", default="", help="Environment name.")
+    p.add_argument("--version", default="1.0", help="Environment version.")
+    p.add_argument("--model", dest="model_name", default=None, help="Model or checkpoint label.")
+    p.add_argument("--planned", type=int, default=None, help="Planned trial count.")
+    p.add_argument("--alk-commit", default="")
+    p.add_argument("--platform-commit", default="")
+    p.add_argument("--template-reference", default="")
+    p.add_argument("--environment-digest", default="")
+    p.add_argument("--suite-digest", default="")
+    p.add_argument("--reward-definition", default="")
+    p.add_argument("--checkpoint-sha256", default="")
+    p.add_argument("--verifier-id", default="")
+    p.add_argument("--public-exposure", default="held_out_private")
 
     p = sub.add_parser(
         "finish",
@@ -136,6 +174,52 @@ def _need_policy_model(args: argparse.Namespace) -> str:
     if not args.policy_model:
         raise trainer.TrainerError("give --policy-model with --policy-base-url: the model name your endpoint serves")
     return str(args.policy_model)
+
+
+def _parse_harness_arg(raw: str) -> dict[str, Any]:
+    return _parse_harness_args([raw])
+
+
+def _parse_harness_args(raw_values: Sequence[str]) -> dict[str, Any]:
+    """Build Platform ``RlHarnessSerializer`` payload ``{names, ...}`` from ``--harness`` args."""
+    names: list[str] = []
+    options: dict[str, Any] = {}
+    for raw in raw_values:
+        text = str(raw).strip()
+        if not text:
+            raise trainer.TrainerError("--harness must be non-empty")
+        if text.startswith("{"):
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise trainer.TrainerError(f"--harness invalid JSON: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise trainer.TrainerError(
+                    "--harness JSON must be an object with 'names'"
+                )
+            try:
+                normalized = trainer._normalize_harness_payload(parsed)
+            except ValueError as exc:
+                raise trainer.TrainerError(f"--harness {exc}") from exc
+            for n in normalized["names"]:
+                if n not in names:
+                    names.append(n)
+            for key in ("max_calls", "timeout_seconds", "context_tokens"):
+                if key in normalized:
+                    options[key] = normalized[key]
+        else:
+            for part in text.split(","):
+                cleaned = part.strip()
+                if not cleaned:
+                    continue
+                if cleaned not in names:
+                    names.append(cleaned)
+    if not names:
+        raise trainer.TrainerError("--harness must specify at least one harness name")
+    try:
+        return trainer._normalize_harness_payload({"names": names, **options})
+    except ValueError as exc:
+        raise trainer.TrainerError(f"--harness {exc}") from exc
 
 
 def _wait_flags(args: argparse.Namespace) -> None:
@@ -182,6 +266,7 @@ def _dispatch(args: argparse.Namespace, sdk: dict[str, Any]) -> Any:
             tasks=args.tasks,
             trials=args.trials,
             parallelism=args.parallelism,
+            harness=_parse_harness_args(args.harnesses) if args.harnesses else None,
             training_run=args.training_run,
             round=args.round,
             checkpoint=args.checkpoint,
@@ -201,6 +286,8 @@ def _dispatch(args: argparse.Namespace, sdk: dict[str, Any]) -> Any:
             # The service needs the model name to score a model on its own; a hosted agent declares its own.
             policy_model=_need_policy_model(args) if args.mode == "policy_only" else args.policy_model,
             trials=args.trials,
+            harness=_parse_harness_args(args.harnesses) if args.harnesses else None,
+            training_run=args.training_run,
             idempotency_key=args.idempotency_key,
             **sdk,
         )
@@ -209,6 +296,54 @@ def _dispatch(args: argparse.Namespace, sdk: dict[str, Any]) -> Any:
         if args.wait:
             return trainer.wait_for_evaluation(args.evaluation_id, timeout=args.timeout, **sdk)
         return trainer.evaluation(args.evaluation_id, **sdk)
+    if command == "eval-card":
+        from pathlib import Path
+
+        from .harness.eval_card import (
+            build_eval_card,
+            load_episode_records,
+            write_eval_card,
+        )
+
+        if not args.evaluation_id and not args.episodes:
+            raise trainer.TrainerError("give --evaluation <id> and/or --episodes <path>")
+        evaluation_obj = (
+            trainer.evaluation(args.evaluation_id, **sdk)
+            if args.evaluation_id
+            else None
+        )
+        episode_rows = (
+            load_episode_records(Path(args.episodes)) if args.episodes else None
+        )
+        env_name = args.environment or (
+            str(evaluation_obj.get("environment") or "")
+            if isinstance(evaluation_obj, dict)
+            else ""
+        )
+        card = build_eval_card(
+            env=env_name or "unknown",
+            version=args.version,
+            evaluation=evaluation_obj if isinstance(evaluation_obj, dict) else None,
+            episodes=episode_rows,
+            model_name=args.model_name,
+            planned=args.planned,
+            alk_commit=args.alk_commit,
+            platform_commit=args.platform_commit,
+            template_reference=args.template_reference,
+            environment_digest=args.environment_digest,
+            suite_digest=args.suite_digest,
+            reward_definition=args.reward_definition,
+            checkpoint_sha256=args.checkpoint_sha256,
+            verifier_id=args.verifier_id,
+            public_exposure=args.public_exposure,
+        )
+        if args.out:
+            write_eval_card(
+                card,
+                Path(args.out),
+                markdown=(args.format == "markdown"),
+            )
+        return card
     if command == "finish":
         if not args.policy_base_url:
             return trainer.finish_training_run(args.environment, args.training_run, checkpoint=args.checkpoint, **sdk)

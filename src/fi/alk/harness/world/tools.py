@@ -33,7 +33,7 @@ import sys
 import tempfile
 import textwrap
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -96,6 +96,7 @@ from ..simulator import (
 )
 from ..tools import brief as _brief
 from ..tools import schema
+from ..world_roles import configuration_variable, local_auth_names
 from .kinds import for_contract
 from .mutate import UNDAMAGED, blind, unnoticed, unnoticed_in_place
 from .probe import ProbeReport, dirty_state, handler_crashes, probe
@@ -496,6 +497,15 @@ def _err(text: str) -> dict[str, Any]:
 _NOT_A_COLUMN = {"CONSTRAINT", "PRIMARY", "FOREIGN", "UNIQUE", "CHECK", "EXCLUDE", ")"}
 
 
+def _unquote_sql_ident(raw: str) -> str:
+    text = raw.strip()
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        return text[1:-1].replace('""', '"').lower()
+    if len(text) >= 2 and text[0] == "`" and text[-1] == "`":
+        return text[1:-1].replace("``", "`").lower()
+    return text.lower()
+
+
 def _world_columns(world: Any, table: str) -> dict[str, bool] | None:
     """Each column the world models for a table, and whether it refuses NULL."""
     store = getattr(world, "store", None)
@@ -641,6 +651,60 @@ def unseeded_database(contract: Any, destination: Path) -> str:
     return "" if _seeds_itself(contract) else _baseline_store(contract)
 
 
+_ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _has_base_records(value: Any) -> bool:
+    if isinstance(value, Mapping):
+        return any(_has_base_records(item) for item in value.values())
+    if isinstance(value, (list, tuple, set)):
+        return any(_has_base_records(item) for item in value)
+    if isinstance(value, str):
+        return bool(value.strip())
+    return value is not None
+
+
+def ignored_filesystem_base_data(contract: Any) -> tuple[str, tuple[str, ...]] | None:
+    """Return ``(configured_by, ignored_collections)`` when a tool-free ``filesystem`` store
+    configured by a real environment variable declares non-empty ``base_environment`` records
+    that are ignored because the world starts empty, or None otherwise."""
+    if not holds_no_business_state(contract):
+        return None
+    store = getattr(contract, "data_store", None)
+    kind = str(getattr(store, "kind", "") or "").strip().lower()
+    if kind != "filesystem":
+        return None
+    configured_by = configuration_variable(store, local_auth_names(contract))
+    if configured_by is None:
+        configured_by = str(getattr(store, "configured_by", "") or "").strip()
+    if not _ENV_VAR_NAME_RE.fullmatch(configured_by):
+        return None
+    base_env = getattr(contract, "base_environment", None)
+    if not isinstance(base_env, Mapping) or not base_env:
+        return None
+    ignored = tuple(
+        sorted(str(key) for key, value in base_env.items() if _has_base_records(value))
+    )
+    if not ignored:
+        return None
+    return configured_by, ignored
+
+
+def ignored_filesystem_base_data_note(contract: Any) -> str:
+    """One-line build note naming ``base_environment`` collections ignored for a
+    variable-configured ``filesystem`` store, or empty string when not applicable."""
+    found = ignored_filesystem_base_data(contract)
+    if found is None:
+        return ""
+    configured_by, collections = found
+    named = ", ".join(collections)
+    return (
+        f"Note: ignoring base_environment data ({named}) for filesystem store "
+        f"configured by {configured_by}; the world starts empty because the "
+        "harness does not seed filesystem stores without a loader."
+    )
+
+
 def _still_refusing(counts: dict[str, int], gate: str, problems: list[str]) -> bool:
     key = f"{gate}:{sorted(problems)}"
     counts[key] = counts.get(key, 0) + 1
@@ -669,47 +733,161 @@ def _tables_the_source_lacks(
         return []
     if not artifacts:
         return []
+    from fi.alk.harness.source_schema.ddl import _SQL_IDENT
+
+    ident_pat = rf"(?:{_SQL_IDENT}|`(?:[^`]|``)+`)"
+    create_re = re.compile(
+        rf"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:{ident_pat}\.){{0,2}}({ident_pat})\s*\(",
+        re.IGNORECASE,
+    )
+    alter_re = re.compile(
+        rf"ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:{ident_pat}\.){{0,2}}({ident_pat})(?:\s*\*)?\s+([^;]+)",
+        re.IGNORECASE,
+    )
+    add_col_re = re.compile(
+        rf"^\s*ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?({ident_pat})(.*)$",
+        re.IGNORECASE | re.DOTALL,
+    )
+    drop_col_re = re.compile(
+        rf"^\s*DROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?({ident_pat})(?:\s+RESTRICT|\s+CASCADE)?\s*$",
+        re.IGNORECASE,
+    )
+    rename_col_re = re.compile(
+        rf"^\s*RENAME\s+(?:COLUMN\s+)?({ident_pat})\s+TO\s+({ident_pat})\s*$",
+        re.IGNORECASE,
+    )
+    alter_col_null_re = re.compile(
+        rf"^\s*ALTER\s+(?:COLUMN\s+)?({ident_pat})\s+(DROP|SET)\s+NOT\s+NULL\s*$",
+        re.IGNORECASE,
+    )
+    alter_col_default_re = re.compile(
+        rf"^\s*ALTER\s+(?:COLUMN\s+)?({ident_pat})\s+(DROP|SET)\s+DEFAULT\b",
+        re.IGNORECASE,
+    )
+    references_re = re.compile(
+        rf"REFERENCES\s+(?:{ident_pat}\.){{0,2}}({ident_pat})\s*\(\s*({ident_pat})",
+        re.IGNORECASE,
+    )
+
     declared: dict[str, set[str]] = {}
-    required: dict[str, set[str]] = {}
+    not_null: dict[str, set[str]] = {}
+    has_default: dict[str, set[str]] = {}
     cites: dict[str, dict[str, tuple[str, str]]] = {}
     for artifact in artifacts:
         # Comments first: a trailing `-- matched against caller_ani` is prose, not a column.
         sql = re.sub(r"--[^\n]*", "", artifact.sql)
-        for found in re.finditer(
-            r'CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"?\w+"?\.)?"?([A-Za-z_]\w*)"?\s*\(',
-            sql,
-            re.IGNORECASE,
-        ):
-            # Count parentheses: `VARCHAR(20)` or `CHECK (...)` would end a first-close match early.
-            depth, at = 1, found.end()
-            while at < len(sql) and depth:
-                depth += (sql[at] == "(") - (sql[at] == ")")
-                at += 1
-            columns, must = set(), set()
-            points_at: dict[str, tuple[str, str]] = {}
-            for part in re.split(r",(?![^()]*\))", sql[found.end() : at - 1]):
-                word = part.strip().split(" ")[0].strip('"').strip()
-                if not word or word.upper() in _NOT_A_COLUMN:
+        statements = sorted(
+            [
+                *[("create", m) for m in create_re.finditer(sql)],
+                *[("alter", m) for m in alter_re.finditer(sql)],
+            ],
+            key=lambda item: item[1].start(),
+        )
+        for kind, found in statements:
+            if kind == "create":
+                # Count parentheses: `VARCHAR(20)` or `CHECK (...)` would end a first-close match early.
+                depth, at = 1, found.end()
+                while at < len(sql) and depth:
+                    depth += (sql[at] == "(") - (sql[at] == ")")
+                    at += 1
+                columns, nn_cols, def_cols = set(), set(), set()
+                points_at: dict[str, tuple[str, str]] = {}
+                for part in re.split(r",(?![^()]*\))", sql[found.end() : at - 1]):
+                    raw_word = part.strip().split(" ")[0].strip()
+                    word = _unquote_sql_ident(raw_word)
+                    if not word or word.upper() in _NOT_A_COLUMN:
+                        continue
+                    columns.add(word)
+                    said = part.upper()
+                    # PRIMARY KEY counts: it is NOT NULL without saying so.
+                    if "NOT NULL" in said or "PRIMARY KEY" in said:
+                        nn_cols.add(word)
+                    if "DEFAULT" in said:
+                        def_cols.add(word)
+                    cite = references_re.search(part)
+                    if cite:
+                        points_at[word] = (
+                            _unquote_sql_ident(cite.group(1)),
+                            _unquote_sql_ident(cite.group(2)),
+                        )
+                table = _unquote_sql_ident(found.group(1))
+                declared.setdefault(table, set()).update(columns)
+                not_null.setdefault(table, set()).update(nn_cols)
+                has_default.setdefault(table, set()).update(def_cols)
+                cites.setdefault(table, {}).update(points_at)
+                continue
+
+            table = _unquote_sql_ident(found.group(1))
+            # Never conjure a table that was not created by a prior CREATE TABLE.
+            if table not in declared:
+                continue
+            actions = found.group(2)
+            for action in re.split(r",(?![^()]*\))", actions):
+                added = add_col_re.match(action)
+                if added:
+                    col = _unquote_sql_ident(added.group(1))
+                    if not col or col.upper() in _NOT_A_COLUMN:
+                        continue
+                    rest = added.group(2)
+                    declared[table].add(col)
+                    said = rest.upper()
+                    if "NOT NULL" in said or "PRIMARY KEY" in said:
+                        not_null.setdefault(table, set()).add(col)
+                    if "DEFAULT" in said:
+                        has_default.setdefault(table, set()).add(col)
+                    cite = references_re.search(rest)
+                    if cite:
+                        cites.setdefault(table, {})[col] = (
+                            _unquote_sql_ident(cite.group(1)),
+                            _unquote_sql_ident(cite.group(2)),
+                        )
                     continue
-                columns.add(word.lower())
-                said = part.upper()
-                # PRIMARY KEY counts: it is NOT NULL without saying so.
-                insists = "NOT NULL" in said or "PRIMARY KEY" in said
-                if insists and "DEFAULT" not in said:
-                    must.add(word.lower())
-                cite = re.search(
-                    r'REFERENCES\s+"?([A-Za-z_]\w*)"?\s*\(\s*"?([A-Za-z_]\w*)"?',
-                    part,
-                    re.IGNORECASE,
-                )
-                if cite:
-                    points_at[word.lower()] = (
-                        cite.group(1).lower(),
-                        cite.group(2).lower(),
-                    )
-            declared.setdefault(found.group(1).lower(), set()).update(columns)
-            required.setdefault(found.group(1).lower(), set()).update(must)
-            cites.setdefault(found.group(1).lower(), {}).update(points_at)
+                dropped = drop_col_re.match(action)
+                if dropped:
+                    col = _unquote_sql_ident(dropped.group(1))
+                    if col.upper() in _NOT_A_COLUMN:
+                        continue
+                    declared[table].discard(col)
+                    not_null.get(table, set()).discard(col)
+                    has_default.get(table, set()).discard(col)
+                    cites.get(table, {}).pop(col, None)
+                    continue
+                renamed = rename_col_re.match(action)
+                if renamed:
+                    old_col = _unquote_sql_ident(renamed.group(1))
+                    new_col = _unquote_sql_ident(renamed.group(2))
+                    if old_col in declared[table]:
+                        declared[table].discard(old_col)
+                        declared[table].add(new_col)
+                        if old_col in not_null.get(table, set()):
+                            not_null[table].discard(old_col)
+                            not_null[table].add(new_col)
+                        if old_col in has_default.get(table, set()):
+                            has_default[table].discard(old_col)
+                            has_default[table].add(new_col)
+                        if old_col in cites.get(table, {}):
+                            cites[table][new_col] = cites[table].pop(old_col)
+                    continue
+                altered_null = alter_col_null_re.match(action)
+                if altered_null:
+                    col = _unquote_sql_ident(altered_null.group(1))
+                    if altered_null.group(2).upper() == "DROP":
+                        not_null.get(table, set()).discard(col)
+                    elif col in declared[table]:
+                        not_null.setdefault(table, set()).add(col)
+                    continue
+                altered_default = alter_col_default_re.match(action)
+                if altered_default:
+                    col = _unquote_sql_ident(altered_default.group(1))
+                    if altered_default.group(2).upper() == "DROP":
+                        has_default.get(table, set()).discard(col)
+                    elif col in declared[table]:
+                        has_default.setdefault(table, set()).add(col)
+
+    required: dict[str, set[str]] = {
+        tbl: not_null.get(tbl, set()) - has_default.get(tbl, set())
+        for tbl in declared
+    }
 
     problems: list[str] = []
     for name, rows in state.items():
@@ -1597,6 +1775,10 @@ def _infer_site_handler_mutates(code: str) -> bool:
         token in lowered
         for token in ("db.execute(", "db.add(", "insert ", "update ", "delete ")
     )
+
+
+_MAX_WORLD_CHECK_REWRITES = 4
+_BLIND_SAVE_STUCK_THRESHOLD = 3
 
 
 def _requires_simulated_site(contract: AgentContract) -> bool:
@@ -2977,6 +3159,7 @@ def world_tools(
     native_runtime: bool = False,
     include_site_tools: bool | None = None,
     isolate_source: bool | None = None,
+    keep_contract_tools: bool = False,
 ) -> Any:
     """A server exposing the world-building surface for one agent.
 
@@ -3114,6 +3297,7 @@ def world_tools(
                     world.handlers[tname] = handler_file.read_text(encoding="utf-8")
     kind = for_contract(contract)
     catalogue = catalogue if catalogue is not None else load_catalogue(destination)
+    initial_tools = tuple(contract.tool_names())
     check_failures: list[tuple[str, ...]] = []
     # The checks that decide whether this world is usable, written here rather than fixed in
     # advance, because what makes a world usable is a judgement about this agent.
@@ -3138,6 +3322,9 @@ def world_tools(
     tried: dict[str, int] = {}
     # The same heuristic refusal three times is advice the builder cannot act on, not a fault.
     unmovable: dict[str, int] = {}
+    # Counted against the world as it stands, so a change to its data or handlers starts afresh.
+    check_rewrites: dict[tuple[str, str], int] = {}
+    blind_save_refusals: dict[str, int] = {}
     sequences: list[dict[str, Any]] = (
         list(read_manifest(destination).get("sequences") or [])
         if existing
@@ -3169,6 +3356,34 @@ def world_tools(
         provider or a native runtime keeps all of the state, or there is no such
         database."""
         return "" if external_runtime or native_runtime else _baseline_store(contract)
+
+    def _needed_baseline() -> str:
+        """The database this world has to seed: `_baseline_database`, unless the contract
+        names the agent's own loader for it."""
+        return "" if _seeds_itself(contract) else _baseline_database()
+
+    def _runtime_only() -> bool:
+        """Whether the submitted runtime serves all there is: every tool, or, for an agent
+        without tools, the data its own loader builds."""
+        runtime_tools = _runtime_owned()
+        if not contract.tools:
+            return deferred_runtime and _seeds_itself(contract)
+        return set(contract.tool_names()).issubset(runtime_tools)
+
+    def _is_empty() -> bool:
+        return not world.state() and not world.handlers
+
+    def _is_data_free() -> bool:
+        """Whether this world is empty because the agent has nothing for it to hold."""
+        return (
+            holds_no_business_state(contract)
+            or external_runtime
+            or native_runtime
+            or _runtime_only()
+        ) and _is_empty()
+
+    def _world_fingerprint() -> str:
+        return _digest({"state": world.state(), "handlers": world.handlers})
 
     gaps = (
         json.loads((destination / TEMPLATE_GAPS).read_text(encoding="utf-8"))
@@ -3752,9 +3967,9 @@ def world_tools(
 
     @tool(
         "add_rule",
-        "Give the agent a hard rule its source did not state, when the operator asks for one. "
-        "The agent under test is told every rule and the judge grades against them, so this "
-        "changes what is being tested. To reword a rule, add the new one with `replaces` naming the old one by its id or exact words: the two are linked and the cases citing the old one are listed. A rule written on a line of the agent's material (a policy or knowledge file) takes `source_file` and `source_quote`, that line quoted exactly; a reworded rule keeps the old one's line unless you give another. When the person changes a value that file states, change the file's line too. Say why in one line; it is recorded on the contract.",
+        "Record a hard rule on the harness contract that its source did not state, when the operator asks for one. "
+        "This updates the contract and grading only; it never changes a hosted agent's prompt, model, voice, or tools "
+        "(refuse requests to change a hosted agent instead of calling add_rule). To reword a rule, add the new one with `replaces` naming the old one by its id or exact words: the two are linked and the cases citing the old one are listed. A rule written on a line of the agent's material (a policy or knowledge file) takes `source_file` and `source_quote`, that line quoted exactly; a reworded rule keeps the old one's line unless you give another. When the person changes a value that file states, change the file's line too. Say why in one line; it is recorded on the contract.",
         {
             "rule": str,
             "why": str,
@@ -3879,33 +4094,52 @@ def world_tools(
             else _err(refused_drop(drops_refused, str(args.get("rule") or ""), said))
         )
 
-    @tool(
-        "fix_tool",
-        "Correct a tool that was read wrong, or remove one the agent does not have. `args` "
+    fix_tool_description = (
+        "Correct a tool that was read wrong. `args` "
+        "replaces its argument names in order; `arg_types`, `arg_units` (the unit or format of a field, a "
+        "currency's minor or major unit, seconds or milliseconds) and `description` update those. "
+        "Never remove contract tools during build to pass coverage; if a tool cannot be bound or "
+        "reached, stop and report why instead. Everything downstream is built from these, so "
+        "a wrong argument name produces a world that refuses everything. "
+        "`refusals` replaces the refusals that turn on a record's field (each: `status`, `table`, `column`, "
+        "`argument`, `field`, `values`, `message`); the world answers each the way the tool does. Say why."
+        if keep_contract_tools
+        else "Correct a tool that was read wrong, or remove one the agent does not have. `args` "
         "replaces its argument names in order; `arg_types`, `arg_units` (the unit or format of a field, a "
         "currency's minor or major unit, seconds or milliseconds) and `description` update those. Set "
         "`remove` to take the tool away entirely. Everything downstream is built from these, so "
         "a wrong argument name produces a world that refuses everything. "
         "`refusals` replaces the refusals that turn on a record's field (each: `status`, `table`, `column`, "
-        "`argument`, `field`, `values`, `message`); the world answers each the way the tool does. Say why.",
-        schema(
-            {
-                "tool_name": str,
-                "args": list,
-                "arg_types": dict,
-                "arg_units": dict,
-                "description": str,
-                "refuses": str,
-                "refusals": list,
-                "effects": str,
-                "inputs_from": dict,
-                "remove": bool,
-                "why": str,
-            },
-            ["tool_name", "why"],
-        ),
+        "`argument`, `field`, `values`, `message`); the world answers each the way the tool does. Say why."
+    )
+    fix_tool_schema_fields: dict[str, Any] = {
+        "tool_name": str,
+        "args": list,
+        "arg_types": dict,
+        "arg_units": dict,
+        "description": str,
+        "refuses": str,
+        "refusals": list,
+        "effects": str,
+        "inputs_from": dict,
+        "why": str,
+    }
+    if not keep_contract_tools:
+        fix_tool_schema_fields["remove"] = bool
+
+    @tool(
+        "fix_tool",
+        fix_tool_description,
+        schema(fix_tool_schema_fields, ["tool_name", "why"]),
     )
     async def fix_tool_tool(args: dict[str, Any]) -> dict[str, Any]:
+        if keep_contract_tools and bool(args.get("remove")):
+            tool_name = str(args.get("tool_name") or "").strip() or "unknown"
+            reason = str(args.get("why") or "").strip() or "could not be bound"
+            return _err(
+                "Refused: never remove contract tools to pass coverage. "
+                f"tool {tool_name} could not be reached: {reason}"
+            )
         done, said = fix_tool(
             contract,
             destination,
@@ -4036,6 +4270,7 @@ def world_tools(
         if sub_goal.deterministic():
             from ..scenario_tools import (
                 _check_reads_calls_param,
+                _contract_has_browser_surface,
                 _contract_has_cua_surface,
                 _service_tools,
                 _surface_calls_check_error,
@@ -4046,7 +4281,12 @@ def world_tools(
                 and not _service_tools(contract)
                 and _check_reads_calls_param(sub_goal.check)
             ):
-                problems.append(_surface_calls_check_error(sub_goal.name))
+                problems.append(
+                    _surface_calls_check_error(
+                        sub_goal.name,
+                        has_browser=_contract_has_browser_surface(contract),
+                    )
+                )
         if problems:
             return _err("Not added:\n  - " + "\n  - ".join(problems))
         sub_goal, cleared = without_delivery_overlay(sub_goal)
@@ -4069,6 +4309,11 @@ def world_tools(
         ]
         catalogue.sub_goals.append(sub_goal)
         save_catalogue(catalogue, destination)
+        # Keep any scenario folders already on disk (e.g. template customization) in step
+        # with the updated sub-goal check so sealing never sees stale checks/*.py drift.
+        from ..folder import refresh_check
+
+        refresh_check(destination, sub_goal)
         if sub_goal.covers_rules:
             for rid in sub_goal.covers_rules:
                 untestable_rules.pop(rid, None)
@@ -4200,22 +4445,8 @@ def world_tools(
     async def add_world_check(args: dict[str, Any]) -> dict[str, Any]:
         if native_runtime:
             return _err(NATIVE_RUNTIME_HELP)
-        runtime_tools = _runtime_owned()
-        runtime_only = bool(contract.tools) and set(contract.tool_names()).issubset(
-            runtime_tools
-        )
-        if (
-            (
-                holds_no_business_state(contract)
-                or external_runtime
-                or native_runtime
-                or runtime_only
-            )
-            and not world.state()
-            and not world.handlers
-            # A database the agent keeps its records in needs this world's baseline.
-            and not (_baseline_database() and not _seeds_itself(contract))
-        ):
+        # A database the agent keeps its records in needs this world's baseline.
+        if _is_data_free() and not _needed_baseline():
             return _ok(
                 "World-data checks are not applicable: this conversational agent has no "
                 "business state or custom tools. Do not invent data or empty-world checks. "
@@ -4224,12 +4455,22 @@ def world_tools(
             )
         name = str(args["name"])
         source = str(args["code"])
+        rewrite = (_world_fingerprint(), name) if name in world_checks else None
+        if rewrite and check_rewrites.get(rewrite, 0) >= _MAX_WORLD_CHECK_REWRITES:
+            return _err(
+                "Refused: add_world_check has been retried repeatedly without changing "
+                "the world's data or handlers. Stop rewriting or probing checks; change "
+                "the world's schema/seed data or handlers first, or stop and report what "
+                "is blocking you."
+            )
         outcome = run_world_check(source, world, name=name)
         if outcome.broken:
             return _err(
                 f"{name} is not a working check: {outcome.said}\n\n"
                 f"{_shapes(world)}\n\n{WORLD_CHECK_HELP}"
             )
+        if rewrite:
+            check_rewrites[rewrite] = check_rewrites.get(rewrite, 0) + 1
         world_checks[name] = source
         _keep_draft()
         held = "holds" if outcome.held else f"fails right now: {outcome.said}"
@@ -4254,7 +4495,8 @@ def world_tools(
             )
         _runtime_owned()
         report = _probed()
-        failing, cannot_fail, survived = _verified()
+        data_free = _is_data_free() and not _needed_baseline()
+        failing, cannot_fail, survived = ([], [], {}) if data_free else _verified()
         remaining = tuple(sorted([
             *(f"{one.kind}:{one.name}:{one.detail}" for one in report.failures),
             *(f"check:{name}" for name in failing),
@@ -4271,7 +4513,7 @@ def world_tools(
                 "say what you are stuck on."
             )
         own = ""
-        if world_checks:
+        if world_checks and not data_free:
             own = f"\n{len(world_checks) - len(failing)}/{len(world_checks)} of your own world checks hold"
             if failing:
                 own += "\n  failing: " + ", ".join(failing)
@@ -4290,9 +4532,7 @@ def world_tools(
         else:
             own = (
                 "\nWorld-data checks are not applicable to this empty world: the agent holds no business data."
-                if holds_no_business_state(contract)
-                and not world.state()
-                and not world.handlers
+                if data_free
                 else "\nNo world checks of your own yet. Add them with add_world_check."
             )
         listed = ""
@@ -5483,16 +5723,26 @@ def world_tools(
         schema({"notes": str}, []),
     )
     async def save_world(args: dict[str, Any]) -> dict[str, Any]:
+        if keep_contract_tools:
+            missing_initial = [
+                name for name in initial_tools if name not in contract.tool_names()
+            ]
+            if missing_initial:
+                details = "; ".join(
+                    f"tool {name} could not be reached: removed from contract"
+                    for name in missing_initial
+                )
+                return _err(
+                    "Not saved. Never remove contract tools to pass coverage: "
+                    + details
+                )
         if _requires_simulated_site(contract) and not site_saved:
             return _err("site_required: call scaffold_site/save_site first")
         # The caller is an actor like any other, listed from the first build so the editor always shows it.
         from ..actors import ensure_caller
 
         ensure_caller(destination)
-        runtime_tools = _runtime_owned()
-        runtime_only = bool(contract.tools) and set(contract.tool_names()).issubset(
-            runtime_tools
-        )
+        runtime_only = _runtime_only()
         strayed = _tables_the_source_lacks(world.state(), source_root, contract, world)
         if strayed and _still_refusing(unmovable, "schema", strayed):
             return _err(
@@ -5512,20 +5762,15 @@ def world_tools(
             )
         if refusal := json_refusal():
             return refusal
-        data_free = (
-            (
-                holds_no_business_state(contract)
-                or external_runtime
-                or native_runtime
-                or runtime_only
-            )
-            and not world.state()
-            and not world.handlers
-        )
+        data_free = _is_data_free()
         # An empty world for a database the agent keeps its records in saves no baseline
         # and no checks, and nothing says so until a later stage needs the data. It is
         # refused, unless the contract names the agent's own loader for that database.
-        unseeded = _baseline_database() if data_free else ""
+        unseeded = (
+            _baseline_database()
+            if data_free or (not contract.tools and _is_empty())
+            else ""
+        )
         if unseeded and not _seeds_itself(contract):
             schema_from = str(getattr(contract.data_store, "schema_from", "") or "")
             return _err(
@@ -5575,6 +5820,19 @@ def world_tools(
                 + "\nPreserve useful source records, but replace predictable credentials and add "
                 "realistic varied baseline records through seed."
             )
+        # Every mutation leaves an empty world as it was, so no check of it can ever fail:
+        # ask for what the world is missing, not for checks.
+        if (
+            not data_free
+            and _is_empty()
+            and gaps.get("unchecked") != _digest(world.state())
+        ):
+            return _err(
+                "Not saved. This world holds no collections or handlers yet, so world checks "
+                "cannot verify anything against it. Create the schema with create_schema and "
+                "seed baseline records with seed (or adopt the agent's tools and state) "
+                "before adding world checks and saving."
+            )
         # The world has to prove itself, and the proof has to be capable of failing. Both halves
         # matter: checks nobody wrote verify nothing, and checks that pass a world with no data
         # and no working tools verify nothing either.
@@ -5588,7 +5846,12 @@ def world_tools(
                 "add_world_check: what has to be true for this world to be worth testing "
                 "against, as code.\n\n" + WORLD_CHECK_HELP
             )
-        failing, cannot_fail, _survived = _verified()
+        if data_free:
+            # Checks a draft or an earlier save left behind have nothing to inspect here.
+            world_checks.clear()
+            failing, cannot_fail, _survived = [], [], {}
+        else:
+            failing, cannot_fail, _survived = _verified()
         if failing:
             return _err(
                 "Not saved. These of your own world checks do not hold: "
@@ -5596,13 +5859,26 @@ def world_tools(
                 + ".\nFix the world, or the check if the check is what is wrong."
             )
         if cannot_fail:
+            fingerprint = _world_fingerprint()
+            blind_save_refusals[fingerprint] = (
+                blind_save_refusals.get(fingerprint, 0) + 1
+            )
+            stuck = ""
+            if blind_save_refusals[fingerprint] >= _BLIND_SAVE_STUCK_THRESHOLD:
+                stuck = (
+                    "\n\nThis is the third or later save_world refusal where checks stayed "
+                    "green through all world mutations while the world's data and handlers "
+                    "did not change. Stop rewriting checks to bypass mutation testing; "
+                    "change the world's data or handlers first, or stop and report what "
+                    "is blocking you."
+                )
             return _err(
                 "Not saved. These checks stayed green through all world mutations (empty "
                 "data, silenced tools, missing collections, and unexpected records): "
                 + ", ".join(cannot_fail)
                 + ".\nA check has to inspect something that could actually be wrong. Make each "
                 "of them read the part of the world it claims to be about, and fail when it is "
-                "missing."
+                "missing." + stuck
             )
         # The environment is not only the world. Every scenario is a delta on what is built
         # here, so a catalogue nobody wrote means every scenario invents its own wording and
@@ -5732,10 +6008,19 @@ def world_tools(
             and str(entry.get("reason") or "").strip()
         ]
         save_untestable_rules(destination, active_untestable)
+        ignored_fs_note = (
+            ignored_filesystem_base_data_note(contract) if data_free else ""
+        )
+        caller_notes = str(args.get("notes") or "")
+        saved_notes = (
+            f"{caller_notes}\n{ignored_fs_note}"
+            if caller_notes and ignored_fs_note
+            else (caller_notes or ignored_fs_note)
+        )
         path = save(
             world,
             destination,
-            notes=str(args.get("notes") or ""),
+            notes=saved_notes,
             sequences=sequences,
             # Written out with the world. They are judgement about this agent, and a world reopened
             # without them would have to have them rewritten before it could be saved again.
@@ -5776,6 +6061,7 @@ def world_tools(
                 if unseeded
                 else ""
             )
+            + (f"{ignored_fs_note}\n" if ignored_fs_note else "")
             + (
                 "DEFERRED: live fixture readiness and native response checks remain required."
                 if native_runtime

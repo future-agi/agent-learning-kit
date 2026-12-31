@@ -1214,3 +1214,390 @@ def test_a_tool_the_certification_does_not_list_is_not_drivable(tmp_path: Path) 
     )
     empty = ToolCertificationReport.create([])
     assert drivable_tools(contract, empty, {}) == {"extra": "the tool certification has no row for it"}
+
+
+def test_fastmcp_method_registered_tools_certify_runtime_only_while_plain_helpers_reject(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.build import blockers
+
+    source = tmp_path / "source"
+    pkg = source / "app" / "mcp_server"
+    pkg.mkdir(parents=True)
+    (source / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "base.py").write_text(
+        "from fastmcp import FastMCP\n"
+        "class BaseMCPServer:\n"
+        "    def __init__(self, name='demo'):\n"
+        "        self.mcp = FastMCP(name)\n",
+        encoding="utf-8",
+    )
+    (pkg / "simple.py").write_text(
+        "from fastmcp import FastMCP\n"
+        "from app.mcp_server.base import BaseMCPServer\n"
+        "def _unrelated():\n"
+        "    server = FastMCP('other')\n"
+        "    return server\n"
+        "class SimpleMCPServer(BaseMCPServer):\n"
+        "    def _register_tools(self):\n"
+        "        @self.mcp.tool()\n"
+        "        def add(a: int, b: int) -> int:\n"
+        "            return a + b\n"
+        "        @self.mcp.tool(name='sum_two')\n"
+        "        def renamed_add(a: int, b: int) -> int:\n"
+        "            return a + b\n"
+        "        @agent.tool()\n"
+        "        def unrelated_agent_tool(x: int) -> int:\n"
+        "            return x\n"
+        "        @agent.server.tool()\n"
+        "        def leaked_binding_tool(x: int) -> int:\n"
+        "            return x\n"
+        "        def plain_helper(x: int) -> int:\n"
+        "            return x\n"
+        "class UnboundServer:\n"
+        "    def _register_tools(self):\n"
+        "        @self.mcp.tool()\n"
+        "        def unbound_tool(x: int) -> int:\n"
+        "            return x\n",
+        encoding="utf-8",
+    )
+
+    contract = AgentContract.model_validate(
+        {
+            "agent": "fastmcp-demo",
+            "real_use_cases": ["add numbers"],
+            "tools": [
+                {"name": "add", "args": ["a", "b"]},
+                {"name": "sum_two", "args": ["a", "b"]},
+                {"name": "renamed_add", "args": ["a", "b"]},
+                {"name": "unrelated_agent_tool", "args": ["x"]},
+                {"name": "leaked_binding_tool", "args": ["x"]},
+                {"name": "unbound_tool", "args": ["x"]},
+                {"name": "wrong_scope", "args": ["a", "b"]},
+                {"name": "plain_helper", "args": ["x"]},
+            ],
+            "tool_entrypoints": [
+                {
+                    "tool": "add",
+                    "mode": "unreachable",
+                    "module": "app.mcp_server.simple",
+                    "callable": "SimpleMCPServer._register_tools.add",
+                },
+                {
+                    "tool": "sum_two",
+                    "mode": "unreachable",
+                    "module": "app.mcp_server.simple",
+                    "callable": "SimpleMCPServer._register_tools.renamed_add",
+                },
+                {
+                    "tool": "renamed_add",
+                    "mode": "unreachable",
+                    "module": "app.mcp_server.simple",
+                    "callable": "SimpleMCPServer._register_tools.renamed_add",
+                },
+                {
+                    "tool": "unrelated_agent_tool",
+                    "mode": "unreachable",
+                    "module": "app.mcp_server.simple",
+                    "callable": "SimpleMCPServer._register_tools.unrelated_agent_tool",
+                },
+                {
+                    "tool": "leaked_binding_tool",
+                    "mode": "unreachable",
+                    "module": "app.mcp_server.simple",
+                    "callable": "SimpleMCPServer._register_tools.leaked_binding_tool",
+                },
+                {
+                    "tool": "unbound_tool",
+                    "mode": "unreachable",
+                    "module": "app.mcp_server.simple",
+                    "callable": "UnboundServer._register_tools.unbound_tool",
+                },
+                {
+                    "tool": "wrong_scope",
+                    "mode": "unreachable",
+                    "module": "app.mcp_server.simple",
+                    "callable": "SimpleMCPServer.other_method.add",
+                },
+                {
+                    "tool": "plain_helper",
+                    "mode": "unreachable",
+                    "module": "app.mcp_server.simple",
+                    "callable": "SimpleMCPServer._register_tools.plain_helper",
+                },
+            ],
+        }
+    )
+
+    report = certify_tool_inventory(
+        contract, tmp_path / "bundle", external_provider=False, source=source
+    )
+    by_tool = {row.tool: row for row in report.tools}
+    assert by_tool["add"].availability is ToolAvailability.RUNTIME_ONLY
+    assert by_tool["add"].implementation_validated is False
+    assert "MCP server" in by_tool["add"].reason
+    assert by_tool["sum_two"].availability is ToolAvailability.RUNTIME_ONLY
+    assert by_tool["renamed_add"].availability is ToolAvailability.REJECTED
+    assert by_tool["unrelated_agent_tool"].availability is ToolAvailability.REJECTED
+    assert by_tool["leaked_binding_tool"].availability is ToolAvailability.REJECTED
+    assert by_tool["unbound_tool"].availability is ToolAvailability.REJECTED
+    assert by_tool["wrong_scope"].availability is ToolAvailability.REJECTED
+    assert by_tool["plain_helper"].availability is ToolAvailability.REJECTED
+    assert by_tool["plain_helper"].reason == "tool has no runnable implementation seam"
+
+    # Parity with blockers(): registered MCP tools pass, invalid/unregistered ones fail.
+    problems = blockers(contract, source_root=str(source))
+    assert all(
+        not p.startswith("add:") and not p.startswith("sum_two:") for p in problems
+    )
+    for bad in (
+        "renamed_add",
+        "unrelated_agent_tool",
+        "leaked_binding_tool",
+        "unbound_tool",
+        "wrong_scope",
+        "plain_helper",
+    ):
+        assert any(p.startswith(f"{bad}:") for p in problems)
+
+    # Without fastmcp/mcp imports in the repo, @*.tool() nested functions stay rejected.
+    non_mcp = tmp_path / "non_mcp"
+    (non_mcp / "app").mkdir(parents=True)
+    (non_mcp / "app" / "simple.py").write_text(
+        "class Foo:\n"
+        "    def reg(self):\n"
+        "        @self.bar.tool()\n"
+        "        def add(a: int, b: int) -> int:\n"
+        "            return a + b\n",
+        encoding="utf-8",
+    )
+    non_mcp_contract = AgentContract.model_validate(
+        {
+            "agent": "not-mcp",
+            "real_use_cases": ["add"],
+            "tools": [{"name": "add", "args": ["a", "b"]}],
+            "tool_entrypoints": [
+                {
+                    "tool": "add",
+                    "mode": "unreachable",
+                    "module": "app.simple",
+                    "callable": "add",
+                }
+            ],
+        }
+    )
+    non_mcp_report = certify_tool_inventory(
+        non_mcp_contract, tmp_path / "bundle2", external_provider=False, source=non_mcp
+    )
+    assert non_mcp_report.tools[0].availability is ToolAvailability.REJECTED
+
+    # A function-local `from fastmcp import FastMCP` must not validate an out-of-scope call.
+    scoped = tmp_path / "scoped_mcp"
+    (scoped / "app").mkdir(parents=True)
+    (scoped / "app" / "mod.py").write_text(
+        "def unrelated():\n"
+        "    from fastmcp import FastMCP\n"
+        "    return FastMCP('x')\n"
+        "class Server:\n"
+        "    def reg(self):\n"
+        "        mcp = FastMCP()\n"
+        "        @mcp.tool()\n"
+        "        def phantom():\n"
+        "            return 1\n",
+        encoding="utf-8",
+    )
+    scoped_contract = AgentContract.model_validate(
+        {
+            "agent": "scoped-mcp",
+            "real_use_cases": ["phantom"],
+            "tools": [{"name": "phantom", "args": []}],
+            "tool_entrypoints": [
+                {
+                    "tool": "phantom",
+                    "mode": "unreachable",
+                    "module": "app.mod",
+                    "callable": "Server.reg.phantom",
+                }
+            ],
+        }
+    )
+    scoped_report = certify_tool_inventory(
+        scoped_contract, tmp_path / "bundle3", external_provider=False, source=scoped
+    )
+    assert scoped_report.tools[0].availability is ToolAvailability.REJECTED
+
+    # Bindings must not leak across same-named classes in different outer classes,
+    # nor may class-body imports validate methods inside the class.
+    cls_scoped = tmp_path / "cls_scoped_mcp"
+    (cls_scoped / "app").mkdir(parents=True)
+    (cls_scoped / "app" / "mod.py").write_text(
+        "class OuterA:\n"
+        "    from fastmcp import FastMCP\n"
+        "    class Server:\n"
+        "        def __init__(self):\n"
+        "            from fastmcp import FastMCP\n"
+        "            self.mcp = FastMCP('a')\n"
+        "class OuterB:\n"
+        "    class Server:\n"
+        "        def reg(self):\n"
+        "            @self.mcp.tool()\n"
+        "            def leaked_cls():\n"
+        "                return 1\n"
+        "class ClassBodyImport:\n"
+        "    from fastmcp import FastMCP\n"
+        "    def __init__(self):\n"
+        "        self.mcp = FastMCP('bad')\n"
+        "    def reg(self):\n"
+        "        @self.mcp.tool()\n"
+        "        def bad_method_import():\n"
+        "            return 1\n",
+        encoding="utf-8",
+    )
+    cls_contract = AgentContract.model_validate(
+        {
+            "agent": "cls-scoped-mcp",
+            "real_use_cases": ["check"],
+            "tools": [
+                {"name": "leaked_cls", "args": []},
+                {"name": "bad_method_import", "args": []},
+            ],
+            "tool_entrypoints": [
+                {
+                    "tool": "leaked_cls",
+                    "mode": "unreachable",
+                    "module": "app.mod",
+                    "callable": "OuterB.Server.reg.leaked_cls",
+                },
+                {
+                    "tool": "bad_method_import",
+                    "mode": "unreachable",
+                    "module": "app.mod",
+                    "callable": "ClassBodyImport.reg.bad_method_import",
+                },
+            ],
+        }
+    )
+    cls_report = certify_tool_inventory(
+        cls_contract, tmp_path / "bundle4", external_provider=False, source=cls_scoped
+    )
+    assert all(row.availability is ToolAvailability.REJECTED for row in cls_report.tools)
+
+
+def test_fastmcp_registrar_method_callable_certifies_registered_tools_and_rejects_bogus(
+    tmp_path: Path,
+) -> None:
+    """Reproduces live job 18d8ca93 (ZhouhaoJiang/fastapi-with-fatmcp-agent): world author emits
+    callable='SimpleMCPServer._register_tools' (the enclosing registration method) for each nested
+    @self.mcp.tool() tool. Registered tools certify RUNTIME_ONLY; unregistered or bogus names stay
+    REJECTED."""
+    from fi.alk.harness.build import blockers
+
+    source = tmp_path / "source"
+    pkg = source / "app" / "mcp_server"
+    pkg.mkdir(parents=True)
+    (source / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "base.py").write_text(
+        "from fastmcp import FastMCP\n"
+        "class BaseMCPServer:\n"
+        "    def __init__(self, name='demo'):\n"
+        "        self.mcp = FastMCP(name)\n",
+        encoding="utf-8",
+    )
+    (pkg / "simple.py").write_text(
+        "from app.mcp_server.base import BaseMCPServer\n"
+        "class SimpleMCPServer(BaseMCPServer):\n"
+        "    def _register_tools(self):\n"
+        "        @self.mcp.tool()\n"
+        "        def add(a: int, b: int) -> int:\n"
+        "            return a + b\n"
+        "        @self.mcp.tool()\n"
+        "        def greet(name: str) -> str:\n"
+        "            return name\n"
+        "        @self.mcp.tool(name='custom_search')\n"
+        "        def _search_impl(q: str) -> str:\n"
+        "            return q\n"
+        "        def plain_helper(x: int) -> int:\n"
+        "            return x\n"
+        "    def _other_method(self):\n"
+        "        pass\n",
+        encoding="utf-8",
+    )
+
+    contract = AgentContract.model_validate(
+        {
+            "agent": "fastmcp-registrar",
+            "real_use_cases": ["add and greet"],
+            "tools": [
+                {"name": "add", "args": ["a", "b"]},
+                {"name": "greet", "args": ["name"]},
+                {"name": "custom_search", "args": ["q"]},
+                {"name": "bogus_tool", "args": []},
+                {"name": "plain_helper", "args": ["x"]},
+                {"name": "wrong_method", "args": ["a", "b"]},
+                {"name": "class_only", "args": ["a", "b"]},
+            ],
+            "tool_entrypoints": [
+                {
+                    "tool": "add",
+                    "mode": "unreachable",
+                    "module": "app.mcp_server.simple",
+                    "callable": "SimpleMCPServer._register_tools",
+                },
+                {
+                    "tool": "greet",
+                    "mode": "unreachable",
+                    "module": "app.mcp_server.simple",
+                    "callable": "SimpleMCPServer._register_tools",
+                },
+                {
+                    "tool": "custom_search",
+                    "mode": "unreachable",
+                    "module": "app.mcp_server.simple",
+                    "callable": "SimpleMCPServer._register_tools",
+                },
+                {
+                    "tool": "bogus_tool",
+                    "mode": "unreachable",
+                    "module": "app.mcp_server.simple",
+                    "callable": "SimpleMCPServer._register_tools",
+                },
+                {
+                    "tool": "plain_helper",
+                    "mode": "unreachable",
+                    "module": "app.mcp_server.simple",
+                    "callable": "SimpleMCPServer._register_tools",
+                },
+                {
+                    "tool": "wrong_method",
+                    "mode": "unreachable",
+                    "module": "app.mcp_server.simple",
+                    "callable": "SimpleMCPServer._other_method",
+                },
+                {
+                    "tool": "class_only",
+                    "mode": "unreachable",
+                    "module": "app.mcp_server.simple",
+                    "callable": "SimpleMCPServer",
+                },
+            ],
+        }
+    )
+
+    report = certify_tool_inventory(
+        contract, tmp_path / "bundle", external_provider=False, source=source
+    )
+    by_tool = {row.tool: row for row in report.tools}
+    for ok_tool in ("add", "greet", "custom_search"):
+        assert by_tool[ok_tool].availability is ToolAvailability.RUNTIME_ONLY
+        assert by_tool[ok_tool].implementation_validated is False
+    for bad_tool in ("bogus_tool", "plain_helper", "wrong_method", "class_only"):
+        assert by_tool[bad_tool].availability is ToolAvailability.REJECTED
+        assert by_tool[bad_tool].reason == "tool has no runnable implementation seam"
+
+    problems = blockers(contract, source_root=str(source))
+    for ok_tool in ("add", "greet", "custom_search"):
+        assert all(not p.startswith(f"{ok_tool}:") for p in problems)
+    for bad_tool in ("bogus_tool", "plain_helper", "wrong_method", "class_only"):
+        assert any(p.startswith(f"{bad_tool}:") for p in problems)

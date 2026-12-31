@@ -1060,3 +1060,163 @@ def test_google_sdk_implied_keys_match_each_package_default_env_var() -> None:
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
     )
+
+
+def test_omega_runtime_framework_and_define_tool_detection() -> None:
+    src = (
+        "import { agent, defineTool } from '@future-agi/omega-runtime';\n"
+        "const getItem = defineTool({ name: 'get_item', description: 'Fetch item' });\n"
+        "const submitDrafts = defineTool('submit_drafts', async () => {});\n"
+        "const getDrafts = defineTool({ name: 'get_drafts' });\n"
+        "const skipItem = defineTool({ name: 'skip_item' });\n"
+        "const recall = defineTool({ name: 'recall' });\n"
+        "export const bot = agent({\n"
+        "  tools: [getItem, submitDrafts, getDrafts, skipItem, recall],\n"
+        "});\n"
+    )
+    parsed = js_scan.scan_js_file(src.encode())
+    assert ("omega", 7) in parsed.builds
+    assert parsed.tools == (
+        "get_drafts",
+        "get_item",
+        "recall",
+        "skip_item",
+        "submit_drafts",
+    )
+    fw_hits = js_scan.scan_js_framework(src.encode())
+    assert ("omega", "builds") in fw_hits
+
+
+def test_omega_runtime_agent_tools_array_and_object_fallback() -> None:
+    arr_src = (
+        "import { agent } from '@future-agi/omega-runtime';\n"
+        "export const bot = agent({ tools: [get_item, submit_drafts] });\n"
+    )
+    obj_src = (
+        "import { createAgent } from '@future-agi/omega-runtime';\n"
+        "export const bot = createAgent({ tools: { get_item, submit_drafts: fn } });\n"
+    )
+    arr_parsed = js_scan.scan_js_file(arr_src.encode())
+    assert ("omega", 2) in arr_parsed.builds
+    assert arr_parsed.fallback_tools == ("get_item", "submit_drafts")
+
+    obj_parsed = js_scan.scan_js_file(obj_src.encode())
+    assert ("omega", 2) in obj_parsed.builds
+    assert obj_parsed.fallback_tools == ("get_item", "submit_drafts")
+
+
+def test_omega_runtime_package_json_framework_detection_and_document_title(
+    tmp_path,
+) -> None:
+    import json
+
+    from fi.alk.harness import framework_detection, scan_document
+
+    agent_dir = tmp_path / "agents" / "social-post"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "social-post-agent",
+                "dependencies": {"@future-agi/omega-runtime": "^1.0.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert framework_detection._js_framework_from_package(agent_dir, tmp_path) == (
+        "other",
+        "omega",
+    )
+
+    sdk_dir = tmp_path / "omega-sdk"
+    sdk_dir.mkdir()
+    (sdk_dir / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "@future-agi/omega-runtime",
+                "dependencies": {"@future-agi/omega-runtime": "^1.0.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert framework_detection._js_framework_from_package(sdk_dir, tmp_path) is None
+    assert scan_document._FRAMEWORK_TITLES["omega"] == "Omega"
+
+
+def test_omega_runtime_object_tools_ignores_spread_entries() -> None:
+    spread_src = (
+        "import { agent } from '@future-agi/omega-runtime';\n"
+        "export const bot = agent({ tools: { ...sharedTools, get_item } });\n"
+    )
+    parsed = js_scan.scan_js_file(spread_src.encode())
+    assert ("omega", 2) in parsed.builds
+    assert parsed.fallback_tools == ("get_item",)
+
+
+def test_omega_runtime_ts_ast_and_end_to_end_walk_and_framework_detection(
+    tmp_path,
+) -> None:
+    import json
+    import time
+
+    from fi.alk.harness import framework_detection, scan_walk, ts_ast
+
+    agent_dir = tmp_path / "agents" / "social-post"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "social-post-agent",
+                "dependencies": {
+                    "@future-agi/omega-runtime": "^1.0.0",
+                    "langchain": "^0.3.0",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    server_src = (
+        "import { agent, defineTool } from '@future-agi/omega-runtime';\n"
+        "import { createAgent } from 'langchain';\n"
+        "const getItem = defineTool({ name: 'get_item' });\n"
+        "const submitDrafts = defineTool('submit_drafts', async () => {});\n"
+        "const getDrafts = defineTool({ name: 'get_drafts' });\n"
+        "const skipItem = defineTool({ name: 'skip_item' });\n"
+        "const recall = defineTool({ name: 'recall' });\n"
+        "export const helper = createAgent({ model: 'gpt-4o' });\n"
+        "export const bot = agent({\n"
+        "  tools: [getItem, submitDrafts, getDrafts, skipItem, recall],\n"
+        "});\n"
+    )
+    (agent_dir / "server.mjs").write_text(server_src, encoding="utf-8")
+
+    # 1. Strict-static TS AST registers other:omega (and parses when tree-sitter is installed)
+    assert any(
+        fw == "other:omega"
+        and "@future-agi/omega-runtime" in pkgs
+        and "agent" in builders
+        and "defineTool" in invokers
+        for fw, pkgs, builders, invokers in ts_ast._TS_FRAMEWORK_BUILDERS
+    )
+    ts_res = ts_ast.analyze_ts_file(server_src.encode(), "agents/social-post/server.mjs")
+    if ts_res.parsed_ok:
+        assert any(fw == "other:omega" for fw, _ in ts_res.builds)
+        folder_fws = ts_ast.scan_ts_folder_frameworks(agent_dir)
+        assert "other:omega" in folder_fws
+
+    # 2. End-to-end walk_repo finds the Omega agent and counts all 5 tools
+    walk = scan_walk.walk_repo(tmp_path, deadline=time.monotonic() + 30.0)
+    entries = {a.entry: a for a in walk.agents}
+    assert "agents/social-post/server.mjs" in entries
+    assert entries["agents/social-post/server.mjs"].tools == 5
+
+    # 3. detect_framework_rich resolves omega superseding langchain
+    rich = framework_detection.detect_framework_rich(agent_dir, repo_root=tmp_path)
+    assert rich["framework"] == "omega" or rich["framework_label"] == "omega"
+    assert rich["legacy"]["name"] == "other"
+    assert rich["legacy"]["label"] == "omega"
+    assert "langchain" in framework_detection._SUPERCEDES["omega"]
+    assert "omega" in framework_detection._SPECIFICITY_ORDER
+    assert framework_detection._FRAMEWORK_PACKAGES["omega"] == (
+        "@future-agi/omega-runtime",
+    )

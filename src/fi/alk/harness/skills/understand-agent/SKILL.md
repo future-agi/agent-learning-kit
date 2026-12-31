@@ -90,7 +90,9 @@ Find, in roughly this order:
    `system_prompt_from` and only its delegated/child agents in `workers`; if all agents are peer
    handoff or crew members with no separate coordinator prompt, put each member in `workers` with
    its own `prompt_from` and avoid repeating those same lines in `system_prompt_from` (or tag each
-   repeated slice with its `worker_id`).
+   repeated slice with its `worker_id`). A node that only routes work between other nodes, with no
+   model, prompt, or tools, is still a worker: include it in `workers` with empty `tools`, no
+   `prompt_from`, and `transitions` naming the downstream nodes it routes to, rather than omitting it.
 
 2. **Argument names and types.** Read the signature. An argument declared as a list is a
    different tool from one declared as a single value, and an environment built on the wrong one
@@ -231,10 +233,15 @@ Find, in roughly this order:
    inherit chat headers). Never invent an origin, add it to a server with no such guard, or weaken
    the guard. Token-based CSRF (cookie plus `X-CSRF-Token`) is not supported; record it in `notes`.
 
-   Inspect the selected chat route's response producers for structured application failures,
-   including errors returned with HTTP 200. Declare `runtime.interface.failure_rule` using the
-   source-defined status field, failure or success values, and error message path. A readable
-   assistant message does not prove successful execution. Do not infer failure from prose alone.
+   Inspect the selected chat route's HTTP 2xx response producers for structured application
+   failures returned inside HTTP 2xx payloads. Declare `runtime.interface.failure_rule` ONLY
+   when the route encodes failures in HTTP 2xx responses AND `status_path` is guaranteed to exist
+   on every healthy HTTP 2xx response (using the source-defined status field, failure or success
+   values, and optional error message path). Do not declare `failure_rule` for HTTP 4xx/5xx error
+   envelopes (such as FastAPI's `{"detail": ...}` body for an `HTTPException`; non-2xx statuses
+   already fail automatically) or for optional error keys omitted from healthy 200 responses; leave
+   `failure_rule` null when healthy 2xx payloads carry no status field. A readable assistant
+   message does not prove successful execution. Do not infer failure from prose alone.
 
    Inspect whether the selected chat route returns pending tool requests for its caller to execute,
    or executes tools internally before replying. For internal execution, inspect the source response
@@ -404,6 +411,34 @@ Find, in roughly this order:
    the process an empty list (`{"agent": []}`): an empty `required_environment` says nothing, and
    the save asks once for an answer.
 
+   **Python callable agents (`kind: "callable"`).** Whenever a Python repository exports an
+   importable chat function, class, or method (for example `def run_agent(message: str) -> str`,
+   `def chat(...)`, `module:Class`, or `Class.respond`) and has no HTTP server, Compose topology,
+   or noninteractive CLI entrypoint, declare `execution: "auto"`, `command: []`, and
+   `interface: {"kind": "callable", "protocol": "fi.alk", "entrypoint": "module:callable"}`
+   (omit `entrypoint` only when the repository defines a unique module-level agent callback or
+   a single-graph `langgraph.json` without `langgraph-cli`). For Hayhooks `BasePipelineWrapper`
+   subclasses, target the class entrypoint (`module:Class`, e.g. `pipeline_wrapper:PipelineWrapper`)
+   rather than pinning `.run_api` or `.run_api_async`, so the callback adapter runs `setup()` and
+   selects a multi-turn `.run_chat_completion` or `.run_chat_completion_async` when fillable
+   (falling back to `.run_api` or `.run_api_async` otherwise). Never declare `kind: "command"` on a
+   Python library module that has no `if __name__ == "__main__":` block or CLI/stdin handling.
+
+   **Gradio 5 and `smolagents.GradioUI` apps.** When a Gradio 5 or `smolagents.GradioUI` app
+   wraps an in-process Python agent, prefer `interface.kind: "callable"` (`execution: "auto"`,
+   `command: []`) pointing at the underlying Python agent callable, method, or factory (for
+   example `agent.run` or a factory function) rather than driving the Gradio UI over HTTP:
+   `GradioUI` relies on chained `gr.State` UI events (`skip_api: true`) that cannot be driven
+   by a single stateless HTTP route. If the launcher script executes `GradioUI(...).launch()`
+   at top level (not guarded by `if __name__ == "__main__":`), import the underlying agent or
+   factory from the module that defines it rather than importing the launcher script. Only for
+   stateless Gradio 5 `gr.Interface`, `gr.ChatInterface`, or `gr.Blocks` HTTP servers with no
+   direct Python callable should you declare `kind: "http"`: never POST to `/` or the removed
+   `/gradio_api/run/predict`; target `path: "/gradio_api/call/<api_name>"` with
+   `request_template: {"data": ["{{new_message_content}}"]}`, `health_path: "/gradio_api/info"`
+   (or `"/"`), and `response_path: "data.0..."` — ALK's HTTP wrapper automatically follows the
+   2-step event-ID SSE stream.
+
    **Noninteractive CLI agents (`kind: "command"`).** When a repository ships a noninteractive
    one-shot CLI (and no HTTP server, exported agent callback, or `langgraph.json`), declare
    `interface: {"kind": "command", "protocol": "fi.alk", "command_input": ...}` and set
@@ -462,7 +497,10 @@ Find, in roughly this order:
 13. **Its data store, and how the connection is chosen.** Which kind it is, and whether the
     connection comes from an environment variable, a config file, or a constructor argument. Say
     so if it is hardcoded: that is the difference between substituting a store cleanly and having
-    to change the agent's code, which is a decision for the person, not for you.
+    to change the agent's code, which is a decision for the person, not for you. When the code
+    reads an environment variable or a file, also record it exactly in `data_store.configuration`
+    as `{source, ref}`, where `ref` is the variable's name or the file's path and nothing else;
+    `configured_by` stays the sentence for people.
 
 14. **The data.** Where it lives, its shape, and its contents. Record the **shape** completely:
     every field of every kind of record, and any values a field is constrained to.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import pwd
 import shutil
@@ -215,6 +216,44 @@ def test_an_entrypoint_that_cannot_isolate_exits_as_infrastructure(
 
 
 # --- the declared-user seams -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("worker", ["authored", "phase", "source_handler"])
+def test_per_user_namespace_identity(worker, per_user, monkeypatch, tmp_path):
+    from fi.alk.harness import isolated_process
+    from fi.alk.harness.world import handler_host
+
+    class LaunchCaptured(Exception):
+        pass
+
+    def capture(command, **kwargs):
+        raise LaunchCaptured(command, kwargs)
+
+    monkeypatch.setattr(handler_host, "_subordinate_id", lambda path: 165536)
+    monkeypatch.setattr(handler_host.subprocess, "Popen", capture)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", lambda *args, **kw: capture(args, **kw))
+    with pytest.raises(LaunchCaptured) as launch:
+        if worker == "authored":
+            handler_host.run_authored("", None, kind="setup", name="setup", mode="namespace")
+        elif worker == "phase":
+            asyncio.run(isolated_process.run_json_worker(
+                "fi.alk.harness.phase_worker", {"world": {"kind": "hosted"}},
+                environ={}, work_directory=tmp_path,
+            ))
+        else:
+            handler_host.run_handler("", "tool", {}, None, mode="namespace", source_root=tmp_path)
+
+    command, kwargs = launch.value.args
+    assert "--no-new-privs" in command
+    if worker == "source_handler":
+        assert kwargs["user"] == kwargs["group"] == "svc-agent"
+        assert kwargs["extra_groups"] == []
+        assert "--map-root-user" in command
+    else:
+        assert "--map-users=0:165536:1" in command
+        assert "--map-groups=0:165536:1" in command
+        assert "--map-root-user" not in command
+        assert not {"user", "group", "extra_groups", "preexec_fn"}.intersection(kwargs)
 
 
 def test_a_declared_user_runs_with_no_groups_and_the_usual_umask(per_user, monkeypatch):
@@ -598,7 +637,7 @@ phases = [
         "    import os\n"
         "    try:\n"
         f"        os.listdir({str(root)!r})\n"
-        "    except PermissionError:\n"
+        "    except (PermissionError, FileNotFoundError):\n"
         "        return world.read_file('project', 'native.txt') == 'from child'\n"
         "    return 'the phase worker opened the workspace itself'\n"
     ), world.read_only()),
@@ -1523,4 +1562,111 @@ def test_per_world_accounts_read_shared_build_trees_and_stay_isolated(per_user):
     finally:
         os.umask(previous_umask)
         shutil.rmtree(run_dir, ignore_errors=True)
+
+
+def test_bug25_runtime_isolation_oserror_preserves_redacted_detail_and_splits_domain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug #25: spawn_source_process preserves redacted OSError detail and splits harness vs customer defects."""
+    import errno
+
+    from fi.alk.harness import runtime_files, user_files
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+    from fi.alk.harness.job import FailureDomain
+
+    build_dir = tmp_path / "build" / "agent"
+    build_dir.mkdir(parents=True)
+    (build_dir / "app.py").write_text("print('hi')\n", encoding="utf-8")
+    world_dir = tmp_path / "worlds" / "w0" / "agent"
+    process = SourceProcess(
+        name="agent",
+        user=ProcessUser.SVC_AGENT,
+        run_command=["python", "app.py"],
+        working_directory=".",
+    )
+    port_plan = pr.PortPlan(
+        ordinals={},
+        job_shared=frozenset(),
+        fixed_ports={},
+        effective_instances=1,
+        degraded_reason=None,
+    )
+
+    # 1. Harness/filesystem PermissionError -> spawn_failed + INFRASTRUCTURE + redacted detail.
+    def _fail_perm(*_a, **_kw):
+        raise PermissionError(
+            errno.EACCES,
+            "Permission denied (https://user:hunter2@host.example/repo)",
+            str(world_dir / "runtime"),
+        )
+
+    monkeypatch.setattr(user_files, "copy_tree", _fail_perm)
+    with pytest.raises(pr.ProcessRuntimeError) as perm_err:
+        pr.spawn_source_process(
+            process,
+            build_dir=build_dir,
+            world_dir=world_dir,
+            port_plan=port_plan,
+            world_index=0,
+            configuration_addresses={},
+            secret_values={},
+            secret_purposes={},
+            user_resolver=lambda _n: None,
+            require_declared_user=False,
+        )
+    assert perm_err.value.code == "spawn_failed"
+    assert perm_err.value.domain is FailureDomain.INFRASTRUCTURE
+    assert any(
+        d.code == "runtime_spawn_infrastructure_failed"
+        for d in perm_err.value.diagnostics
+    )
+    assert "PermissionError" in str(perm_err.value)
+    assert "hunter2" not in str(perm_err.value)
+
+    # 2. Customer build-tree non-regular file (FIFO/socket) -> spawn_failed + AGENT.
+    def _fail_fifo(*_a, **_kw):
+        raise OSError(errno.EPERM, "not a folder, file or link", "bad.fifo")
+
+    monkeypatch.setattr(user_files, "copy_tree", _fail_fifo)
+    with pytest.raises(pr.ProcessRuntimeError) as fifo_err:
+        pr.spawn_source_process(
+            process,
+            build_dir=build_dir,
+            world_dir=world_dir,
+            port_plan=port_plan,
+            world_index=0,
+            configuration_addresses={},
+            secret_values={},
+            secret_purposes={},
+            user_resolver=lambda _n: None,
+            require_declared_user=False,
+        )
+    assert fifo_err.value.code == "spawn_failed"
+    assert fifo_err.value.domain is None
+    assert fifo_err.value.diagnostics == ()
+    assert "not a folder, file or link" in str(fifo_err.value)
+
+    # 3. Harness OSError in prepare_runtime_environment -> spawn_failed + INFRASTRUCTURE.
+    monkeypatch.undo()
+    monkeypatch.setattr(
+        runtime_files,
+        "prepare_runtime_environment",
+        lambda _dir: (_ for _ in ()).throw(OSError(errno.ENOSPC, "No space left on device")),
+    )
+    with pytest.raises(pr.ProcessRuntimeError) as cache_err:
+        pr.spawn_source_process(
+            process,
+            build_dir=build_dir,
+            world_dir=world_dir,
+            port_plan=port_plan,
+            world_index=0,
+            configuration_addresses={},
+            secret_values={},
+            secret_purposes={},
+            user_resolver=lambda _n: None,
+            require_declared_user=False,
+        )
+    assert cache_err.value.code == "spawn_failed"
+    assert cache_err.value.domain is FailureDomain.INFRASTRUCTURE
+    assert "No space left on device" in str(cache_err.value)
 

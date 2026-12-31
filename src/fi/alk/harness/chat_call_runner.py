@@ -22,6 +22,7 @@ from fi.simulate.agent.wrappers.http import HTTPAgentWrapper, HTTPCallFailure
 
 from .actor_dispatch import PreRunWriteFailed
 from .actors import as_played
+from .diagnostic_adapters.postgres import is_agent_db_error_result
 from .egress_failure import (
     EGRESS_BLOCKED,
     analyze_blocked_egress,
@@ -33,7 +34,7 @@ from .egress_failure import (
     runtime_endpoint_hosts,
     runtime_proxy_blocked_hosts,
 )
-from .job import HarnessStage, job_actors_switch
+from .job import HarnessStage, actors_on, job_actors_switch
 from .call_runner import (
     ArtifactUploader,
     CallRunnerContext,
@@ -46,6 +47,7 @@ from .call_runner import (
     collect_seam_calls,
     contract_worker_names,
     declared_worker_ids,
+    door_unreached_notices,
     no_call_is_a_result,
 )
 from .contract import AgentContract
@@ -63,6 +65,7 @@ from .outbound import ArtifactKind, format_rfc3339_millis
 from .process_runtime import AgentProcess, EnvironmentRuntime
 from .run.conversation import ChatActors, TargetConversationEnded, Transcript, converse
 from .scenario import Scenario as ConversationScenario
+from .scenario_clock import record_date_shift
 from .source_folder import contract_folder
 from .usage import (
     UsageDenied,
@@ -803,6 +806,9 @@ def tool_world(
             random.Random(0),
             http_endpoints(runtime),
             observations=contract.runtime.observations if contract.runtime else {},
+            observation_state=(
+                contract.runtime.observation_state if contract.runtime else None
+            ),
         )
     endpoint = runtime.endpoints.get("world_db")
     if endpoint is None or endpoint.protocol != "postgres":
@@ -1041,6 +1047,12 @@ def _record_completed_tool_call(
             at=time.time(),
             runtime_ids={"call_id": call_id} if call_id else {},
             source=evidence.AGENT,
+            db_error=is_agent_db_error_result(
+                result,
+                is_error=not ok,
+                error_text=error,
+                refused=refused,
+            ),
         )
     )
 
@@ -1486,6 +1498,16 @@ async def _drive_conversation(
 class HostedChatCallRunner:
     """Drive a repository chat ingress inside its leased world."""
 
+    sends_fixture = False
+
+    @property
+    def sends_starts_with(self) -> bool:
+        return actors_on(job_actors_switch(self._context.job))
+
+    @property
+    def replays_pre_run(self) -> bool:
+        return actors_on(job_actors_switch(self._context.job))
+
     def __init__(self, adapter: ArtifactUploader, context: CallRunnerContext) -> None:
         from .call_runner import TrialRecords, is_site_bundle, sealed_seed
 
@@ -1524,6 +1546,11 @@ class HostedChatCallRunner:
     ) -> None:
         """Whether the trial started from the seed, as the process that ran its setup read it first."""
         self._records.started(id(runtime), state)
+
+    def shift_dates(self, keys: Sequence[str], anchor: Any, days: int) -> None:
+        """The scheduler moved these trials' dates `days` (keys are execution keys): the
+        document read for the trial's call is moved to match."""
+        record_date_shift(self._context.job.metadata, keys, anchor, days)
 
     async def run(
         self,
@@ -1571,6 +1598,7 @@ class HostedChatCallRunner:
             _scenario_document(self._context.bundle_dir, source_key),
             getattr(self._context.job, "metadata", None),
             source_key,
+            scenario.scenario_key,
         )
         runtime_meta = getattr(runtime, "metadata", None) or {}
         bench_world_runtime = str(runtime_meta.get("world_runtime") or "")
@@ -1979,12 +2007,20 @@ class HostedChatCallRunner:
                 if isinstance(exc, HTTPCallFailure)
                 else None
             )
+            from .process_diagnostics import filter_harness_diagnostic_redactions
+
+            filtered_target_secrets = (
+                filter_harness_diagnostic_redactions(
+                    self._context.target_provider_secret_values, target_only=True
+                )
+                or {}
+            )
             wrapped = CallAborted(
                 f"chat_target_failed: {type(exc).__name__}: "
                 + sanitize_diagnostic(
                     str(exc),
                     {
-                        **self._context.target_provider_secret_values,
+                        **filtered_target_secrets,
                         **getattr(runtime, "_local_auth_values", {}),
                     },
                 ),
@@ -2046,7 +2082,9 @@ class HostedChatCallRunner:
                     runtime,
                     self._context.evidence_seam,
                     transcript.calls,
-                    worker_names=contract_worker_names(self._context.bundle_dir),
+                    worker_names=contract_worker_names(
+                        self._context.bundle_dir, include_unlabelled=True
+                    ),
                     strict=True,
                     **(
                         {"call_execution_id": call_execution_id}
@@ -2128,7 +2166,12 @@ class HostedChatCallRunner:
             world_record = dict(NOT_RECORDED)
         unenforced: list[dict[str, str]] = []
         stopped_notices: list[dict[str, Any]] = []
+        door_unreached: list[dict[str, Any]] = []
         if proxied:
+            # Read before read_worker_stops seals _alk_trial_faults (which bumps xmin).
+            door_unreached = await asyncio.to_thread(
+                door_unreached_notices, runtime, transcript.calls
+            )
             # Off the loop: the seal may wait on a worker's stop under way, and other calls share this loop.
             stops = await asyncio.to_thread(read_worker_stops, runtime, trial_started)
             stopped = [
@@ -2283,7 +2326,7 @@ class HostedChatCallRunner:
         )
         # Whether the environment's browser was started, and used. Said, not graded: a task may need no browsing, so
         # an unused browser does not change the trial's reading, only what it reports.
-        said += browser_notices(runtime)
+        said += browser_notices(runtime) + door_unreached
         if mcp_driver_kind is not None:
             mcp_notice: dict[str, Any] = {
                 "code": "mcp_driver",

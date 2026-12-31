@@ -233,10 +233,17 @@ def test_a_published_version_is_compared_by_its_environments_only():
     assert 'echo "manifest=$(jq -c . "$list")"' in script
 
 
-def test_a_manual_run_never_creates_the_ready_environments_release():
+def test_a_manual_run_creates_the_ready_environments_release_only_after_the_pypi_upload():
+    # A release push whose sealing never finished (cancelled, timed out) is finished by a manual
+    # run on main, but only for a version already on PyPI; any other manual run fails.
     script = _publish_script()
-    branches = script.index('elif [[ "$GITHUB_EVENT_NAME" != push ]]; then')
-    assert branches < script.index("gh release create")
+    branches = script.index(
+        'elif [[ "$GITHUB_EVENT_NAME" != push ]] && ! curl -fsS --max-time 30'
+    )
+    pypi = script.index('"https://pypi.org/pypi/${PYPI_PROJECT}/${VERSION}/json" >/dev/null; then')
+    refused = script.index("is not on PyPI", pypi)
+    assert branches < pypi < refused < script.index("exit 1", refused)
+    assert script.index("exit 1", refused) < script.index("gh release create")
     assert script.count("gh release create") == 1
 
 

@@ -36,7 +36,7 @@ from ..providers.secret_shapes import credential_in
 from .catalogue import Catalogue, SubGoal
 from .json_file import write_json_atomic
 from .python_source import KIT_PYTHON
-from .scenario import Scenario
+from .scenario import AUTHORING_ONLY_WORLD_ATTRS, Scenario
 from .world.handler_child import evaluate_authored
 from .world.runtime import GeneratedWorld
 
@@ -82,6 +82,21 @@ class Outcome:
     broken: bool = False
 
 
+class _ReadyWorldProxy:
+    """Hide authoring-only world attributes during in-process ready(world) checks."""
+
+    def __init__(self, world: Any) -> None:
+        self._world = world
+
+    def __getattr__(self, name: str) -> Any:
+        if name in AUTHORING_ONLY_WORLD_ATTRS:
+            raise AttributeError(
+                f"ready(world) cannot access authoring-only attribute {name!r}; "
+                "it does not exist on runtime ReadOnlyWorld"
+            )
+        return getattr(self._world, name)
+
+
 def _run(source: str, name: str, entry: str, *args: Any) -> Outcome:
     """Execute one function out of a scenario's own code.
 
@@ -90,14 +105,13 @@ def _run(source: str, name: str, entry: str, *args: Any) -> Outcome:
     wrong place.
     """
     world = args[0] if args else None
-    result = None
-    if getattr(world, "isolated", False):
-        from .world.handler_host import isolation_mode, run_authored
+    from .world.handler_host import authored_execution_mode, run_authored
 
-        if mode := isolation_mode():
-            result = run_authored(source, world, kind=entry, name=name, mode=mode)
-    if result is None:
-        result = evaluate_authored(source, world, kind=entry, name=name)
+    if mode := authored_execution_mode(world):
+        result = run_authored(source, world, kind=entry, name=name, mode=mode)
+    else:
+        target = _ReadyWorldProxy(world) if entry == "ready" and world is not None else world
+        result = evaluate_authored(source, target, kind=entry, name=name)
     return Outcome(result.ok, result.said, result.broken)
 
 
@@ -124,6 +138,8 @@ def folder_for(destination: Path, name: str) -> Path:
 def document_for(scenario: Scenario) -> dict:
     """One scenario as JSON: everything about it except the code, which lives in its own files."""
     body = scenario.model_dump()
+    if scenario.limits is not None:
+        body["limits"] = scenario.limits.model_dump(exclude_unset=True)
     body.pop("setup_code", None)
     body.pop("ready_code", None)
     # Written only when set, so a suite saved before must_pass existed reads as unchanged.
@@ -140,6 +156,10 @@ def document_for(scenario: Scenario) -> dict:
         body.pop("restored_from", None)
     if body.get("surface_task") is None:
         body.pop("surface_task", None)
+    elif isinstance(body.get("surface_task"), dict) and not body["surface_task"].get(
+        "expects_no_mutation"
+    ):
+        body["surface_task"].pop("expects_no_mutation", None)
     return body
 
 
@@ -384,8 +404,13 @@ def write_folder(scenario: Scenario, catalogue: Catalogue, destination: Path) ->
             continue
         (root / "checks" / f"{name}.py").write_text(check_file(sub_goal), encoding="utf-8")
 
-    # Drop checks for sub-goals a rewrite removed.
-    wanted = {f"{name}.py" for name in scenario.sub_goals}
+    # Drop checks for sub-goals a rewrite removed or turned judged, while preserving
+    # existing check files whose sub-goal is absent from the provided catalogue.
+    wanted = {
+        f"{name}.py"
+        for name in scenario.sub_goals
+        if (sub_goal := catalogue.named(name)) is None or sub_goal.deterministic()
+    }
     for stale in (root / "checks").glob("*.py"):
         if stale.name not in wanted:
             stale.unlink()
@@ -458,8 +483,8 @@ def write_index(scenarios: list[Scenario], destination: Path) -> Path:
     return path
 
 
-def read_all(destination: Path) -> list[Scenario]:
-    """Every scenario on disk, read from the folders."""
+def read_all(destination: Path, *, unreadable: list[str] | None = None) -> list[Scenario]:
+    """Read the suite and optionally collect the folder names that could not be loaded."""
     root = Path(destination) / SCENARIOS
     if not root.exists():
         return []
@@ -470,11 +495,11 @@ def read_all(destination: Path) -> list[Scenario]:
         try:
             scenario = read_folder(destination, folder.name)
         except Exception:
-            # A folder we cannot read is skipped rather than crashing the stage: the rest of the
-            # suite is still usable, and the gap shows up as a missing scenario.
-            continue
+            scenario = None
         if scenario is not None:
             found.append(scenario)
+        elif unreadable is not None:
+            unreadable.append(folder.name)
     return found
 
 

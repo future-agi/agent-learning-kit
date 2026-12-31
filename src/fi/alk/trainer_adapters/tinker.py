@@ -32,17 +32,22 @@ except ImportError as exc:  # pragma: no cover - exercised only without the extr
     ) from exc
 
 from .. import trainer_async as sdk
+from ..media import Media
+from ..trainer import CORPUS_SYSTEM_PROMPT, Observation, TrainerError
 from ._core import (
     DEFAULT_MAX_CONCURRENT_SESSIONS,
     Dropped,
     RewardFn,
     SessionGate,
-    act,
     classify,
     clean_speech_text,
     label,
     neutral_rewards,
+    parse_arguments,
     speech_tool_from_listing,
+)
+from ._core import (
+    observation as format_tool_observation,
 )
 
 logger = logging.getLogger(__name__)
@@ -50,6 +55,78 @@ logger = logging.getLogger(__name__)
 _UNAVAILABLE = "The environment could not be opened for this task."
 # Why a sample the cookbook ended on its own (max tokens, parse error, context overflow) carries no label.
 ENDED_BY_TRAINER = "ended_by_trainer"
+
+
+def _check_tinker_renderer_media(renderer: Any, media: Sequence[Media]) -> None:
+    """Enforce Tinker renderer multimodal capability rules (plan_track_c.md §4.5)."""
+    if not media:
+        return
+    has_image = any(m.kind == "image" for m in media)
+    has_audio = any(m.kind == "audio" for m in media)
+    if has_image and getattr(renderer, "_has_image_processor", None) is False:
+        raise TrainerError(
+            f"Tinker renderer {type(renderer).__name__!r} has _has_image_processor=False "
+            "and cannot handle image observations"
+        )
+    if has_audio:
+        r_name = str(
+            getattr(renderer, "name", None)
+            or getattr(renderer, "renderer_name", None)
+            or type(renderer).__name__
+        ).lower()
+        if "tml_v0" not in r_name and not getattr(renderer, "supports_audio", False):
+            raise TrainerError(
+                f"Tinker audio episodes require the 'tml_v0' renderer, got {r_name!r}"
+            )
+
+
+def _media_parts_for_tinker(obs: Observation) -> str | list[Any]:
+    """Convert an ``Observation`` into Tinker message content (str when text-only, else typed parts)."""
+    if not obs.media:
+        return obs.text
+    try:
+        from tinker_cookbook.renderers import AudioPart, ImagePart, TextPart  # type: ignore[import-not-found]
+    except Exception:  # noqa: BLE001
+        TextPart = ImagePart = AudioPart = None
+
+    parts: list[Any] = []
+    for part in obs.parts:
+        if isinstance(part, str):
+            if part:
+                parts.append(
+                    TextPart(type="text", text=part)
+                    if TextPart is not None
+                    else {"type": "text", "text": part}
+                )
+        elif isinstance(part, Media):
+            if part.kind == "image":
+                img = part.image()
+                parts.append(
+                    ImagePart(type="image", image=img)
+                    if ImagePart is not None
+                    else {"type": "image", "image": img}
+                )
+            elif part.kind == "audio":
+                parts.append(
+                    AudioPart(type="audio", audio=part.data)
+                    if AudioPart is not None
+                    else {"type": "audio", "audio": part.data, "mime_type": part.mime_type}
+                )
+    return parts
+
+
+async def _act_with_media(
+    episode: Any, name: str, arguments: Any
+) -> tuple[str, bool, tuple[Media, ...]]:
+    parsed = parse_arguments(arguments)
+    if isinstance(parsed, str):
+        return f"error: {parsed}", False, ()
+    result = await episode._call(name, parsed)
+    return (
+        format_tool_observation(result),
+        result.finished,
+        tuple(getattr(result, "media", ()) or ()),
+    )
 
 
 class FutureAgiMessageEnv(MessageEnv):
@@ -83,6 +160,8 @@ class FutureAgiMessageEnv(MessageEnv):
         self._stack: AsyncExitStack | None = None
         self._episode: Any = None
         self._speech_tool: str | None = None
+        self._terminal_arg: str | None = None
+        self._pending_answer: str | None = None
         self._turns = 0
 
     async def _lost(self, error: BaseException) -> None:
@@ -117,10 +196,20 @@ class FutureAgiMessageEnv(MessageEnv):
                 sdk.async_episode(self.environment, **self.opening, **self.sdk_options)
             )
             self._stack = stack
-            prompt = await self._episode.prompt()
+            obs = (
+                await self._episode.observation()
+                if hasattr(self._episode, "observation")
+                else Observation(parts=(await self._episode.prompt(),))
+            )
+            _check_tinker_renderer_media(self.renderer, obs.media)
             listing = await self._episode._listing()
             speech_listing = await self._episode._listing(format="openai")
             self._speech_tool = speech_tool_from_listing(speech_listing)
+            self._terminal_arg = (
+                await self._episode.terminal_arg()
+                if hasattr(self._episode, "terminal_arg")
+                else None
+            )
             specs = [
                 {
                     "name": t["name"],
@@ -130,18 +219,24 @@ class FutureAgiMessageEnv(MessageEnv):
                 }
                 for t in list(listing.get("tools") or [])
             ]
-            system_prompt = (
-                f"This is a conversational environment. Always call the `{self._speech_tool}` "
-                "tool to speak to the user instead of replying in plain text."
-                if self._speech_tool
-                else ""
-            )
+            if self._speech_tool:
+                system_prompt = (
+                    f"This is a conversational environment. Always call the `{self._speech_tool}` "
+                    "tool to speak to the user instead of replying in plain text."
+                )
+            elif self._terminal_arg:
+                system_prompt = CORPUS_SYSTEM_PROMPT
+            else:
+                system_prompt = ""
             prefix = list(
                 self.renderer.create_conversation_prefix_with_tools(
                     specs, system_prompt=system_prompt
                 )
             )
-            self.history = [*prefix, {"role": "user", "content": prompt}]
+            self.history = [
+                *prefix,
+                {"role": "user", "content": _media_parts_for_tinker(obs)},
+            ]
         except Exception as error:
             if self._stack is None:
                 await stack.aclose()
@@ -152,7 +247,12 @@ class FutureAgiMessageEnv(MessageEnv):
     async def _end(self) -> MessageStepResult:
         try:
             if self._episode is not None and self.dropped is None:
-                self.label = label(await self._episode.finish(), self.reward_fn)
+                finish_res = (
+                    await self._episode.finish(answer=self._pending_answer)
+                    if (self._pending_answer is not None or self._terminal_arg is not None)
+                    else await self._episode.finish()
+                )
+                self.label = label(finish_res, self.reward_fn)
                 if self.label is not None:
                     self.gate.record_success()
         except Exception as error:
@@ -177,20 +277,30 @@ class FutureAgiMessageEnv(MessageEnv):
         if not calls:
             raw_content = str(message.get("content") or "")
             content = clean_speech_text(raw_content)
-            if not self._speech_tool or not content:
-                if self._speech_tool and raw_content.strip() and not content:
+            if not self._speech_tool:
+                if self._terminal_arg:
+                    self._pending_answer = content
+                return await self._end()
+            if not content:
+                if raw_content.strip():
                     logger.info(
                         "ending episode: plain-text turn contained only reasoning/tool markup"
                     )
                 return await self._end()
             try:
-                text, ended = await act(
+                text, ended, t_media = await _act_with_media(
                     self._episode, self._speech_tool, {"message": content}
                 )
+                _check_tinker_renderer_media(self.renderer, t_media)
             except Exception as error:
                 await self._lost(error)
                 return await self._end()
-            self.history.append({"role": "user", "content": text})
+            user_content = (
+                _media_parts_for_tinker(Observation(parts=(text, *t_media)))
+                if t_media
+                else text
+            )
+            self.history.append({"role": "user", "content": user_content})
             if ended or self._turns >= self.max_turns:
                 return await self._end()
             return MessageStepResult(
@@ -199,16 +309,22 @@ class FutureAgiMessageEnv(MessageEnv):
         ended = False
         for call in calls:
             try:
-                text, ended = await act(
+                text, ended, t_media = await _act_with_media(
                     self._episode, call.function.name, call.function.arguments
                 )
+                _check_tinker_renderer_media(self.renderer, t_media)
             except Exception as error:
                 await self._lost(error)
                 return await self._end()
+            tool_content = (
+                _media_parts_for_tinker(Observation(parts=(text, *t_media)))
+                if t_media
+                else text
+            )
             self.history.append(
                 {
                     "role": "tool",
-                    "content": text,
+                    "content": tool_content,
                     "tool_call_id": call.id or "",
                     "name": call.function.name,
                 }
@@ -295,12 +411,40 @@ async def group_builders(
     *,
     split: str = "train",
     group_size: int = 8,
+    task_indices: Sequence[int] | None = None,
     **options: Any,
 ) -> list[FutureAgiEnvGroupBuilder]:
-    """One group per task in the split."""
+    """One group per task in the split (or per explicit index for lazy 12M-scale corpora).
+
+    Weighted reward::
+
+        from fi.alk.trainer import WEIGHTED_REWARD_V1
+        from fi.alk.trainer_adapters import weighted_reward
+
+        builders = await group_builders(
+            "retail@retail_base", renderer, reward_fn=weighted_reward, weighted_reward=WEIGHTED_REWARD_V1
+        )
+    """
     sdk_options = {
-        k: options.pop(k) for k in ("base_url", "api_key", "secret_key") if k in options
+        k: options.pop(k)
+        for k in ("base_url", "api_key", "secret_key", "transport")
+        if k in options
     }
+    episode_options = dict(sdk_options)
+    if "weighted_reward" in options:
+        episode_options["weighted_reward"] = options.pop("weighted_reward")
+    if task_indices is not None:
+        return [
+            FutureAgiEnvGroupBuilder(
+                environment,
+                renderer,
+                {"split": split, "index": int(idx)},
+                group_size=group_size,
+                sdk_options=episode_options,
+                **options,
+            )
+            for idx in task_indices
+        ]
     handles = await sdk.async_tasks(environment, split=split, **sdk_options)
     return [
         FutureAgiEnvGroupBuilder(
@@ -308,7 +452,7 @@ async def group_builders(
             renderer,
             {"task": h},
             group_size=group_size,
-            sdk_options=sdk_options,
+            sdk_options=episode_options,
             **options,
         )
         for h in handles

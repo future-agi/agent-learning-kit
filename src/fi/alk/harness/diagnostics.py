@@ -10,10 +10,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Iterable
+from urllib.parse import parse_qs, urlencode
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -21,6 +23,8 @@ from .job import FailureDomain, HarnessStage
 from .outbound import redact_outbound_text
 
 HARNESS_DIAGNOSTIC_SCHEMA_VERSION = "futureagi.harness-diagnostic.v1"
+FAILURE_RULE_STATUS_PATH_EVIDENCE_REF = "contract://runtime.interface.failure_rule.status_path"
+_UNFILLABLE_CALLABLE_REF_PREFIX = "unfillable-callable:"
 
 # Closed patterns indicating local provider selection / missing local credentials (not an upstream outage).
 PROVIDER_UNCONFIGURED = re.compile(
@@ -31,6 +35,112 @@ PROVIDER_CREDENTIALS_MISSING = re.compile(
     r"Unable to locate credentials|NoCredentialsError",
     re.IGNORECASE,
 )
+
+# Proxy error wording that indicates an external upstream failed through ALK's loopback egress proxy.
+_PROXY_ERROR_RE = re.compile(
+    r"(?:"
+    r"proxyerror"
+    r"|proxyconnect"
+    r"|clienthttpproxyerror"
+    r"|clientproxyconnectionerror"
+    r"|tunnel\s+connection\s+failed"
+    r"|cannot\s+connect\s+to\s+proxy"
+    r"|from\s+proxy"
+    r"|proxy\s+error"
+    r"|http_proxy"
+    r"|https_proxy"
+    r")",
+    re.IGNORECASE,
+)
+
+_LOOPBACK_HOST_CORE = (
+    r"(?:localhost"
+    r"|127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)"
+    r"|0\.0\.0\.0"
+    r"|host\.docker\.internal"
+    r"|\[::1\]"
+    r"|(?<![0-9a-f:])::1(?!:[0-9a-f]*[a-f])"
+    r")"
+)
+_LOOPBACK_TARGET_PATTERN = (
+    r"(?P<scheme>https?://)?"
+    r"(?<![a-z0-9_.-])"
+    + _LOOPBACK_HOST_CORE
+    + r"(?:"
+    r":(?P<colon_port>\d{1,5})(?=$|[/\s'\"\],)>?&#])"
+    r"|['\"]?\s*,\s*port\s+(?P<pg_port>\d{1,5})\b"
+    r"|['\"]?\s*,\s*(?P<tuple_port>\d{1,5})\s*\)"
+    r"|(?=$|[/\s'\"\],)>?&#])"
+    r")"
+)
+_LOCAL_CONN_ERROR_CORE = (
+    r"(?:"
+    r"failed\s+to\s+connect"
+    r"|unable\s+to\s+connect"
+    r"|cannot\s+connect"
+    r"|could\s+not\s+connect"
+    r"|error\s+connecting"
+    r"|connection\s+refused"
+    r"|connection\s+reset"
+    r"|connecterror"
+    r"|connectionerror"
+    r"|econnrefused"
+    r"|econnreset"
+    r"|all\s+connection\s+attempts\s+failed"
+    r"|connect\s+call\s+failed"
+    r")"
+)
+_LOCAL_COMPANION_CONN_RE = (
+    re.compile(
+        _LOCAL_CONN_ERROR_CORE + r"[^\n]{0,120}?" + _LOOPBACK_TARGET_PATTERN,
+        re.IGNORECASE,
+    ),
+    re.compile(
+        _LOOPBACK_TARGET_PATTERN + r"[^\n]{0,80}?" + _LOCAL_CONN_ERROR_CORE,
+        re.IGNORECASE,
+    ),
+)
+
+
+def _extracted_loopback_port(match: re.Match[str]) -> int | None:
+    raw = (
+        match.group("colon_port")
+        or match.group("pg_port")
+        or match.group("tuple_port")
+    )
+    if raw is not None:
+        port = int(raw)
+        return port if 0 < port <= 65535 else None
+    scheme = (match.group("scheme") or "").casefold()
+    if scheme == "http://":
+        return 80
+    if scheme == "https://":
+        return 443
+    return None
+
+
+def is_local_companion_connection_error(
+    text: str, *, excluded_ports: Iterable[int] = ()
+) -> bool:
+    """Return True when ``text`` reports a connection failure to an unmanaged loopback companion.
+
+    Excludes proxy failure wording and any loopback port owned by the harness (egress proxy,
+    provisioned database/broker, world door, mock API, or the agent itself) so real external
+    outages and harness service races remain retryable ``external_service_unavailable``.
+    """
+    if not text or _PROXY_ERROR_RE.search(text):
+        return False
+    excluded = frozenset(port for port in excluded_ports if isinstance(port, int) and port > 0)
+    for pattern in _LOCAL_COMPANION_CONN_RE:
+        for match in pattern.finditer(text):
+            port = _extracted_loopback_port(match)
+            if port is not None:
+                if port in excluded:
+                    continue
+                return True
+            if not excluded:
+                return True
+    return False
 
 
 class RepairOwner(str, Enum):
@@ -65,6 +175,42 @@ class DiagnosticLocation(BaseModel):
         ):
             raise ValueError("diagnostic_source_path_must_be_relative")
         return self
+
+
+@dataclass(frozen=True)
+class UnfillableCallable:
+    """A callable the callback adapter reported it cannot call, and the entrypoint that owns it."""
+
+    entrypoint: str
+    name: str
+    missing: tuple[str, ...] = ()
+
+    def __str__(self) -> str:
+        needs = f" needs {', '.join(self.missing)}" if self.missing else ""
+        return f"{self.name} of {self.entrypoint or 'the callable'}{needs}"
+
+    def evidence_ref(self) -> str:
+        return _UNFILLABLE_CALLABLE_REF_PREFIX + urlencode(
+            {
+                "entrypoint": self.entrypoint,
+                "callable": self.name,
+                "missing": self.missing,
+            },
+            doseq=True,
+        )
+
+    @classmethod
+    def from_evidence_ref(cls, reference: str) -> "UnfillableCallable | None":
+        if not reference.startswith(_UNFILLABLE_CALLABLE_REF_PREFIX):
+            return None
+        fields = parse_qs(reference.removeprefix(_UNFILLABLE_CALLABLE_REF_PREFIX))
+        if "callable" not in fields:
+            return None
+        return cls(
+            entrypoint=fields.get("entrypoint", [""])[0],
+            name=fields["callable"][0],
+            missing=tuple(fields.get("missing", ())),
+        )
 
 
 class DiagnosticPolicy(BaseModel):
@@ -108,6 +254,16 @@ _POLICIES = MappingProxyType(
         "host_engine_binary_missing": DiagnosticPolicy(
             domain=FailureDomain.INFRASTRUCTURE,
             owner=RepairOwner.INFRASTRUCTURE,
+        ),
+        "source_invariant_review_empty": DiagnosticPolicy(
+            domain=FailureDomain.INFRASTRUCTURE,
+            owner=RepairOwner.INFRASTRUCTURE,
+            retryable=False,
+        ),
+        "runtime_spawn_infrastructure_failed": DiagnosticPolicy(
+            domain=FailureDomain.INFRASTRUCTURE,
+            owner=RepairOwner.INFRASTRUCTURE,
+            retryable=True,
         ),
         "schema_type_mismatch": DiagnosticPolicy(
             domain=FailureDomain.ENVIRONMENT,
@@ -210,6 +366,12 @@ _POLICIES = MappingProxyType(
             owner=RepairOwner.AUTHORING,
             repair_strategy="inspect_repository_and_declare_storage",
         ),
+        # The agent's own call failed on a role the world database never created.
+        "agent_postgres_role_missing": DiagnosticPolicy(
+            domain=FailureDomain.ENVIRONMENT,
+            owner=RepairOwner.AUTHORING,
+            repair_strategy="declare_role_seed_file",
+        ),
         "chat_ingress_configuration_invalid": DiagnosticPolicy(
             domain=FailureDomain.ENVIRONMENT,
             owner=RepairOwner.AUTHORING,
@@ -221,11 +383,21 @@ _POLICIES = MappingProxyType(
             retryable=True,
             repair_strategy="retry_chat_ingress_request",
         ),
+        "local_companion_service_unavailable": DiagnosticPolicy(
+            domain=FailureDomain.INFRASTRUCTURE,
+            owner=RepairOwner.INFRASTRUCTURE,
+            retryable=True,
+            repair_strategy="retry_or_repair_local_companion_service",
+        ),
         "chat_ingress_failed": DiagnosticPolicy(
             domain=FailureDomain.AGENT,
             owner=RepairOwner.SOURCE,
         ),
         "chat_tool_evidence_unverified": DiagnosticPolicy(
+            domain=FailureDomain.AGENT,
+            owner=RepairOwner.SOURCE,
+        ),
+        "python_version_unsupported": DiagnosticPolicy(
             domain=FailureDomain.AGENT,
             owner=RepairOwner.SOURCE,
         ),
@@ -297,6 +469,10 @@ _POLICIES = MappingProxyType(
             domain=FailureDomain.ENVIRONMENT,
             owner=RepairOwner.UNSUPPORTED,
         ),
+        "invalid_source_construct": DiagnosticPolicy(
+            domain=FailureDomain.AGENT,
+            owner=RepairOwner.SOURCE,
+        ),
         "unsupported_chat_ingress": DiagnosticPolicy(
             domain=FailureDomain.AGENT,
             owner=RepairOwner.UNSUPPORTED,
@@ -307,9 +483,53 @@ _POLICIES = MappingProxyType(
             owner=RepairOwner.UNSUPPORTED,
             retryable=False,
         ),
+        # A world whose data the agent holds in its own state has code-checked scenarios no hosted
+        # run can grade yet. Nothing about the scenarios or the world data is wrong, so no repair applies.
+        "adopted_state_not_hosted": DiagnosticPolicy(
+            domain=FailureDomain.ENVIRONMENT,
+            owner=RepairOwner.UNSUPPORTED,
+        ),
+        "adopted_state_check_unsupported": DiagnosticPolicy(
+            domain=FailureDomain.ENVIRONMENT,
+            owner=RepairOwner.UNSUPPORTED,
+        ),
+        "adopted_state_invalid": DiagnosticPolicy(
+            domain=FailureDomain.ENVIRONMENT,
+            owner=RepairOwner.UNSUPPORTED,
+        ),
+        # Scenario code wrote a collection carried from the agent's own state, which a hosted world holds read-only.
+        "adopted_state_write_unsupported": DiagnosticPolicy(
+            domain=FailureDomain.ENVIRONMENT,
+            owner=RepairOwner.UNSUPPORTED,
+        ),
         "source_data_invariant_violated": DiagnosticPolicy(
             domain=FailureDomain.ENVIRONMENT,
             owner=RepairOwner.AUTHORING,
+        ),
+        "cua_endpoint_auth_failed": DiagnosticPolicy(
+            domain=FailureDomain.AGENT,
+            owner=RepairOwner.AGENT,
+            retryable=False,
+        ),
+        "cua_endpoint_timeout": DiagnosticPolicy(
+            domain=FailureDomain.AGENT,
+            owner=RepairOwner.AGENT,
+            retryable=False,
+        ),
+        "cua_endpoint_protocol_error": DiagnosticPolicy(
+            domain=FailureDomain.AGENT,
+            owner=RepairOwner.AGENT,
+            retryable=False,
+        ),
+        "cua_endpoint_unreachable": DiagnosticPolicy(
+            domain=FailureDomain.AGENT,
+            owner=RepairOwner.AGENT,
+            retryable=False,
+        ),
+        "cua_surface_unavailable": DiagnosticPolicy(
+            domain=FailureDomain.INFRASTRUCTURE,
+            owner=RepairOwner.INFRASTRUCTURE,
+            retryable=False,
         ),
     }
 )
@@ -450,3 +670,16 @@ class HarnessDiagnostic(BaseModel):
         if self.fingerprint != expected:
             raise ValueError("harness_diagnostic_fingerprint_mismatch")
         return self
+
+
+def unfillable_callables(
+    diagnostics: Iterable[HarnessDiagnostic],
+) -> set[UnfillableCallable]:
+    """The unfillable callables the chat probe recorded on these diagnostics."""
+    return {
+        found
+        for item in diagnostics
+        if item.component == "chat_ingress"
+        for reference in item.evidence_refs
+        if (found := UnfillableCallable.from_evidence_ref(reference)) is not None
+    }

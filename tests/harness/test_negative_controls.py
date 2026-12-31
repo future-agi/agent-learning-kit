@@ -377,10 +377,6 @@ def _toolbox_world(store: dict):
     class ToolboxWorld(HostedWorld):
         """The hosted world handle, reading the dict datastore the toolbox writes."""
 
-        @property
-        def data(self) -> dict:
-            return store
-
         def state(self, table=None) -> dict:
             return copy.deepcopy(store)
 
@@ -417,9 +413,13 @@ def test_a_toolbox_tool_is_played_on_the_toolbox_the_agent_reaches(monkeypatch, 
         toolbox.close()
 
 
-def test_a_toolbox_case_is_proved_on_the_live_runtime(monkeypatch, tmp_path):
+def test_a_toolbox_case_is_proved_on_the_live_runtime(monkeypatch, tmp_path, scenario_launcher):
+    goals = catalogue(
+        refund_once=check("return None if world.state()['refunds'] == ['O-10'] else 'expected one refund for O-10'"),
+        looked_up=REFUND_CATALOGUE["looked_up"],
+    )
     monkeypatch.setattr(live_proof, "load_scenarios", lambda path: [refund_case()])
-    monkeypatch.setattr(live_proof, "load_catalogue", lambda path: catalogue(**REFUND_CATALOGUE))
+    monkeypatch.setattr(live_proof, "load_catalogue", lambda path: goals)
     monkeypatch.setattr(live_proof, "_digest", lambda world: repr(sorted(world.state()["refunds"])))
     stack = Stack()
     toolbox = _Toolbox(monkeypatch, tmp_path, stack.store)

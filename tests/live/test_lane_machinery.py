@@ -132,6 +132,47 @@ def test_icc_zero_variance_matrix_is_perfectly_consistent():
     assert within == 0.0
 
 
+@pytest.mark.parametrize("layer", ["provider", "framework_runtime"])
+def test_non_agent_failures_are_void_not_scored(tmp_path, layer):
+    from fi.alk.live._stats import run_repeated
+
+    def failed(index, transcript):
+        return {"passed": False, "score": 0.0, "failure_layer": layer}
+
+    result = run_repeated(
+        failed, lane="langchain", evidence_class="live_lane", repeats=2, artifacts_dir=tmp_path
+    )
+    assert result.verdict == "void"
+    assert result.icc is None
+    assert result.quarantined_repeats == 2
+    for row in result.per_repeat:
+        assert row["failure_layer"] == layer
+        assert row["passed"] is None and row["score"] is None
+
+
+def test_in_process_graph_rate_limit_does_not_make_passes_unstable(tmp_path, monkeypatch):
+    from fi.alk.live.langgraph_lane import run_langgraph_lane
+
+    class RateLimitError(Exception):
+        pass
+
+    class Graph:
+        def invoke(self, value, config):
+            if config["configurable"]["thread_id"].endswith("-r0"):
+                raise RateLimitError()
+            return "ready"
+
+    monkeypatch.setenv("AGENT_LEARNING_LIVE_LANGCHAIN", "1")
+    result = run_langgraph_lane(Graph(), {"turns": ["hello"]}, repeats=2, artifacts_dir=tmp_path)
+    block = result["live_lane"]
+    assert block["verdict"] == "pass"
+    assert block["quarantined_repeats"] == 1
+    failed, passed = block["per_repeat"]
+    assert failed["failure_layer"] == "provider"
+    assert failed["quarantined"] and failed["score"] is None
+    assert passed["passed"] and passed["score"] == 1.0
+
+
 def test_divergence_step_locates_the_first_fork():
     from fi.alk.live._stats import divergence_step
 

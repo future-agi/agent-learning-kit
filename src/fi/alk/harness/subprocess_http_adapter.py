@@ -4,21 +4,34 @@ This is the lowest-common-denominator runtime boundary for a repository that shi
 command but no server or importable ``agent_callback``.  The submitted command remains the code
 under test.  Each turn is supplied via ``ALK_SUBPROCESS_INPUT`` (JSON stdin by default, raw text
 stdin, a literal argv slot, or a private per-turn temp file path) alongside explicit environment
-variables, and its stdout is returned as the assistant response.
+variables, and its stdout, without a tracing SDK's start-up banner, is returned as the assistant
+response.
+
+With ``ALK_SUBPROCESS_MODE=persistent`` the command is started once per conversation (the
+request's ``thread_id``) instead of once per turn. Each turn is written to its stdin as one JSON
+line, and stdout is read line by line until ``ALK_SUBPROCESS_END_MARKER`` or until the completion
+rule in ``ALK_SUBPROCESS_FRAMES``; one of the two is required, because timing cannot tell where an
+unframed reply ends. Output left over from an earlier turn is dropped before each turn and counted
+in the turn's trace.
+A turn that does not complete in time stops that conversation's process tree so a late reply never
+reaches the next turn; the conversation's next process records that it is a restart.
 
 Repositories can opt into the richer callback or HTTP contracts without using this adapter.
 """
 
 from __future__ import annotations
 
+import collections
 import json
 import math
 import os
+import queue
 import re
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from enum import Enum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -125,16 +138,194 @@ def _input_spec(command: list[str]) -> dict[str, Any]:
     return normalized
 
 
+def _persistent_spec() -> dict[str, Any] | None:
+    mode = os.environ.get("ALK_SUBPROCESS_MODE", "").strip().lower()
+    if not mode:
+        return None
+    if mode != "persistent":
+        raise RuntimeError(f"ALK_SUBPROCESS_MODE has unsupported value: {mode!r}")
+    if INPUT_SPEC["mode"] is not InputMode.STDIN_JSON:
+        raise RuntimeError("ALK_SUBPROCESS_MODE=persistent requires stdin_json input")
+    end_marker = os.environ.get("ALK_SUBPROCESS_END_MARKER", "")
+    if "\n" in end_marker or "\r" in end_marker:
+        raise RuntimeError("ALK_SUBPROCESS_END_MARKER must be one line")
+    raw_frames = os.environ.get("ALK_SUBPROCESS_FRAMES", "").strip()
+    frames = json.loads(raw_frames) if raw_frames else None
+    if frames is not None and (
+        not isinstance(frames, dict)
+        or not isinstance(frames.get("completion"), dict)
+        or not isinstance(frames.get("text"), list)
+    ):
+        raise RuntimeError("ALK_SUBPROCESS_FRAMES must declare completion and text rules")
+    if not end_marker.strip() and frames is None:
+        raise RuntimeError(
+            "ALK_SUBPROCESS_MODE=persistent requires ALK_SUBPROCESS_END_MARKER or "
+            "ALK_SUBPROCESS_FRAMES"
+        )
+    try:
+        max_sessions = int(os.environ.get("ALK_SUBPROCESS_MAX_SESSIONS", "16"))
+    except ValueError:
+        max_sessions = 16
+    return {
+        "end_marker": end_marker.strip() or None,
+        "frames": frames,
+        "max_sessions": max(1, max_sessions),
+    }
+
+
 COMMAND = _command()
 EXECUTABLE = COMMAND[0]
 COMMAND_ARGS = COMMAND[1:]
 INPUT_SPEC = _input_spec(COMMAND)
+PERSISTENT = _persistent_spec()
+
+
+_TRACING_BANNER = re.compile(
+    r"^(?:\U0001F52D )?OpenTelemetry Tracing Details(?: \U0001F52D)?[ \t]*"
+    r"(?:\n\|(?:  .*|[ \t]*$))+"
+    r"(?:\n+`register` has set this TracerProvider.*\nTo disable this behavior.*)?\n?",
+    re.MULTILINE,
+)
+_NPM_SCRIPT_BANNER_LINE = re.compile(r"^>\s+\S+")
+_JSONRPC_ERROR_KEYS = frozenset({"jsonrpc", "id", "error"})
+_JSONRPC_ERROR_FIELD_KEYS = frozenset({"code", "message", "data"})
+_JSONRPC_NOTIFICATION_KEYS = frozenset({"jsonrpc", "method", "params"})
+
+
+class JsonRpcErrorEnvelopeError(RuntimeError):
+    """Raised when a command outputs only JSON-RPC 2.0 error envelope(s)."""
+
+    def __init__(self, code: int, detail: str) -> None:
+        self.code = code
+        super().__init__(
+            "submitted command returned a JSON-RPC 2.0 error envelope instead of a chat "
+            f"response ({detail}); stdio JSON-RPC/ACP/MCP servers cannot be driven "
+            "as plain-text command chat interfaces"
+        )
+
+
+def _jsonrpc_error_object_detail(obj: Any) -> tuple[int, str] | None:
+    """Return ``(code, detail)`` when ``obj`` is a strict JSON-RPC 2.0 Section 5 error object."""
+    if not isinstance(obj, dict) or obj.keys() != _JSONRPC_ERROR_KEYS:
+        return None
+    if obj["jsonrpc"] != "2.0":
+        return None
+    req_id = obj["id"]
+    if req_id is not None and (
+        isinstance(req_id, bool) or not isinstance(req_id, (str, int))
+    ):
+        return None
+    error = obj["error"]
+    if not isinstance(error, dict) or not (error.keys() <= _JSONRPC_ERROR_FIELD_KEYS):
+        return None
+    code = error.get("code")
+    message = error.get("message")
+    if isinstance(code, bool) or not isinstance(code, int) or not isinstance(message, str):
+        return None
+    detail = f"code={code}, message={message[:200]}"
+    data = error.get("data")
+    if isinstance(data, str) and data.strip():
+        detail += f": {data.strip()[:200]}"
+    return code, detail
+
+
+def _is_jsonrpc_notification(obj: Any) -> bool:
+    """Return True when ``obj`` is a strict JSON-RPC 2.0 Section 4.1 notification."""
+    return (
+        isinstance(obj, dict)
+        and obj.get("jsonrpc") == "2.0"
+        and isinstance(obj.get("method"), str)
+        and bool(obj["method"])
+        and obj.keys() <= _JSONRPC_NOTIFICATION_KEYS
+    )
+
+
+def _jsonrpc_error_value_detail(
+    parsed: Any,
+) -> tuple[bool, tuple[int, str] | None]:
+    """Return ``(valid_frame, first_error)`` for a parsed JSON-RPC frame or batch."""
+    single = _jsonrpc_error_object_detail(parsed)
+    if single is not None:
+        return True, single
+    if _is_jsonrpc_notification(parsed):
+        return True, None
+    if isinstance(parsed, list) and parsed:
+        first_detail: tuple[int, str] | None = None
+        for elem in parsed:
+            elem_detail = _jsonrpc_error_object_detail(elem)
+            if elem_detail is not None:
+                if first_detail is None:
+                    first_detail = elem_detail
+                continue
+            if not _is_jsonrpc_notification(elem):
+                return False, None
+        return True, first_detail
+    return False, None
+
+
+def _jsonrpc_error_info(text: str) -> tuple[int, str] | None:
+    """Return ``(code, detail)`` when the entire reply consists strictly of JSON-RPC 2.0 error
+    envelope object(s) (optionally preceded by npm/yarn/pnpm ``> pkg@ver start`` script banner
+    lines or accompanied by JSON-RPC notifications, across a single object, batch array, or
+    NDJSON lines)."""
+    cleaned = _ANSI.sub("", text).strip()
+    if not cleaned or len(cleaned) > 100_000:
+        return None
+    lines = cleaned.splitlines()
+    start = 0
+    while start < len(lines):
+        stripped = lines[start].strip()
+        if not stripped or _NPM_SCRIPT_BANNER_LINE.match(stripped):
+            start += 1
+            continue
+        break
+    payload = "\n".join(lines[start:]).strip()
+    if not payload or not payload.startswith(("{", "[")):
+        return None
+    try:
+        parsed = json.loads(payload)
+    except ValueError:
+        non_empty = [line.strip() for line in payload.splitlines() if line.strip()]
+        if len(non_empty) < 2:
+            return None
+        first_detail: tuple[int, str] | None = None
+        for line in non_empty:
+            if not line.startswith(("{", "[")):
+                return None
+            try:
+                item = json.loads(line)
+            except ValueError:
+                return None
+            valid, line_detail = _jsonrpc_error_value_detail(item)
+            if not valid:
+                return None
+            if first_detail is None and line_detail is not None:
+                first_detail = line_detail
+        return first_detail
+    valid, detail = _jsonrpc_error_value_detail(parsed)
+    return detail if valid else None
+
+
+def _jsonrpc_error_detail(text: str) -> str | None:
+    """Return a detail string when the entire reply consists strictly of JSON-RPC 2.0 error
+    envelope object(s), matching ``chat_readiness._jsonrpc_error_detail``."""
+    info = _jsonrpc_error_info(text)
+    return info[1] if info is not None else None
 
 
 def _response_text(stdout: str, stderr: str) -> str:
     cleaned = _ANSI.sub("", stdout).strip()
     if cleaned:
-        return cleaned[-20_000:]
+        reply = _TRACING_BANNER.sub("", cleaned).strip()
+        if not reply:
+            raise RuntimeError(
+                "submitted command produced only an OpenTelemetry tracing startup banner and no chat response"
+            )
+        jsonrpc_error = _jsonrpc_error_info(reply)
+        if jsonrpc_error is not None:
+            code, detail = jsonrpc_error
+            raise JsonRpcErrorEnvelopeError(code, detail)
+        return reply[-20_000:]
     detail = _ANSI.sub("", stderr).strip()
     if detail:
         raise RuntimeError(f"submitted command produced no stdout: {detail[-2000:]}")
@@ -283,7 +474,11 @@ def _invoke(
             stdin_data = ""
         elif mode is InputMode.STDIN_TEXT:
             argv, _ = _expand_command(COMMAND, utterance, environment)
-            stdin_data = utterance
+            stdin_data = (
+                utterance
+                if (not utterance or utterance.endswith("\n"))
+                else utterance + "\n"
+            )
         else:
             argv, _ = _expand_command(COMMAND, utterance, environment)
             stdin_mode = os.environ.get("ALK_SUBPROCESS_STDIN_MODE", "").strip().lower()
@@ -329,6 +524,428 @@ def _invoke(
     return {"content": _response_text(stdout, stderr)}
 
 
+# --- persistent mode: one process per conversation -------------------------------------------
+#
+# The limits and frame rules below mirror ``fi.simulate.agent.wrappers.http_stream`` (this file runs
+# on its own inside the sandbox, so it cannot import it); ``test_process_transport`` holds the two
+# to the same results.
+
+MAX_LINE_BYTES = 1024 * 1024  # one stdout line, like one SSE event
+MAX_REPLY_BYTES = 16 * 1024 * 1024  # one turn's reply, like one SSE response
+MAX_REPLY_FRAMES = 32_768  # frames in one turn's reply, like SSE events
+MAX_QUEUED_BYTES = 16 * 1024 * 1024  # stdout held between reads; the process waits beyond it
+MAX_QUEUED_LINES = 32_768
+
+_MISSING = object()
+_EOF = object()
+_OVERLONG = object()
+_REPLY_KEYS = ("content", "message", "text", "reply", "output", "response")
+_ENDED_LIMIT = 256
+
+
+class FrameError(RuntimeError):
+    """A stdout frame broke the declared frame rules (same cases as ``SSEProtocolError``)."""
+
+
+def _select(value: Any, path: str) -> Any:
+    current = value
+    for segment in [part for part in path.removeprefix("$").strip(".").split(".") if part]:
+        if isinstance(current, dict) and segment in current:
+            current = current[segment]
+        elif isinstance(current, list):
+            try:
+                current = current[int(segment)]
+            except (ValueError, IndexError):
+                return _MISSING
+        else:
+            return _MISSING
+    return current
+
+
+def _matches(envelope: dict[str, Any], rule: Any) -> bool:
+    if not isinstance(rule, dict):
+        return False
+    actual = _select(envelope, str(rule.get("path") or ""))
+    return actual is not _MISSING and any(
+        type(actual) is type(expected) and actual == expected
+        for expected in rule.get("values") or []
+    )
+
+
+class _FrameReducer:
+    """Assemble one turn's reply from JSON frames, with ``SSEReducer``'s rules.
+
+    A failure frame raises; a frame that matches more than one text rule, or whose text is not a
+    string, raises; ``message_id_path`` starts a new line when a delta's message changes.
+    """
+
+    def __init__(self, spec: dict[str, Any]) -> None:
+        self.spec = spec
+        self.text = ""
+        self.frames = 0
+        self._message_ids: dict[int, Any] = {}
+
+    def accept(self, value: Any) -> str | None:
+        """Take one decoded frame; the reply text once the completion rule matches, else None."""
+        self.frames += 1
+        if self.frames > MAX_REPLY_FRAMES:
+            raise FrameError(f"reply exceeds {MAX_REPLY_FRAMES} frames")
+        envelope = {"event": "message", "data": value, "id": None}
+        if _matches(envelope, self.spec.get("failure")):
+            message = _select(envelope, "data.message")
+            raise FrameError(
+                message if isinstance(message, str) and message else "agent declared failure"
+            )
+        matched: list[tuple[int, dict[str, Any], str]] = []
+        for index, rule in enumerate(self.spec.get("text") or []):
+            if not isinstance(rule, dict):
+                continue
+            if rule.get("when") is not None and not _matches(envelope, rule["when"]):
+                continue
+            piece = _select(envelope, str(rule.get("path") or ""))
+            if piece is _MISSING or piece is None:
+                continue
+            if not isinstance(piece, str):
+                raise FrameError("frame text value must be a string")
+            matched.append((index, rule, piece))
+        if len(matched) > 1:
+            raise FrameError("frame matched multiple text rules")
+        if matched:
+            index, rule, piece = matched[0]
+            if rule.get("message_id_path"):
+                message_id = _select(envelope, str(rule["message_id_path"]))
+                prior = self._message_ids.get(index, _MISSING)
+                if (
+                    prior is not _MISSING
+                    and message_id is not _MISSING
+                    and message_id != prior
+                    and self.text
+                ):
+                    self.text += "\n"
+                if message_id is not _MISSING:
+                    self._message_ids[index] = message_id
+            self.text = self.text + piece if rule.get("mode") == "delta" else piece
+        if _matches(envelope, self.spec.get("completion")):
+            return self.text
+        return None
+
+
+def _line_value(line: str) -> Any:
+    stripped = line.strip()
+    if stripped.startswith(("{", "[")):
+        try:
+            return json.loads(stripped)
+        except ValueError:
+            return stripped
+    return stripped
+
+
+def _line_text(value: Any) -> str:
+    if isinstance(value, dict):
+        for key in _REPLY_KEYS:
+            if isinstance(value.get(key), str):
+                return value[key]
+        return json.dumps(value, ensure_ascii=False)
+    return value if isinstance(value, str) else json.dumps(value)
+
+
+class _Lines:
+    """The process's stdout lines, bounded in count and bytes; a full buffer makes the reader wait."""
+
+    def __init__(self) -> None:
+        self._items: collections.deque[tuple[Any, int]] = collections.deque()
+        self._bytes = 0
+        self._closed = False
+        self._ready = threading.Condition()
+
+    def put(self, item: Any, size: int = 0) -> None:
+        with self._ready:
+            while not self._closed and self._items and (
+                self._bytes + size > MAX_QUEUED_BYTES or len(self._items) >= MAX_QUEUED_LINES
+            ):
+                self._ready.wait()
+            if self._closed:
+                return
+            self._items.append((item, size))
+            self._bytes += size
+            self._ready.notify_all()
+
+    def close(self) -> None:
+        """Release a reader waiting for room; lines after this are dropped."""
+        with self._ready:
+            self._closed = True
+            self._items.clear()
+            self._bytes = 0
+            self._ready.notify_all()
+
+    def get(self, timeout: float) -> Any:
+        with self._ready:
+            if not self._ready.wait_for(
+                lambda: bool(self._items) or self._closed, timeout=max(0.0, timeout)
+            ):
+                raise queue.Empty
+            if not self._items:
+                return _EOF
+            item, size = self._items.popleft()
+            self._bytes -= size
+            self._ready.notify_all()
+            return item
+
+    def drain(self) -> int:
+        """Drop every line waiting now, without blocking; how many were dropped.
+
+        The end of output is kept, so a process that exited is still reported.
+        """
+        with self._ready:
+            ended = any(item is _EOF for item, _ in self._items)
+            dropped = sum(1 for item, _ in self._items if item is not _EOF)
+            self._items.clear()
+            self._bytes = 0
+            if ended:
+                self._items.append((_EOF, 0))
+            self._ready.notify_all()
+            return dropped
+
+
+class _Session:
+    def __init__(self, restarted_after: str | None = None) -> None:
+        self.lock = threading.Lock()
+        self.lines = _Lines()
+        self.stderr: collections.deque[str] = collections.deque(maxlen=50)
+        self.used = time.monotonic()
+        self.busy = 0
+        self.turns = 0
+        self.restarted_after = restarted_after
+        environment = {**os.environ, "PYTHONUNBUFFERED": "1"}
+        bin_dir = os.path.dirname(sys.executable)
+        if bin_dir:
+            existing_path = environment.get("PATH", "")
+            environment["PATH"] = (
+                f"{bin_dir}{os.pathsep}{existing_path}" if existing_path else bin_dir
+            )
+        argv, _ = _expand_command(COMMAND, "", environment)
+        self.process = subprocess.Popen(  # noqa: S603 - argv is sealed in the bundle manifest
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=environment,
+            start_new_session=True,
+        )
+        threading.Thread(target=self._pump_stdout, daemon=True).start()
+        threading.Thread(target=self._pump_stderr, daemon=True).start()
+
+    def _pump_stdout(self) -> None:
+        stream = self.process.stdout
+        try:
+            while True:
+                raw = stream.readline(MAX_LINE_BYTES + 1)
+                if not raw:
+                    break
+                if len(raw) > MAX_LINE_BYTES and not raw.endswith(b"\n"):
+                    # Skip the rest of the line: one over-long line is one failed reply, never
+                    # two replies.
+                    while raw and not raw.endswith(b"\n"):
+                        raw = stream.readline(MAX_LINE_BYTES)
+                    self.lines.put(_OVERLONG)
+                    continue
+                text = _ANSI.sub("", raw.decode("utf-8", errors="replace")).rstrip("\r\n")
+                self.lines.put(text, len(raw))
+        except (OSError, ValueError):
+            pass
+        self.lines.put(_EOF)
+
+    def _pump_stderr(self) -> None:
+        try:
+            for raw in iter(lambda: self.process.stderr.readline(MAX_LINE_BYTES), b""):
+                self.stderr.append(raw.decode("utf-8", errors="replace").rstrip())
+        except (OSError, ValueError):
+            pass
+
+    @property
+    def alive(self) -> bool:
+        return self.process.poll() is None
+
+    def _exited(self, when: str) -> RuntimeError:
+        try:
+            code = self.process.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            code = None
+        detail = _failure_output("\n".join(self.stderr), limit=2000)
+        status = f"exited {code}" if code is not None else "closed its output"
+        return RuntimeError(
+            f"persistent command {status} {when}" + (f": {detail}" if detail else "")
+        )
+
+    def exchange(self, encoded: str, timeout: float) -> tuple[str, dict[str, Any]]:
+        """Write one turn and read its reply; the reply and this turn's trace."""
+        self.used = time.monotonic()
+        first = self.turns == 0
+        self.turns += 1
+        trace: dict[str, Any] = {
+            "process_started": first,
+            "process_pid": self.process.pid,
+            "stale_lines_dropped": self.lines.drain(),
+        }
+        if first and self.restarted_after:
+            trace["restarted_after"] = self.restarted_after
+        try:
+            self.process.stdin.write(encoded.encode("utf-8") + b"\n")
+            self.process.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError) as exc:
+            raise self._exited("before it read the turn") from exc
+        deadline = time.monotonic() + timeout
+        frames = PERSISTENT["frames"]
+        end_marker = PERSISTENT["end_marker"]
+        reducer = _FrameReducer(frames) if frames is not None else None
+        texts: list[str] = []
+        received = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"persistent command did not finish its reply within {timeout:.0f}s"
+                )
+            try:
+                line = self.lines.get(timeout=remaining)
+            except queue.Empty:
+                continue
+            if line is _EOF:
+                self.lines.put(_EOF)
+                raise self._exited("before its reply completed")
+            if line is _OVERLONG:
+                raise FrameError(f"stdout line exceeds {MAX_LINE_BYTES} bytes")
+            received += len(line)
+            if received > MAX_REPLY_BYTES:
+                raise FrameError(f"reply exceeds {MAX_REPLY_BYTES} bytes")
+            if end_marker is not None and line.strip() == end_marker:
+                if reducer is not None:
+                    trace["reply_frames"] = reducer.frames
+                    return reducer.text, trace
+                trace["reply_lines"] = len(texts)
+                return "\n".join(texts), trace
+            if not line.strip():
+                continue
+            value = _line_value(line)
+            if reducer is None:
+                texts.append(_line_text(value))
+                continue
+            done = reducer.accept(value)
+            if done is not None:
+                trace["reply_frames"] = reducer.frames
+                return done, trace
+
+    def close(self) -> None:
+        self.lines.close()
+        if self.process.poll() is None:
+            _kill_process_group(self.process.pid, signal.SIGTERM)
+            try:
+                self.process.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+        _kill_process_group(self.process.pid, signal.SIGKILL)
+        try:
+            self.process.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+_SESSIONS: dict[str, _Session] = {}
+# Why a conversation's last process ended early, so its next process says it is a restart.
+_ENDED: collections.OrderedDict[str, str] = collections.OrderedDict()
+_SESSIONS_LOCK = threading.Lock()
+
+
+def _ended(thread_id: str, reason: str) -> None:
+    with _SESSIONS_LOCK:
+        _ENDED[thread_id] = reason
+        _ENDED.move_to_end(thread_id)
+        while len(_ENDED) > _ENDED_LIMIT:
+            _ENDED.popitem(last=False)
+
+
+def _session(thread_id: str) -> _Session:
+    """The conversation's live session, marked busy; the caller must ``_release`` it."""
+    evicted: list[_Session] = []
+    try:
+        with _SESSIONS_LOCK:
+            current = _SESSIONS.get(thread_id)
+            if current is not None and current.alive:
+                current.busy += 1
+                return current
+            restarted_after = _ENDED.pop(thread_id, None)
+            if current is not None:
+                _SESSIONS.pop(thread_id, None)
+                evicted.append(current)
+                restarted_after = restarted_after or "process_exited"
+            # Evict the least recently used idle conversations; one mid-turn is never picked.
+            idle = sorted(
+                (key for key, value in _SESSIONS.items() if value.busy == 0),
+                key=lambda key: _SESSIONS[key].used,
+            )
+            while len(_SESSIONS) >= PERSISTENT["max_sessions"] and idle:
+                evicted.append(_SESSIONS.pop(idle.pop(0)))
+            created = _Session(restarted_after)
+            created.busy = 1
+            _SESSIONS[thread_id] = created
+            return created
+    finally:
+        # Stopping a process can take seconds: never while holding the sessions lock.
+        for session in evicted:
+            session.close()
+
+
+def _release(session: _Session) -> None:
+    with _SESSIONS_LOCK:
+        session.busy -= 1
+
+
+def close_session(thread_id: str, session: _Session | None = None) -> bool:
+    """Stop the conversation's process (only ``session``'s, when given)."""
+    with _SESSIONS_LOCK:
+        current = _SESSIONS.get(thread_id)
+        if current is None or (session is not None and current is not session):
+            return False
+        _SESSIONS.pop(thread_id)
+    current.close()
+    return True
+
+
+def _invoke_persistent(payload: dict[str, Any], *, timeout: float | None) -> dict[str, Any]:
+    thread_id = str(payload.get("thread_id") or payload.get("execution_id") or "default")
+    effective_timeout = (
+        timeout
+        if timeout is not None and math.isfinite(timeout) and timeout > 0
+        else _subprocess_timeout_seconds()
+    )
+    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    session = _session(thread_id)
+    try:
+        with session.lock:
+            try:
+                content, trace = session.exchange(encoded, effective_timeout)
+            except TimeoutError:
+                # A late reply must never reach the next turn: stop this process, and the
+                # conversation's next turn starts a fresh one that says so.
+                _ended(thread_id, "timeout")
+                close_session(thread_id, session)
+                raise
+            except Exception:
+                if not session.alive:
+                    _ended(thread_id, "process_exited")
+                    close_session(thread_id, session)
+                raise
+    finally:
+        _release(session)
+    return {
+        "content": content,
+        "metadata": {"persistent_process": trace},
+        "events": [
+            {"type": "external_agent", "name": "persistent_process_turn", "payload": trace}
+        ],
+    }
+
+
 class Handler(BaseHTTPRequestHandler):
     def _respond(self, status: int, body: dict[str, Any]) -> None:
         encoded = json.dumps(body, separators=(",", ":")).encode("utf-8")
@@ -345,6 +962,15 @@ class Handler(BaseHTTPRequestHandler):
             self._respond(404, {"error": "not_found"})
 
     def do_POST(self) -> None:  # noqa: N802
+        if self.path.rstrip("/") == "/close" and PERSISTENT is not None:
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length) or b"{}")
+                thread_id = str((body or {}).get("thread_id") or "")
+            except (ValueError, AttributeError):
+                thread_id = ""
+            self._respond(200, {"closed": bool(thread_id) and close_session(thread_id)})
+            return
         if self.path.rstrip("/") != "/invoke":
             self._respond(404, {"error": "not_found"})
             return
@@ -357,7 +983,8 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(payload, dict):
                 raise TypeError("request body must be a JSON object")
             turn_timeout = _resolve_turn_timeout(self.headers.get(TURN_TIMEOUT_HEADER))
-            self._respond(200, _invoke(payload, timeout=turn_timeout))
+            invoke = _invoke if PERSISTENT is None else _invoke_persistent
+            self._respond(200, invoke(payload, timeout=turn_timeout))
             status = 200
         except Exception as exc:  # noqa: BLE001 - target failures cross the HTTP seam
             error_type = type(exc).__name__

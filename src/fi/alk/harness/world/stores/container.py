@@ -13,10 +13,13 @@ is real or just an aspiration.
 
 from __future__ import annotations
 
+import atexit
 import os
 import secrets
 import subprocess
 import time
+import weakref
+from collections.abc import Sequence
 
 from . import Held, StoreError
 
@@ -33,6 +36,19 @@ LABEL = "alk.harness.store"
 # 127.0.0.1 is its own loopback and the engine is not there. Sharing a network instead lets
 # the engine be reached by container name, on the port it actually listens on.
 NETWORK = "ALK_DOCKER_NETWORK"
+
+_ACTIVE_STORES: weakref.WeakSet[ContainerStore] = weakref.WeakSet()
+
+
+def _cleanup_active_stores() -> None:
+    for store in list(_ACTIVE_STORES):
+        try:
+            store.stop()
+        except Exception:  # noqa: BLE001 - best-effort exit cleanup
+            pass
+
+
+atexit.register(_cleanup_active_stores)
 
 
 def docker(*args: str, check: bool = True) -> str:
@@ -128,6 +144,7 @@ class ContainerStore(Held):
             self.image,
         )
         self._started = True
+        _ACTIVE_STORES.add(self)
         if self.network:
             self.host, self.port = self.container, self.container_port
         else:
@@ -140,6 +157,7 @@ class ContainerStore(Held):
             return
         docker("rm", "--force", "--volumes", self.container, check=False)
         self._started = False
+        _ACTIVE_STORES.discard(self)
         self.port = None
 
     def _published_port(self) -> int:
@@ -213,3 +231,17 @@ def strays() -> list[str]:
         "ps", "--filter", f"label={LABEL}=1", "--format", "{{.Names}}", check=False
     )
     return [name for name in listed.splitlines() if name.strip()]
+
+
+def cleanup_strays(names: Sequence[str] | None = None) -> list[str]:
+    """Force-remove stray ``alk-store-*`` containers left behind by earlier runs."""
+    candidates = list(strays() if names is None else names)
+    targets = [
+        name.strip()
+        for name in candidates
+        if isinstance(name, str) and name.strip().startswith("alk-store-")
+    ]
+    if not targets:
+        return []
+    docker("rm", "--force", "--volumes", *targets, check=False)
+    return targets

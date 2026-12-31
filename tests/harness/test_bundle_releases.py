@@ -9,22 +9,40 @@ from __future__ import annotations
 import json
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from fi.alk import environments
 from fi.alk.environments import designed, retail
 from fi.alk.harness import prove
-from fi.alk.harness.bundle_releases import BundleReleases, TaskUnavailable, _Catalogue
+from fi.alk.harness.bundle_releases import (
+    BundleReleases,
+    Served,
+    TaskUnavailable,
+    _brief_with_clock,
+    _Catalogue,
+    _world_clock,
+)
 from fi.alk.harness.episode_customer import StageCustomer
 from fi.alk.harness.episode_driver import EndReason
 from fi.alk.harness.folder import Outcome as SetupOutcome
 from fi.alk.harness.joint_judge import OFF_SCRIPT, OFF_SCRIPT_CAUSED
 from fi.alk.harness.ors_routes import ors_router
-from fi.alk.harness.releases import ReleaseError, load_tools, seal_suite_release
+from fi.alk.harness.releases import (
+    AGENT_BRIEF,
+    AGENT_BRIEF_LIMIT,
+    ReleaseError,
+    load_agent_brief,
+    load_environment_release,
+    load_tools,
+    seal_suite_release,
+)
 from fi.alk.harness.suite_splits import split_suite
 from fi.alk.harness.terminal_verdict import Status, reward_for
+from fi.alk.harness.world.stores import Held, StoreError
 
 ENV = "retail"
 # Three steps; its one sub-goal is verifier "both": the check decides failure, the judge a pass.
@@ -913,3 +931,253 @@ def test_sub_goal_reasons_user_built_train_only_and_never_in_call(built):
         log_test = built_client.get("/episode_log", headers={"X-Session-ID": sid_test}).json()
         assert "rows" in log_test
         assert "sub_goal_reasons" not in log_test
+
+
+def test_simulator_failed_returns_decision_parts_pair():
+    from types import SimpleNamespace
+
+    from fi.alk.harness.bundle_releases import _decision_parts, grade_trial
+
+    door = SimpleNamespace(scenario=None, checked=None, provenance={"split": "train"})
+    episode = SimpleNamespace(
+        door=door,
+        freeze=lambda: None,
+        observe=lambda: SimpleNamespace(end_reason=EndReason.SIMULATOR_FAILED),
+    )
+    decision, parts = _decision_parts(episode, _Judge(), None)
+    assert decision.status is Status.ERRORED
+    assert decision.failure_code == "simulator_failed"
+    assert parts == {}
+
+    graded = grade_trial(episode, _Judge())
+    assert graded.status is Status.ERRORED
+    assert graded.failure_code == "simulator_failed"
+    assert graded.provenance == {"split": "train"}
+
+
+def test_u85_provenance_merge_door_wins_only_verifier_merged(monkeypatch, releases):
+    """Door's split and digests always win; only `verifier` merges from decision provenance."""
+    from types import SimpleNamespace
+
+    from fi.alk.harness import bundle_releases
+    from fi.alk.harness.terminal_verdict import Decision, scored_decision
+
+    door_prov = {
+        "split": "test",
+        "task": "t1",
+        "environment": {"name": "retail", "digest": "sha256:real-env"},
+        "suite": {"name": "retail_base", "digest": "sha256:real-suite"},
+    }
+    ep = SimpleNamespace(door=SimpleNamespace(provenance=door_prov))
+
+    # (a) Decision with no provenance gets exactly the door's.
+    monkeypatch.setattr(
+        bundle_releases,
+        "_decision_parts",
+        lambda episode, judge, joint_judge: (Decision(Status.PASSED), {}),
+    )
+    graded_plain = bundle_releases.grade_trial(ep, _Judge())
+    assert graded_plain.provenance == door_prov
+
+    # (b) Decision carrying forged split & digests plus `verifier`: door's split & digests survive, verifier merges.
+    forged = scored_decision(
+        True,
+        0.95,
+        "cer.v1",
+        threshold=0.9,
+        provenance={
+            "split": "train",
+            "environment": {"name": "fake", "digest": "sha256:forged"},
+            "extra_forged": "nope",
+        },
+    )
+    monkeypatch.setattr(
+        bundle_releases,
+        "_decision_parts",
+        lambda episode, judge, joint_judge: (forged, {"c1": True}),
+    )
+    graded_forged = bundle_releases.grade_trial(ep, _Judge())
+    assert graded_forged.provenance == {
+        **door_prov,
+        "verifier": {"id": "cer.v1", "pass_threshold": 0.9},
+    }
+    assert graded_forged.provenance["split"] == "test"
+    assert graded_forged.provenance["environment"]["digest"] == "sha256:real-env"
+    assert "extra_forged" not in graded_forged.provenance
+
+    # Same contract on `BundleReleases.grade_parts` (line-632 path).
+    real_ep = releases.open_episode(ENV, split=None, index=None, task=TASK)
+    try:
+        real_prov = dict(real_ep.door.provenance)
+        graded_parts, parts = releases.grade_parts(real_ep)
+        assert parts == {"c1": True}
+        assert graded_parts.provenance == {
+            **real_prov,
+            "verifier": {"id": "cer.v1", "pass_threshold": 0.9},
+        }
+        assert graded_parts.provenance["split"] == real_prov["split"]
+        assert graded_parts.provenance["environment"] == real_prov["environment"]
+        assert "extra_forged" not in graded_parts.provenance
+    finally:
+        real_ep.close()
+
+
+def test_weighted_reward_exception_preserves_official_decision_opted_in_and_plain(
+    monkeypatch, spoken
+):
+    """An exception inside `weighted_reward()` must never alter or lose the official Decision."""
+    from fi.alk.harness import bundle_releases
+    from fi.alk.harness.reward_weighting import COMPUTATION_FAILED, no_value
+
+    def boom(**kwargs):
+        raise RuntimeError("contract bug in weighted_reward")
+
+    monkeypatch.setattr(bundle_releases, "weighted_reward", boom)
+
+    # 1. Opted-in session: official PASSED decision and sub_goals preserved; weighted reports computation_failed.
+    ep_opt = spoken.open_episode(ENV, split=None, index=None, task=TASK)
+    try:
+        spoken.arm_weighted_reward(ep_opt, train_only=False)
+        _play(ep_opt, _solution(spoken))
+        ep_opt.step(action_id="say1", tool=spoken._releases[ENV].tools.speech_tool, arguments={"message": "Done."})
+        decision_opt = spoken.grade(ep_opt)
+        assert decision_opt.status is Status.PASSED
+        assert reward_for(decision_opt) == 1.0
+        assert decision_opt.sub_goals == {"order_cancelled_as_requested": True}
+        assert decision_opt.weighted == no_value(COMPUTATION_FAILED)
+    finally:
+        ep_opt.close()
+
+    # 2. Plain session (not opted-in): official PASSED decision preserved and weighted is None.
+    ep_plain = spoken.open_episode(ENV, split=None, index=None, task=TASK)
+    try:
+        _play(ep_plain, _solution(spoken))
+        ep_plain.step(action_id="say1", tool=spoken._releases[ENV].tools.speech_tool, arguments={"message": "Done."})
+        decision_plain = spoken.grade(ep_plain)
+        assert decision_plain.status is Status.PASSED
+        assert reward_for(decision_plain) == 1.0
+        assert decision_plain.sub_goals == {"order_cancelled_as_requested": True}
+        assert decision_plain.weighted is None
+    finally:
+        ep_plain.close()
+
+
+def test_release_carries_the_environments_agent_brief(built):
+    """`sample_agent.md` is sealed into the environment release as its agent brief (a file of the release, so part of
+    its digest) and served for an episode closed with the date and time that episode's world holds: retail's brief
+    never says it, and no tool returns it."""
+    source = (Path(environments.__file__).parent / "retail" / "sample_agent.md").read_text(encoding="utf-8")
+    assert (built / "environment" / AGENT_BRIEF).read_text(encoding="utf-8") == source
+    assert AGENT_BRIEF in {one.path for one in load_environment_release(built / "environment").files}
+    made = BundleReleases([(built / "environment", built / "suite")], judge=_Judge(), customer=_scripted())
+    episode = made.open_episode(ENV, split=None, index=None, task=TASK)
+    try:
+        now = episode.door.world.store.query("SELECT now FROM clock")[0]["now"]
+        assert now == "2026-10-26T12:00:00Z"
+        served = made.agent_brief(ENV, episode)
+        assert served == _brief_with_clock(source.strip(), now) and served.startswith(source.strip()) and now in served
+        # The date is the episode's own: a task whose setup moved the clock is told that task's date.
+        moved = SimpleNamespace(door=SimpleNamespace(clock="2027-01-02T03:04:05Z"))
+        assert "2027-01-02T03:04:05Z" in made.agent_brief(ENV, moved) and now not in made.agent_brief(ENV, moved)
+        # With no episode there is no world to read a date from.
+        assert made.agent_brief(ENV) == source.strip()
+    finally:
+        episode.close()
+        made.close()
+
+
+def test_a_release_without_a_brief_or_a_clock_serves_none(tmp_path):
+    """Every release sealed before the brief was, and every environment `Served` holds that is not a sealed bundle
+    (a built one has no `agent_brief` at all), serves "" and never fails."""
+    class _Clocked:
+        def records(self, collection):
+            return [{"now": "2026-10-15T12:00:00Z"}] if collection == "clock" else []
+
+    class _Stopped:
+        def records(self, collection):
+            return []
+
+    assert _world_clock(SimpleNamespace(store=_Clocked())) == "2026-10-15T12:00:00Z"
+    assert _world_clock(SimpleNamespace(store=_Stopped())) == ""
+    assert load_agent_brief(tmp_path) == ""
+    assert _brief_with_clock("Be kind.", "") == "Be kind."
+    # No brief is no brief: a clock alone is not served as one.
+    assert _brief_with_clock("", "2026-10-15T12:00:00Z") == ""
+
+    class _Built(Served):
+        _releases = {"built": SimpleNamespace(name="built")}
+
+    assert _Built().agent_brief("built") == ""
+    assert _Built().agent_brief("built", SimpleNamespace(door=SimpleNamespace())) == ""
+
+    (tmp_path / AGENT_BRIEF).write_bytes(b"\xff\xfe not utf-8")
+    with pytest.raises(ReleaseError) as bad:
+        load_agent_brief(tmp_path)
+    assert bad.value.code == "environment_agent_brief_invalid"
+    (tmp_path / AGENT_BRIEF).write_text("x" * (AGENT_BRIEF_LIMIT + 1), encoding="utf-8")
+    with pytest.raises(ReleaseError):
+        load_agent_brief(tmp_path)
+
+
+def test_sealing_refuses_a_brief_over_its_limit(tmp_path):
+    """The seal reads the brief as the load does, so an oversized or unreadable one never becomes a release."""
+    here = tmp_path / "retail"
+    shutil.copytree(Path(retail.__file__).parent, here, ignore=shutil.ignore_patterns("__pycache__", "suite"))
+    (here / "sample_agent.md").write_text("x" * (AGENT_BRIEF_LIMIT + 1), encoding="utf-8")
+    with pytest.raises(ReleaseError) as bad:
+        designed.build_environment(here, tmp_path / "out")
+    assert bad.value.code == "environment_agent_brief_invalid"
+
+
+def test_the_clock_read_on_postgres_touches_only_the_clock_table():
+    """An episode opening on a Postgres world reads its clock from the clock table alone, not every table of the
+    world to keep one row; the value is the one `state()` holds."""
+    from fi.alk.harness.world.stores.postgres import AttachedPostgresStore
+
+    rows = {"clock": [{"now": "2026-10-15T12:00:00Z"}], "orders": [{"id": 1}], "users": [{"id": "U1"}]}
+    read: list[str] = []
+
+    class _Conn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    def select(_connection, table, schema="public"):
+        read.append(table)
+        return rows[table]
+
+    store = AttachedPostgresStore("postgresql://unused/db", restore_as_role=False)
+    store._reader_connect = lambda writable=False: _Conn()  # type: ignore[method-assign]
+    store._tables = lambda _connection: sorted(rows)  # type: ignore[method-assign]
+    store._select_ordered = select  # type: ignore[method-assign]
+
+    assert _world_clock(SimpleNamespace(store=store)) == "2026-10-15T12:00:00Z"
+    assert read == ["clock"]
+    assert store.records("clock") == store.state()["clock"]
+    assert store.records("refunds") == []  # a table the world does not list, as before
+    assert store.holds("clock") and not store.holds("refunds")
+
+    # Read as the world's role, a harness table is not the world's: none of its rows, as `state()` leaves it out.
+    rows["_alk_marker"] = [{"id": 1}]
+    assert store.records("_alk_marker") == store.state()["_alk_marker"] == [{"id": 1}]
+    store._restore_as_role = True
+    assert "_alk_marker" not in store.state() and store.records("_alk_marker") == []
+    assert store.records("clock") == store.state()["clock"]
+
+
+def test_the_clock_is_read_from_a_store_that_takes_no_sql():
+    """A store with no query language refuses a SELECT, so the clock is read with the store's own `records`."""
+
+    class _Documents(Held):
+        engine = "documents"
+
+        def state(self):
+            return {"clock": [{"now": "2026-10-15T12:00:00Z"}]}
+
+    world = SimpleNamespace(store=_Documents())
+    with pytest.raises(StoreError):
+        world.store.query("SELECT * FROM clock LIMIT 1")
+    assert _world_clock(world) == "2026-10-15T12:00:00Z"
+    assert "clock reads 2026-10-15T12:00:00Z" in _brief_with_clock("Be kind.", _world_clock(world))

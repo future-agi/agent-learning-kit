@@ -35,7 +35,11 @@ from fi.alk.harness.bundle_author_v2 import (
 )
 from fi.alk.harness.tools import accept_contract
 
-_UV_OFFLINE_ENV = {"UV_NO_SYNC": "1", "UV_OFFLINE": "1"}
+_UV_OFFLINE_ENV = {
+    "UV_NO_SYNC": "1",
+    "UV_OFFLINE": "1",
+    "UV_PYTHON_DOWNLOADS": "never",
+}
 _CALLBACK_BRIDGE_SOURCE = Path(_harness_pkg.__file__).with_name("callback_http_adapter.py").read_text(encoding="utf-8")
 
 
@@ -401,15 +405,38 @@ def test_a_replay_is_the_same_in_another_folder(tmp_path):
 # framework observer is on; nothing else moves.
 OBSERVED = ("livekit_voice_with_unreachable",)
 
+# Google ADK's synthesized server interface now uses `content.parts.text` instead of `content.parts.0.text`
+# so sparse/thought-prefixed event lists still extract reply text; nothing else in the replay moves.
+ADK_RESPONSE_PATH = ("google_adk",)
+
 
 @pytest.mark.parametrize(
-    "name", sorted(set(cases()) - set(CHANGED) - set(TRACED) - set(SERVED) - set(OBSERVED) - set(_callback_cases()))
+    "name",
+    sorted(
+        set(cases())
+        - set(CHANGED)
+        - set(TRACED)
+        - set(SERVED)
+        - set(OBSERVED)
+        - set(ADK_RESPONSE_PATH)
+        - set(_callback_cases())
+    ),
 )
 def test_a_contract_that_works_today_replays_byte_for_byte(tmp_path, name):
     before = dict(_golden()[name])
     if before.get("trace_version") is not None:
         before["trace_version"] = _SOURCE_TOOL_TRACE_VERSION
     assert run_case(cases()[name], tmp_path) == before
+
+
+@pytest.mark.parametrize("name", ADK_RESPONSE_PATH)
+def test_the_google_adk_replay_changes_only_its_response_path(tmp_path, name):
+    before, after = _golden()[name], run_case(cases()[name], tmp_path)
+    sealed = json.loads((tmp_path / "bundle" / "contract.json").read_text())
+    assert sealed["runtime"]["interface"]["response_path"] == "content.parts.text"
+    assert after["trace_version"] == _SOURCE_TOOL_TRACE_VERSION
+    for key in ("saved_sha", "saved_entries", "control_environment", "run_command", "handlers"):
+        assert after[key] == before[key], key
 
 
 @pytest.mark.parametrize("name", sorted(SERVED))

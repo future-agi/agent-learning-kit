@@ -6,6 +6,7 @@ import json
 import keyword
 import sys
 import types
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterator, Mapping
@@ -527,6 +528,8 @@ def test_trl_default_grpo_trainer_runs_all_three_phases_concurrently(
 
     assert result["calculated_rewards"] == [1.0] * 12
     assert result["completion_ids"] == [[10, 11, 20, 21, 22, 12, 99]] * 12
+    # What cut each row off travels with the batch the trainer keeps: here nothing did.
+    assert trainer.last_rollout["alk_truncated"] == [None] * 12
     assert result["env_mask"] == [[1, 1, 0, 0, 0, 1, 1]] * 12
     assert result["logprobs"] == [[-0.1, -0.2, 0.0, 0.0, 0.0, -0.3, -0.4]] * 12
     assert Env.gate.peak == 12
@@ -595,6 +598,49 @@ def test_trl_rollout_func_handles_drops_and_fatal_cleanup() -> None:
     with pytest.raises(RunStopped):
         rollout([r["prompt"] for r in _FakeTrainer._alk_batch_inputs], _FakeTrainer())
     assert Env.gate.active == 0
+
+
+def test_trl_rollout_mark_does_not_overwrite_a_dataset_truncated_column() -> None:
+    """TRL copies every extra rollout key onto the dataset rows, so our mark must not share a column's name."""
+    from fi.alk.trainer_adapters.trl import make_rollout_func
+
+    class _Tok:
+        eos_token_id = 99
+        pad_token_id = 0
+
+        def apply_chat_template(self, conversation, **_kwargs):
+            return {"input_ids": [1, 2]}
+
+    class _Trainer:
+        processing_class = _Tok()
+        _tokenizer = processing_class
+        chat_template = None
+        chat_template_kwargs: dict[str, Any] = {}
+        max_completion_length = 32
+        max_tool_calling_iterations = 2
+        _alk_batch_inputs = [
+            {"prompt": [{"role": "user", "content": ""}], "task": "h1", "truncated": "mine-0"},
+            {"prompt": [{"role": "user", "content": ""}], "task": "h2", "truncated": "mine-1"},
+        ]
+
+        def _generate_single_turn(self, prompt_ids, _images, _mm, num_generations=1):
+            return [[10, 99] for _ in prompt_ids], [[-0.1, -0.2] for _ in prompt_ids], None
+
+        def _parse_response(self, _tok, _ids, **_kwargs):
+            return {"role": "assistant", "content": "", "tool_calls": []}
+
+    Env = environment_factory(ENV, tools=[], transport=Service(reward=1.0), keepalive_seconds=None, **KEYS)
+    rows = [dict(row) for row in _Trainer._alk_batch_inputs]
+    out = make_rollout_func(Env)([row["prompt"] for row in rows], _Trainer())
+
+    # TRL's merge of extra rollout keys into each row, before it calls the reward functions.
+    for key, values in out.items():
+        if key not in ("prompt_ids", "completion_ids", "logprobs"):
+            for row, value in zip(rows, values):
+                row[key] = value
+
+    assert [row["truncated"] for row in rows] == ["mine-0", "mine-1"]
+    assert [row["alk_truncated"] for row in rows] == [None, None]
 
 
 def test_trl_rollout_func_routes_plain_text_to_speech_tool_and_continues() -> None:
@@ -846,9 +892,12 @@ def test_trl_default_max_tool_calling_iterations_is_40_and_warns_on_length_clip(
     svc = _LongLoopService()
     Env = environment_factory(ENV, transport=svc, keepalive_seconds=None, **KEYS)
     trainer = _LoopTrainer(target_turns=50)
-    out = make_rollout_func(Env)([_LoopTrainer._alk_batch_inputs[0]["prompt"]], trainer)
+    with pytest.warns(UserWarning, match="1 of 1 episodes were cut off by max_tool_calling_iterations=40"):
+        out = make_rollout_func(Env)([_LoopTrainer._alk_batch_inputs[0]["prompt"]], trainer)
     assert svc.tool_calls == 40
     assert out["rewards"] == [1.0]
+    # The tool-turn cap cut it off, and the batch says so.
+    assert out["alk_truncated"] == ["max_tool_calling_iterations"]
 
     # Explicit args.max_tool_calling_iterations=2 caps at 2.
     svc2 = _LongLoopService()
@@ -865,10 +914,85 @@ def test_trl_default_max_tool_calling_iterations_is_40_and_warns_on_length_clip(
     )
     trainer_clip = _LoopTrainer(target_turns=10)
     trainer_clip.max_completion_length = 4
-    with pytest.warns(UserWarning, match="max_completion_length"):
-        make_rollout_func(Env_clip)(
+    with pytest.warns(UserWarning) as caught:
+        out_clip = make_rollout_func(Env_clip)(
             [_LoopTrainer._alk_batch_inputs[0]["prompt"]], trainer_clip
         )
+    # The warning counts the cut-off episodes and the batch says what cut each row off.
+    said = [str(w.message) for w in caught if "max_completion_length=4" in str(w.message)]
+    assert len(said) == 1
+    assert "1 of 1 episodes were cut off by max_completion_length=4" in said[0]
+    assert out_clip["alk_truncated"] == ["max_completion_length"]
+
+    # An episode that ends inside its budget and its tool turns is not marked, and nothing warns.
+    svc_ok = _LongLoopService()
+    Env_ok = environment_factory(ENV, transport=svc_ok, keepalive_seconds=None, **KEYS)
+    trainer_ok = _LoopTrainer(target_turns=2)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        out_ok = make_rollout_func(Env_ok)([_LoopTrainer._alk_batch_inputs[0]["prompt"]], trainer_ok)
+    assert out_ok["alk_truncated"] == [None]
+
+
+def test_trl_cut_off_warnings_are_said_once_per_run() -> None:
+    """A run whose every step is cut off says so once for each kind of cut-off, not once a step; every batch still
+    marks its rows."""
+    from fi.alk.trainer_adapters.trl import make_rollout_func
+
+    class _Tok:
+        eos_token_id = 99
+        pad_token_id = 0
+
+        def apply_chat_template(self, conversation, **_kw):
+            return {"input_ids": [1, 2]}
+
+    class _Trainer:
+        """Calls a tool on every turn, so each step ends on whichever limit is tighter."""
+
+        processing_class = _Tok()
+        _tokenizer = processing_class
+        chat_template = None
+        chat_template_kwargs: dict[str, Any] = {}
+        _alk_batch_inputs = [{"task": "h0"}]
+
+        def __init__(self, *, max_completion_length: int, turns: int) -> None:
+            self.max_completion_length = max_completion_length
+            self.args = SimpleNamespace(max_tool_calling_iterations=turns)
+
+        def _generate_single_turn(self, prompt_ids, _images, _mm, num_generations=1):
+            return [[10] for _ in prompt_ids], [[-0.1] for _ in prompt_ids], None
+
+        def _parse_response(self, _tok, _ids, **_kw):
+            call = {"type": "function", "function": {"name": "refund", "arguments": {"order_id": "1"}}}
+            return {"role": "assistant", "content": "", "tool_calls": [call]}
+
+        def _get_tool_suffix_ids(self, _msgs):
+            return [20]
+
+    def steps(trainer: Any, count: int) -> tuple[list[str], list[Any]]:
+        """The cut-off warnings and the marks of ``count`` steps of one run, as a script with no filter sees them."""
+        Env = environment_factory(ENV, transport=Service(reward=1.0), keepalive_seconds=None, **KEYS)
+        rollout = make_rollout_func(Env)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            marks = [rollout([[{"role": "user", "content": ""}]], trainer)["alk_truncated"][0] for _ in range(count)]
+        return [str(w.message) for w in caught if "cut off by" in str(w.message)], marks
+
+    said, marks = steps(_Trainer(max_completion_length=200, turns=2), 2)
+    assert marks == ["max_tool_calling_iterations"] * 2
+    assert len(said) == 1 and "max_tool_calling_iterations=2" in said[0]
+
+    said, marks = steps(_Trainer(max_completion_length=4, turns=40), 2)
+    assert marks == ["max_completion_length"] * 2
+    assert len(said) == 1 and "max_completion_length=4" in said[0]
+
+    # One run cut off both ways says each once; a new run says it again.
+    trainer = _Trainer(max_completion_length=200, turns=2)
+    said, _ = steps(trainer, 1)
+    trainer.max_completion_length, trainer.args = 4, SimpleNamespace(max_tool_calling_iterations=40)
+    again, _ = steps(trainer, 2)
+    assert len(said) == 1 and len(again) == 1 and "max_completion_length=4" in again[0]
+    assert len(steps(_Trainer(max_completion_length=200, turns=2), 1)[0]) == 1
 
 
 def test_trl_weight_sync_callback_proves_update_and_catches_stale_vllm(
@@ -1788,6 +1912,147 @@ def test_trl_run_nograd_parity_check_rejects_too_few_graded_even_when_rate_match
     assert report["parity_ok"] is False
 
 
+def test_trl_default_system_prompt_leads_with_the_environments_agent_brief(caplog: pytest.LogCaptureFixture) -> None:
+    """The listing's `agent_brief` (the agent's role, the world's clock, its policy) opens the default system prompt;
+    an environment that serves none keeps the generic line. A model given only the generic line cannot know the
+    world's date."""
+    from fi.alk.trainer_adapters.trl import _default_system_prompt, _tool_use_prompt, _with_default_system_prompt
+
+    brief = "You are the clinic front desk. It is Monday 26 October 2026. Verify the patient first."
+
+    class _BriefSvc(Service):
+        def request(self, method, url, *, headers, json_body=None):
+            status, body = super().request(method, url, headers=headers, json_body=json_body)
+            if "/task_tools" in url and "?format=openai" in url and isinstance(body, dict):
+                body["agent_brief"] = brief
+            return status, body
+
+    served = environment_factory(ENV, transport=_BriefSvc(), keepalive_seconds=None, **KEYS)
+    prompt = _default_system_prompt(served)
+    assert prompt == brief + "\n\n" + _tool_use_prompt(served)
+    rows = _with_default_system_prompt([{"role": "user", "content": ""}], served)
+    assert rows[0] == {"role": "system", "content": prompt}
+    # A system prompt the caller wrote is never replaced.
+    own = [{"role": "system", "content": "mine"}, {"role": "user", "content": ""}]
+    assert _with_default_system_prompt(own, served) == own
+
+    plain = environment_factory(ENV, transport=Service(), keepalive_seconds=None, **KEYS)
+    assert _default_system_prompt(plain) == _tool_use_prompt(plain)
+
+    # `tools=` opens no probe episode, so nothing reads the brief: it says so, and takes the brief by name instead.
+    tools = [{"name": "say", "description": "Speak.", "input_schema": {}}]
+    with warnings.catch_warnings(), caplog.at_level("WARNING", logger="fi.alk.trainer_adapters.trl"):
+        warnings.simplefilter("error")  # said in the log: a caller that counts its warnings sees no new one
+        blind = environment_factory(ENV, tools=tools, transport=Service(), keepalive_seconds=None, **KEYS)
+    assert [record.levelname for record in caplog.records] == ["WARNING"]
+    assert _default_system_prompt(blind) == _tool_use_prompt(blind)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        told = environment_factory(
+            ENV, tools=tools, agent_brief=brief, transport=Service(), keepalive_seconds=None, **KEYS
+        )
+        none = environment_factory(ENV, tools=tools, agent_brief="", transport=Service(), keepalive_seconds=None, **KEYS)
+    assert _default_system_prompt(told) == brief + "\n\n" + _tool_use_prompt(told)
+    assert _default_system_prompt(none) == _tool_use_prompt(none)
+
+
+def test_trl_each_episode_gets_the_clock_line_of_its_own_brief() -> None:
+    """Two episodes whose worlds stand at different dates are each told their own date, not the probe episode's:
+    the prompt is built after reset, from the brief in that episode's own listing."""
+    from fi.alk.trainer_adapters.trl import _default_system_prompt, _tool_use_prompt, make_rollout_func
+
+    def brief(sid: str) -> str:
+        return f"You are the clinic front desk.\n\nIt is day {sid} in this world."
+
+    class _ClockSvc(Service):
+        """Serves each session a brief closed with its own clock, and names the session in its observation."""
+
+        refuse_brief = ""  # the session whose own listing is refused
+
+        def request(self, method, url, *, headers, json_body=None):
+            status, body = super().request(method, url, headers=headers, json_body=json_body)
+            sid = headers.get("X-Session-ID", "")
+            if sid == self.refuse_brief and "/task_tools?format=openai" in url:
+                return 410, {"error": "session_expired", "message": "idle"}
+            if url.endswith("/prompt"):
+                return status, [{"type": "text", "text": f"session {sid}"}]
+            if "/task_tools" in url and "?format=openai" in url and isinstance(body, dict):
+                body["agent_brief"] = brief(sid)
+            return status, body
+
+    def listings(svc: Service) -> int:
+        return sum("/task_tools?format=openai" in url for url, _ in svc.calls)
+
+    seen: list[list[dict[str, Any]]] = []
+
+    class _Tok:
+        eos_token_id = 99
+        pad_token_id = 0
+
+        def apply_chat_template(self, conversation, **_kw):
+            seen.append(list(conversation))
+            return {"input_ids": [1, 2]}
+
+    class _Trainer:
+        _alk_batch_inputs = [{"task_index": 0}, {"task_index": 1}]
+        processing_class = _Tok()
+        _tokenizer = processing_class
+        chat_template = None
+        chat_template_kwargs: dict[str, Any] = {}
+        max_completion_length = 64
+
+        def _generate_single_turn(self, prompt_ids, _images, _mm, num_generations=1):
+            return [[10, 99] for _ in prompt_ids], None, None
+
+        def _parse_response(self, _tok, _ids, **_kw):
+            return {"role": "assistant", "content": "", "tool_calls": []}
+
+    def rollout(env_cls: Any) -> list[tuple[str, str]]:
+        """Each row's (system prompt, observation) as the model saw them."""
+        seen.clear()
+        make_rollout_func(env_cls)([[{"role": "user", "content": ""}] for _ in range(2)], _Trainer())
+        return [(rows[0]["content"], rows[-1]["content"]) for rows in seen[:2]]
+
+    served = environment_factory(ENV, transport=_ClockSvc(), keepalive_seconds=None, **KEYS)
+    how = _tool_use_prompt(served)
+    assert _default_system_prompt(served) == brief("sid-1") + "\n\n" + how  # the probe's, until an episode opens
+    told = rollout(served)
+    assert sorted(observation for _, observation in told) == ["session sid-2", "session sid-3"]
+    for system, observation in told:
+        assert system == brief(observation.removeprefix("session ")) + "\n\n" + how
+
+    # Opened without the round's prefetch, an episode still reads its own.
+    alone = served()
+    alone.reset(task_index=0)
+    assert _default_system_prompt(alone) == brief("sid-4") + "\n\n" + how
+    alone.get_reward()
+
+    # An episode whose own listing cannot be read is dropped like any episode that fails to open; the rest go on.
+    lost_svc = _ClockSvc()
+    lost = environment_factory(ENV, transport=lost_svc, keepalive_seconds=None, **KEYS)
+    lost_svc.refuse_brief = "sid-2"
+    seen.clear()
+    out = make_rollout_func(lost)([[{"role": "user", "content": ""}] for _ in range(2)], _Trainer())
+    assert sorted(out["rewards"], key=str) == [1.0, None]
+    kept = [rows[0]["content"] for rows in seen if rows[-1]["content"] == "session sid-3"]
+    assert kept == [brief("sid-3") + "\n\n" + how]
+    assert lost.gate.active == 0
+
+    # No brief: the prompt is the generic line and no episode asks for the listing that carries one.
+    plain_svc = Service()
+    plain = environment_factory(ENV, transport=plain_svc, keepalive_seconds=None, **KEYS)
+    probed = listings(plain_svc)
+    assert [system for system, _ in rollout(plain)] == [_tool_use_prompt(plain)] * 2
+    assert listings(plain_svc) == probed
+
+    # A brief the caller passed is used as given for every episode.
+    own_svc = _ClockSvc()
+    own = environment_factory(ENV, agent_brief="Mine.", transport=own_svc, keepalive_seconds=None, **KEYS)
+    probed = listings(own_svc)
+    assert [system for system, _ in rollout(own)] == ["Mine.\n\n" + _tool_use_prompt(own)] * 2
+    assert listings(own_svc) == probed
+
+
 def test_trl_default_system_prompt_uses_sanitized_tool_names() -> None:
     """N1 regression: default system prompt names tools as the model sees them (sanitized)."""
     from fi.alk.trainer_adapters.trl import _default_system_prompt
@@ -2149,6 +2414,31 @@ def test_trl_rollout_func_truncated_post_seq_stops_rollout() -> None:
         out = make_rollout_func(Env)(
             [r["prompt"] for r in trainer._alk_batch_inputs], trainer
         )
+    # Both rows ran out of budget on a turn after a tool result.
+    assert out["alk_truncated"] == ["max_completion_length", "max_completion_length"]
+
+    # A mixed batch: row 0's second turn runs over the budget, row 1 ends itself inside it. The mark follows the row.
+    class _MixedTrainer(_TruncTrainer):
+        def _generate_single_turn(self, prompt_ids, _images, _mm, num_generations=1):
+            self.gen_round += 1
+            if self.gen_round == 1:
+                return [[11], [12]], None, None
+            return [[21, 22, 23], [31]][: len(prompt_ids)], None, None
+
+    mixed = _MixedTrainer()
+    Env_mixed = environment_factory(ENV, tools=tools, transport=Service(reward=1.0), keepalive_seconds=None, **KEYS)
+    with pytest.warns(UserWarning, match="1 of 2 episodes were cut off by max_completion_length=4"):
+        out_mixed = make_rollout_func(Env_mixed)([r["prompt"] for r in mixed._alk_batch_inputs], mixed)
+    assert out_mixed["alk_truncated"] == ["max_completion_length", None]
+
+    # The other clip site: the tool result alone no longer fits, so both rows stop before another turn.
+    tight = _TruncTrainer()
+    tight.max_completion_length = 1
+    Env_tight = environment_factory(ENV, tools=tools, transport=Service(reward=1.0), keepalive_seconds=None, **KEYS)
+    with pytest.warns(UserWarning, match="2 of 2 episodes were cut off by max_completion_length=1"):
+        out_tight = make_rollout_func(Env_tight)([r["prompt"] for r in tight._alk_batch_inputs], tight)
+    assert out_tight["alk_truncated"] == ["max_completion_length", "max_completion_length"]
+    assert tight.gen_round == 1
 
     refund_orders = [
         body["input"]["order_id"]
@@ -2459,3 +2749,32 @@ def test_a_dropped_episode_logs_why(caplog: pytest.LogCaptureFixture) -> None:
         "episode dropped (sandbox_unavailable): TrainerError: sandbox busy"
         in caplog.text
     )
+
+
+def test_the_generic_prompt_lines_are_the_ones_the_platform_evaluation_uses() -> None:
+    """A checkpoint is evaluated on the platform under the prompt it trained on only while both sides build it
+    from the same words. The platform pins the same two strings in its own test; change them together."""
+    import fi.alk.trainer_adapters.trl as alk_trl
+    from fi.alk import trainer as sdk
+
+    assert alk_trl.DEFAULT_EVAL_SYSTEM_PROMPT == (
+        "You are an agent helping a customer. Use the tools to act. {speech_line}"
+        "When the conversation is over, call {terminal}."
+    )
+    assert sdk.CORPUS_SYSTEM_PROMPT == (
+        "Follow the instructions in the prompt carefully and provide your final answer directly."
+    )
+
+    # Which of the two: the corpus line only for an episode that takes its answer in the terminal call and has
+    # nobody to speak to, as the platform decides it.
+    def how(terminal_arg: str | None, speech: str | None) -> str:
+        env = type("E", (), {"_terminal_arg": terminal_arg, "_speech_tool": speech, "_terminal_tool": "finish"})
+        return alk_trl._tool_use_prompt(env)
+
+    customer = alk_trl.DEFAULT_EVAL_SYSTEM_PROMPT.format(
+        speech_line="Speak to the customer only by calling say. ", terminal="finish"
+    )
+    assert how("answer", None) == sdk.CORPUS_SYSTEM_PROMPT
+    assert how("answer", "say") == customer
+    assert how(None, "say") == customer
+    assert how(None, None) == alk_trl.DEFAULT_EVAL_SYSTEM_PROMPT.format(speech_line="", terminal="finish")

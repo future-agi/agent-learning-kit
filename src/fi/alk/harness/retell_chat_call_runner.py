@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
 import logging
 import re
@@ -10,6 +11,7 @@ import urllib.error
 import urllib.request
 from dataclasses import replace
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any, Mapping
 
 from fi.simulate.agent.wrapper import (
@@ -31,6 +33,7 @@ from .call_runner import (
     collect_tool_trace_calls,
     _find_postgres_endpoint,
     _served_tools,
+    _target_metrics,
     _upload_tool_trace,
     expects_provider_clone,
     graded_calls,
@@ -54,9 +57,15 @@ from .hosted_scheduler import CallAborted, CallCancelled, CallOutcome, Scenario,
 from .run.conversation import Transcript
 from .outbound import ArtifactKind, format_rfc3339_millis
 from .process_runtime import EnvironmentRuntime
+from .scenario_clock import dated_document
 from .usage import simulator_funding
 
 logger = logging.getLogger(__name__)
+
+_COST_ATTEMPTS = 3
+_COST_RETRY_SECONDS = 1.0
+_COST_TIMEOUT_SECONDS = 5.0
+_REQUEST_TIMEOUT_SECONDS = 120.0
 
 
 class RetellChatError(RuntimeError):
@@ -168,9 +177,15 @@ class RetellChatWrapper(AgentWrapper):
         self._metadata = dict(metadata or {})
         self._base = api_base_url.rstrip("/")
         self._chat_id: str | None = None
+        self._closed_chat_id: str | None = None
 
     def _request(
-        self, method: str, path: str, payload: Mapping[str, Any] | None = None
+        self,
+        method: str,
+        path: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        timeout: float = _REQUEST_TIMEOUT_SECONDS,
     ) -> dict[str, Any]:
         body = None if payload is None else json.dumps(payload).encode("utf-8")
         request = urllib.request.Request(
@@ -185,7 +200,7 @@ class RetellChatWrapper(AgentWrapper):
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=120) as response:  # noqa: S310
+            with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
                 raw = response.read()
         except urllib.error.HTTPError as exc:
             detail = " ".join(exc.read(512).decode("utf-8", errors="replace").split())
@@ -195,7 +210,7 @@ class RetellChatWrapper(AgentWrapper):
                 f"retell_chat_api_error: {method} returned HTTP {exc.code}"
                 + (f": {detail}" if detail else "")
             ) from exc
-        except (urllib.error.URLError, TimeoutError) as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise RetellChatError(
                 f"retell_chat_api_unavailable: {type(exc).__name__}"
             ) from exc
@@ -303,6 +318,7 @@ class RetellChatWrapper(AgentWrapper):
         if self._chat_id is None:
             return
         chat_id, self._chat_id = self._chat_id, None
+        self._closed_chat_id = chat_id
         try:
             await asyncio.to_thread(self._request, "PATCH", f"/end-chat/{chat_id}")
         except (RetellChatError, RetellChatEnded):
@@ -311,6 +327,39 @@ class RetellChatWrapper(AgentWrapper):
             # "Chat already ended". Cleanup must never replace a valid call
             # outcome with that harmless terminal response.
             return
+
+    def _metrics(self, cost: Any) -> dict[str, Any] | None:
+        """The closed chat as a voice call's evidence, so both report Retell's figures by one rule."""
+        evidence = {"provider": "retell", "call_id": self._closed_chat_id, "cost": cost}
+        return _target_metrics(SimpleNamespace(evidence=[{"metadata": evidence}]))
+
+    async def _billed_metrics(self) -> dict[str, Any] | None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _COST_TIMEOUT_SECONDS
+        for attempt in range(_COST_ATTEMPTS):
+            if attempt:
+                await asyncio.sleep(_COST_RETRY_SECONDS)
+            chat = await asyncio.to_thread(
+                self._request,
+                "GET",
+                f"/get-chat/{self._closed_chat_id}",
+                timeout=max(0.1, deadline - loop.time()),
+            )
+            metrics = self._metrics(chat.get("chat_cost"))
+            if metrics and metrics.get("cost_cents", -1) >= 0:
+                return metrics
+        return self._metrics(None)
+
+    async def target_metrics(self) -> dict[str, Any] | None:
+        """The closed chat's id and what Retell billed for it, in cents. The cost is optional: when it can't be read
+        within the bound, for any reason, it is left out and the trial stands."""
+        if self._closed_chat_id is None:
+            return None
+        try:
+            return await asyncio.wait_for(self._billed_metrics(), _COST_TIMEOUT_SECONDS)
+        except Exception as exc:  # noqa: BLE001 - an optional figure never fails a finished trial
+            logger.warning("retell_chat_cost_unavailable: %s", type(exc).__name__)
+            return self._metrics(None)
 
 
 class RetellChatCallRunner:
@@ -399,6 +448,9 @@ class RetellChatCallRunner:
             self._context.bundle_dir,
             getattr(scenario, "source_scenario_key", None) or scenario.scenario_key,
         )
+        # What the caller is told moves with the world when the scheduler moved this trial.
+        metadata = getattr(self._context.job, "metadata", None)
+        document = dated_document(document, metadata, scenario.scenario_key)
         conversation_scenario = _conversation_scenario(document)
         target_world = tool_world(
             self._context.bundle_dir,
@@ -511,6 +563,12 @@ class RetellChatCallRunner:
             duration_ms=_duration_ms(started, ended),
             transcript_artifact=transcript_id,
             messages=tuple(transcript.canonical_messages()),
+            target_metrics=(
+                None
+                if self._context.stop_requested()
+                or not hasattr(wrapper, "target_metrics")
+                else await wrapper.target_metrics()
+            ),
         )
         if isinstance(failure, CallCancelled):
             failure.partial = replace(outcome, stop_reason="user_canceled")

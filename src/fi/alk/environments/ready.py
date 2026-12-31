@@ -1,6 +1,6 @@
 """Seal the ready environments a release ships, one archive each, with the list naming them.
 
-    python -m fi.alk.environments.ready --out DIR --postgres-dsn DSN [--world NAME ...]
+    python -m fi.alk.environments.ready --out DIR --postgres-dsn DSN [--jobs N] [--world NAME ...]
     python -m fi.alk.environments.ready --write-splits [--world NAME ...]
 
 The ready environments are the vertical environments of this package's README; the MCP
@@ -10,6 +10,12 @@ and sealed as its own `build` would, with the suite proved on PostgreSQL, then p
 archive with its SHA-256 and both release digests. A world that cannot be sealed is held back: the list
 names it under `held_back` with the reason, and the other worlds still ship. The release workflow attaches all of them to a
 GitHub release, and the platform registers what the list names on every deploy.
+
+Worlds are sealed `--jobs` at a time (`ALK_READY_JOBS`; default the smaller of 4 and the CPU count),
+each in its own process: a seal proves its suite in its own databases (`alk_proof_<random>`), roles
+and temporary folders and writes only its own archive, so seals share nothing but the server. The
+list is the same whatever the number and order they finish in. A line on stderr says when each world
+starts and how long it took.
 
 Each ready suite commits its canonical train/test assignments in `suite/splits.json`;
 sealing validates that source ledger, so a release never moves a split. `--write-splits`
@@ -23,6 +29,7 @@ so a world that did not change between releases is not registered again.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import gzip
 import hashlib
 import importlib
@@ -32,6 +39,7 @@ import os
 import sys
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -134,7 +142,11 @@ def seal(world: str, out: Path, *, postgres_dsn: str) -> dict[str, Any]:
         sealed = Path(scratch)
         environment = build_environment(here, sealed / "environment")
         suite = build_suite(
-            here, sealed / "suite", sealed / "environment", postgres_dsn=postgres_dsn
+            here,
+            sealed / "suite",
+            sealed / "environment",
+            postgres_dsn=postgres_dsn,
+            trusted_source=True,
         )
         body = pack(sealed)
     if len(body) > MAX_ARCHIVE_BYTES:
@@ -155,6 +167,102 @@ def seal(world: str, out: Path, *, postgres_dsn: str) -> dict[str, Any]:
     }
 
 
+# What one seal came to: its list entry, or the reason it is held back, and the seconds it took.
+Outcome = tuple[dict[str, Any] | None, str | None, float]
+
+
+def default_jobs() -> int:
+    """`ALK_READY_JOBS`, else the smaller of 4 and the CPU count."""
+    value = os.environ.get("ALK_READY_JOBS", "").strip()
+    return int(value) if value else min(4, os.cpu_count() or 1)
+
+
+def _log(line: str) -> None:
+    print(line, file=sys.stderr, flush=True)
+
+
+def _took(seconds: float) -> str:
+    minutes, seconds = divmod(round(seconds), 60)
+    return f"{minutes}m{seconds:02d}s"
+
+
+def _seal_one(world: str, out: Path, postgres_dsn: str) -> Outcome:
+    """Seal one world; a `ReleaseError` holds it back, anything else aborts the release. Runs in
+    a worker process, so it returns the reason rather than raising: a `ReleaseError` does not
+    survive pickling."""
+    _log(f"sealing {world}")
+    started = time.monotonic()
+    try:
+        entry = seal(world, out, postgres_dsn=postgres_dsn)
+    except ReleaseError as exc:
+        return None, f"{exc.code}: {exc.detail}", time.monotonic() - started
+    return entry, None, time.monotonic() - started
+
+
+def _executor(jobs: int) -> concurrent.futures.Executor:
+    """Seals are CPU bound (each proves a hundred scenarios in Python), so each runs in its own
+    process. Spawned, not forked: a fork would copy the handler pool's threads and pipes."""
+    import multiprocessing
+
+    return concurrent.futures.ProcessPoolExecutor(
+        max_workers=jobs, mp_context=multiprocessing.get_context("spawn")
+    )
+
+
+def _seal_all(
+    worlds: tuple[str, ...], out: Path, *, postgres_dsn: str, jobs: int
+) -> list[Outcome]:
+    """Each world's outcome, in the order of `worlds`. As one sealed in sequence: a world that
+    raises anything but a `ReleaseError` aborts the release; the worlds not started yet are
+    cancelled, the ones running finish (dropping their databases) and the first such error, in the
+    order of `worlds`, is raised."""
+    if jobs < 1:
+        raise ValueError("jobs must be at least 1")
+    jobs = min(jobs, len(worlds)) or 1
+    total, started = len(worlds), time.monotonic()
+    outcomes: dict[str, Outcome] = {}
+
+    def done(world: str, outcome: Outcome) -> None:
+        outcomes[world] = outcome
+        entry, reason, seconds = outcome
+        where = f"in {_took(seconds)} ({len(outcomes)}/{total})"
+        _log(
+            f"sealed {world} {where}"
+            if entry is not None
+            else f"held back {world} {where}: {(reason or '').splitlines()[0]}"
+        )
+
+    _log(f"sealing {total} ready environments, {jobs} at a time")
+    if jobs == 1:
+        for world in worlds:
+            done(world, _seal_one(world, out, postgres_dsn))
+    else:
+        failures: dict[str, BaseException] = {}
+        with _executor(jobs) as pool:
+            futures = {
+                pool.submit(_seal_one, world, out, postgres_dsn): world
+                for world in worlds
+            }
+            for future in concurrent.futures.as_completed(futures):
+                world = futures[future]
+                if future.cancelled():
+                    continue
+                try:
+                    done(world, future.result())
+                except BaseException as exc:  # noqa: BLE001 - re-raised below
+                    failures[world] = exc
+                    _log(f"failed {world}: {exc!r}; cancelling the worlds not started")
+                    for other in futures:
+                        other.cancel()
+        if failures:
+            raise failures[next(world for world in worlds if world in failures)]
+    _log(
+        f"sealed {sum(entry is not None for entry, _, _ in outcomes.values())} of {total}"
+        f" ready environments in {_took(time.monotonic() - started)}"
+    )
+    return [outcomes[world] for world in worlds]
+
+
 def publish(
     out: Path,
     *,
@@ -162,8 +270,10 @@ def publish(
     version: str,
     revision: str,
     worlds: tuple[str, ...] = READY_ENVIRONMENTS,
+    jobs: int = 1,
 ) -> dict[str, Any]:
-    """Seal `worlds` into `out` and write the list; `out` must be empty or missing."""
+    """Seal `worlds` into `out`, `jobs` at a time, and write the list; `out` must be empty or
+    missing. The list names them in the order of `worlds` whatever order they finish in."""
     if not postgres_dsn:
         raise ReleaseError(
             "ready_environment_unproved",
@@ -174,12 +284,13 @@ def publish(
         raise ReleaseError("ready_environment_invalid", f"{out} is not empty")
     # A world that cannot be sealed is held back from this release with its reason; the others
     # still ship. A release with nothing to ship fails.
-    environments, held_back = [], {}
-    for world in worlds:
-        try:
-            environments.append(seal(world, out, postgres_dsn=postgres_dsn))
-        except ReleaseError as exc:
-            held_back[world] = f"{exc.code}: {exc.detail}"
+    outcomes = _seal_all(worlds, out, postgres_dsn=postgres_dsn, jobs=jobs)
+    environments = [entry for entry, _, _ in outcomes if entry is not None]
+    held_back = {
+        world: reason
+        for world, (_, reason, _) in zip(worlds, outcomes)
+        if reason is not None
+    }
     if not environments:
         raise ReleaseError(
             "ready_environment_none",
@@ -216,6 +327,13 @@ def main(argv: list[str] | None = None) -> int:
         "--revision", default="", help="the kit commit these are built from"
     )
     parser.add_argument(
+        "--jobs",
+        type=int,
+        default=None,
+        help="worlds sealed at once, each in its own process (default: $ALK_READY_JOBS, else"
+        " the smaller of 4 and the CPU count); 1 seals them one after another",
+    )
+    parser.add_argument(
         "--world",
         action="append",
         choices=READY_ENVIRONMENTS,
@@ -237,12 +355,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.out is None:
         parser.error("--out is required")
     try:
+        jobs = default_jobs() if args.jobs is None else args.jobs
+    except ValueError:
+        parser.error("ALK_READY_JOBS must be a whole number")
+    if jobs < 1:
+        parser.error("--jobs must be at least 1")
+    try:
         manifest = publish(
             args.out,
             postgres_dsn=args.postgres_dsn or "",
             version=args.version,
             revision=args.revision,
             worlds=worlds,
+            jobs=jobs,
         )
     except ReleaseError as exc:
         print(json.dumps({"error": exc.code, "detail": exc.detail}), file=sys.stderr)

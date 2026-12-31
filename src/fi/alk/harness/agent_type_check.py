@@ -529,7 +529,7 @@ def _packages_used(path: Path) -> set[str] | None:
     return found
 
 
-def _is_python_manifest(path: Path) -> bool:
+def is_python_manifest(path: Path) -> bool:
     name = path.name.lower()
     return name == "pyproject.toml" or (
         name.startswith("requirements") and name.endswith(".txt")
@@ -716,7 +716,7 @@ def _may_name_a_tool(path: Path, size: int, left: list[int]) -> bool:
     ``_UNREAD_SEARCH_TOTAL``, one that can't be read, or a path that isn't a regular file. So may
     a ``package.json``: the packages it lists aren't among these names.
     """
-    if path.name == "package.json" or _is_python_manifest(path):
+    if path.name == "package.json" or is_python_manifest(path):
         return True
     if size > _LARGEST_UNREAD_SEARCHED or size > left[0]:
         return True
@@ -780,7 +780,7 @@ def browser_scan(
 def _is_read(path: Path) -> bool:
     return (
         path.name == "package.json"
-        or _is_python_manifest(path)
+        or is_python_manifest(path)
         or path.suffix == ".py"
         or path.suffix in _SCRIPT_SUFFIXES
     )
@@ -907,7 +907,7 @@ def _tools_in(
                     cut["package_unreadable"] += 1
                 else:
                     found |= packages
-            elif _is_python_manifest(path):
+            elif is_python_manifest(path):
                 packages = _python_manifest_packages(path)
                 if packages is None:
                     cut["package_unreadable"] += 1
@@ -1033,6 +1033,41 @@ def _walked(root: Path, subfolder: str) -> tuple[frozenset[Path], bool]:
             len(found),
         )
     return found, bool(limit_cut and limit_cut[0])
+
+
+def code_the_agent_reaches_wide(
+    source_root: Path, subfolder: str
+) -> tuple[list[Path], bool]:
+    """Files outside the agent's folder reached using bundling's wider import walk defaults.
+
+    Returns ``(reached, walk_cut)`` where ``walk_cut`` is True when a walk limit left
+    code unread.
+    """
+    root = Path(source_root).resolve()
+    folder = agent_folder(root, subfolder)
+    above = [
+        path
+        for parent in folder.parents
+        if is_within(parent, root)
+        for path in _files_in(parent)
+        if not _not_the_agent_file(path.name)
+    ]
+    limit_cut: list[bool] = []
+    walked = sorted(
+        imported_by_agent(
+            root,
+            subfolder,
+            parse_limit=LARGEST_PARSED_MODULE,
+            parse_budget=ParseBudget(_WALKED_PARSED * 4),
+            script_budget=ParseBudget(_WALKED_SCRIPTS * 4),
+            import_limit=_WALKED_IMPORTS * 4,
+            lookup_limit=_WALKED_LOOKUPS * 4,
+            limit_cut=limit_cut,
+            search_total=_WALKED_SEARCHED * 2,
+            search_file_limit=_LARGEST_UNREAD_SEARCHED,
+        )
+    )
+    return [*above, *walked], bool(limit_cut and limit_cut[0])
 
 
 def code_the_agent_reaches(source_root: Path, subfolder: str) -> list[Path]:

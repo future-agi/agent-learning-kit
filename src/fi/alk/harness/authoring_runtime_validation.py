@@ -26,8 +26,6 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-import fi.alk
-
 from . import (
     bundle_v2,
     call_runner,
@@ -51,9 +49,17 @@ from .egress_failure import (
     runtime_endpoint_hosts,
     strip_egress_blocked_note,
 )
+from .browser_environment import remote_cua_surface
+from .chat_ingress_scan import has_alternative_ingress_for_unfillable_callable
 from .contract import AgentContract
-from .diagnostics import DiagnosticLocation, RepairOwner
+from .diagnostics import (
+    DiagnosticLocation,
+    RepairOwner,
+    UnfillableCallable,
+    unfillable_callables,
+)
 from .failure_reasons import (
+    REASON_OWNERS,
     FailureReason,
     ReasonCode,
     classify_env_missing,
@@ -61,13 +67,26 @@ from .failure_reasons import (
     classify_python_version,
     has_env_missing_signal,
     reason_of,
+    refusal_of,
 )
 from .prove import JUDGED_CODES
+from .releases import kit_version
 from .world.snapshot import world_state_digest
 from .catalogue import load_catalogue
 from .certification import CheckStatus
-from .generated_runtime import installed_frameworks
+from .generated_runtime import (
+    GeneratedRuntimeError,
+    installed_frameworks,
+    is_hosted_sandbox_execution,
+    repo_admits_shipped_python,
+)
 from .privilege import isolation_mode
+
+if TYPE_CHECKING:
+    from .hosted_entrypoint import ProcessWorldFactory
+    from .hosted_scheduler import Scenario
+    from .job import HarnessJob
+    from .process_runtime import EnvironmentRuntime, ProcessRuntimeProvider
 from .repair_controller import RepairAction, RepairOutcome
 from .voice_transport import detect_unsupported_voice_transport
 
@@ -215,7 +234,24 @@ def _require_scenario_request_variables(scenarios, bundle: Path, job, interface)
         )
 
 
-def _representative_chat_candidates(scenarios, bundle: Path) -> list[Any]:
+def _scenario_requires_tool_evidence(
+    scenario: Any, *, sends_starts_with: bool = True
+) -> bool:
+    """Whether ``scenario`` requires tool evidence under this job's opening-line setting."""
+    if getattr(scenario, "starts_with", None) and not sends_starts_with:
+        return bool(
+            getattr(
+                scenario,
+                "needs_tool_action",
+                getattr(scenario, "requires_tool_evidence", False),
+            )
+        )
+    return bool(getattr(scenario, "requires_tool_evidence", False))
+
+
+def _representative_chat_candidates(
+    scenarios, bundle: Path, *, sends_starts_with: bool = True
+) -> list[Any]:
     """Rank representative scenarios for seal chat verification.
 
     Prefers scenarios that exercise a broad real tool surface while deprioritizing
@@ -228,7 +264,9 @@ def _representative_chat_candidates(scenarios, bundle: Path) -> list[Any]:
     candidates = [
         scenario
         for scenario in scenarios
-        if getattr(scenario, "requires_tool_evidence", False)
+        if _scenario_requires_tool_evidence(
+            scenario, sends_starts_with=sends_starts_with
+        )
     ]
     if not candidates:
         return list(scenarios[:3])
@@ -315,6 +353,11 @@ def _write_runtime_evidence(
         "runtime-only agent tool effects are verified during calls, not setup certification",
         "chat readiness proves one representative ingress turn, not task success or every conversation path",
     ]
+    if held := getattr(manifest, "metadata", {}).get(bundle_v2.SCENARIO_INVARIANT_FAILURES):
+        limitations.append(
+            f"{len(held)} scenarios failed source invariants and cannot execute; "
+            "setup readiness counts only runnable scenarios"
+        )
     if chat_ingress is CheckStatus.NOT_APPLICABLE:
         limitations.append(
             "chat ingress is not applicable to voice or external connect-only runtimes"
@@ -349,16 +392,20 @@ def _write_runtime_evidence(
         from .source_data_invariants import ARTIFACT
 
         invariant_review = authoring / ARTIFACT
-        if (
-            invariant_review.is_file()
-            and json.loads(invariant_review.read_text()).get("status")
-            == "not_applicable"
-        ):
+        invariant_doc = (
+            json.loads(invariant_review.read_text())
+            if invariant_review.is_file()
+            else None
+        )
+        if isinstance(invariant_doc, dict) and invariant_doc.get("status") == "not_applicable":
             source_invariants = CheckStatus.NOT_APPLICABLE
-            limitations.append(
-                "No runtime SQL business tables were available for source invariants; "
-                "private application state is not certified by this check"
-            )
+            if remote_cua_surface(job) is not None and invariant_doc.get("reason"):
+                limitations.append(str(invariant_doc["reason"]))
+            else:
+                limitations.append(
+                    "No runtime SQL business tables were available for source invariants; "
+                    "private application state is not certified by this check"
+                )
         elif source_invariants_warnings:
             source_invariants = CheckStatus.NOT_APPLICABLE
             limitations.append(
@@ -577,7 +624,7 @@ def _with_judge_check(checks, authoring: Path):
 
 
 def _harness_version() -> str | None:
-    return None if fi.alk.__version__.startswith("0.0.0+") else fi.alk.__version__
+    return kit_version()
 
 
 def _write_generic_certificate(
@@ -703,6 +750,69 @@ def _invariants_violated(detail: str) -> tuple:
     )
 
 
+_REFUSAL_DIAGNOSTICS = {
+    RepairOwner.UNSUPPORTED: "unsupported_source_construct",
+    RepairOwner.SOURCE: "invalid_source_construct",
+}
+
+
+def _extract_error_origin(
+    exc: BaseException | None,
+) -> tuple[str | None, str | None, str | None]:
+    """Extract closed ``(error_type, stage, code)`` metadata without retaining ``exc``."""
+    current = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, GeneratedRuntimeError):
+            return ("GeneratedRuntimeError", "plan", None)
+        if isinstance(current, process_runtime.ProcessRuntimeError):
+            return ("ProcessRuntimeError", current.stage, current.code)
+        origin_type = getattr(current, "origin_error_type", None)
+        if origin_type is not None:
+            return (
+                origin_type,
+                getattr(current, "origin_stage", None),
+                getattr(current, "origin_code", None),
+            )
+        current = current.__cause__
+    return (None, None, None)
+
+
+def _is_evaluated_python_version_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` originated from plan-time or build/runtime_unsupported checks."""
+    origin_type, origin_stage, origin_code = _extract_error_origin(exc)
+    if origin_type == "GeneratedRuntimeError":
+        return True
+    if origin_type == "ProcessRuntimeError":
+        return origin_stage == "build" and origin_code == "runtime_unsupported"
+    return False
+
+
+def _is_evaluated_python_version_refusal(
+    exc: BaseException,
+    reason: FailureReason | None = None,
+) -> bool:
+    """Return True when a ``PYTHON_VERSION_UNSUPPORTED`` error came from an evaluated
+    plan-time or build/runtime_unsupported check rather than an ordinary ``build_failed``
+    pip/uv log."""
+    origin_type, origin_stage, origin_code = _extract_error_origin(exc)
+    if origin_type is not None:
+        if origin_type == "GeneratedRuntimeError":
+            return True
+        return (
+            origin_type == "ProcessRuntimeError"
+            and origin_stage == "build"
+            and origin_code == "runtime_unsupported"
+        )
+    resolved = reason if reason is not None else reason_of(exc)
+    return bool(
+        resolved is not None
+        and resolved.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+        and resolved.evaluated_python_refusal
+    )
+
+
 def _fallback_diagnostic(error, *, authoring: Path | None = None):
     from .diagnostics import HarnessDiagnostic
     from .job import HarnessStage
@@ -780,6 +890,17 @@ def _fallback_diagnostic(error, *, authoring: Path | None = None):
     ):
         code = "generated_storage_declaration_missing"
         stage = HarnessStage.BUILDING_ENVIRONMENT
+    elif (refusal := refusal_of(error)) is not None:
+        code = _REFUSAL_DIAGNOSTICS[REASON_OWNERS[refusal.code]]
+        stage = HarnessStage.BUILDING_ENVIRONMENT
+    elif (
+        is_hosted_sandbox_execution()
+        and (resolved_reason := reason_of(error)) is not None
+        and resolved_reason.code is ReasonCode.PYTHON_VERSION_UNSUPPORTED
+        and _is_evaluated_python_version_refusal(error, resolved_reason)
+    ):
+        code = "python_version_unsupported"
+        stage = HarnessStage.BUILDING_ENVIRONMENT
     elif error.phase == "runtime" or _looks_like_runtime_plan_failure(normalized):
         code = "generated_runtime_plan_invalid"
         stage = HarnessStage.BUILDING_ENVIRONMENT
@@ -839,6 +960,25 @@ def missing_module_names(detail: str) -> set[str]:
         for python_name, node_name in _MISSING_MODULE_RE.findall(detail)
         if not (python_name or node_name).startswith((".", "/"))
     }
+
+
+def _unfillable_callable_has_alternative_ingress(
+    source: Path, authoring: Path, failed_methods: frozenset[str]
+) -> bool:
+    try:
+        saved = AgentContract.model_validate_json(
+            (authoring / "contract.json").read_text(encoding="utf-8")
+        )
+        return has_alternative_ingress_for_unfillable_callable(
+            source, saved, failed_methods=failed_methods
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(
+            "runtime validation: could not check the source for another chat entry "
+            f"({type(exc).__name__}); the unfillable callable goes to repair",
+            flush=True,
+        )
+        return True
 
 
 def unexcludable_secret_files(detail: str) -> list[str]:
@@ -931,6 +1071,7 @@ def _needs_runtime_plan_repair(diagnostics) -> bool:
         "generated_runtime_plan_invalid",
         "chat_ingress_configuration_invalid",
         "chat_ingress_timeout",
+        "local_companion_service_unavailable",
         "process_dependency_timeout",
         "tool_endpoint_unreachable",
     }
@@ -993,6 +1134,9 @@ class RuntimeValidationError(RuntimeError):
         unconfirmed_proxy_blocked_hosts: Sequence[str] = (),
         retryable_probe_candidate: bool = False,
         reason: FailureReason | None = None,
+        origin_error_type: str | None = None,
+        origin_stage: str | None = None,
+        origin_code: str | None = None,
     ):
         self.phase = phase
         self.diagnostics = tuple(diagnostics)
@@ -1008,6 +1152,9 @@ class RuntimeValidationError(RuntimeError):
         )
         self.retryable_probe_candidate = retryable_probe_candidate
         self.reason: FailureReason | None = reason
+        self.origin_error_type: str | None = origin_error_type
+        self.origin_stage: str | None = origin_stage
+        self.origin_code: str | None = origin_code
         self.process_evidence = ""
         self.target_process_evidence = ""
         super().__init__(detail)
@@ -1053,6 +1200,9 @@ def _with_egress_note(
         blocked_egress_notes=normalized_hosts,
         unconfirmed_proxy_blocked_hosts=error.unconfirmed_proxy_blocked_hosts,
         reason=error.reason,
+        origin_error_type=error.origin_error_type,
+        origin_stage=error.origin_stage,
+        origin_code=error.origin_code,
     )
     annotated.process_evidence = error.process_evidence
     annotated.target_process_evidence = error.target_process_evidence
@@ -1114,9 +1264,9 @@ def _cua_certification_repair_phase(
             return "environment"
         if code in _SCENARIO_REPAIRABLE_CUA_CERT_CODES:
             continue
-        if (
-            code == "cua_certification_failed:reset_idempotency"
-            and "world state digest did not change" in detail.lower()
+        if code == "cua_certification_failed:reset_idempotency" and (
+            "world state digest did not change" in detail.lower()
+            or "expects_no_mutation cap exceeded" in detail.lower()
         ):
             continue
         return "environment"
@@ -1202,6 +1352,28 @@ def _reseal_bundle_manifest(
         encoding="utf-8",
     )
     return sealed
+
+
+# What a build records in a bundle's metadata about a provider agent; a certify-only reseal carries each over.
+PROVIDER_METADATA_KEYS = ("provider_import", "provider_lifecycle", "provider_connect_only")
+
+
+def seal_provider_metadata(
+    bundle: Path, manifest: Any, provider_metadata: Mapping[str, Any] | None
+) -> Any:
+    """Seal into ``bundle`` each provider record of ``provider_metadata`` its manifest lacks.
+
+    Done before the runtime evidence is written, so the certificate is issued for the digest that holds them.
+    """
+    missing = {
+        key: dict(value)
+        for key in PROVIDER_METADATA_KEYS
+        if isinstance(value := (provider_metadata or {}).get(key), dict)
+        and not isinstance(manifest.metadata.get(key), dict)
+    }
+    if not missing:
+        return manifest
+    return _reseal_bundle_manifest(bundle, metadata_updates=missing)
 
 
 def stamp_certified_bundle_rl_eligibility(
@@ -2165,15 +2337,99 @@ async def _certify_surface(
     ]
     if not failing_checks:
         failing_checks = [check for check in report.checks if not check.passed]
-    soft_problems = tuple(
+    soft_problems = _run_cua_cert_soft_problems(failing_checks)
+    return False, "cua_certification_failed", soft_problems
+
+
+def _format_cua_cert_detail(check: Any) -> str:
+    """Format a CUA certification check failure detail for repair, preserving ``check.detail`` as prefix."""
+    from .outbound import redact_outbound_text
+
+    base = str(getattr(check, "detail", "") or "")
+    evidence = getattr(check, "evidence", None)
+    if not isinstance(evidence, Mapping):
+        return base
+    facts: list[str] = []
+    scenarios_map = evidence.get("scenarios")
+    if isinstance(scenarios_map, Mapping):
+        for key, info in scenarios_map.items():
+            if not isinstance(info, Mapping):
+                continue
+            parts: list[str] = []
+            step_errors = [
+                str(e).strip()
+                for e in (info.get("step_errors") or ())
+                if str(e).strip()
+            ]
+            if step_errors:
+                parts.append("step_errors=" + "; ".join(step_errors[:3]))
+            failed_det_entries = [
+                v
+                for v in (info.get("verifiers") or ())
+                if isinstance(v, Mapping)
+                and not v.get("passed")
+                and str(v.get("kind") or "").strip().lower()
+                not in ("visual", "web_judge")
+            ]
+            failed_det = [
+                f"{v.get('name') or v.get('kind')}({v.get('kind')})"
+                for v in failed_det_entries
+            ]
+            if failed_det:
+                verifiers_text = "failed_verifiers=" + ", ".join(failed_det[:5])
+                if info.get("has_browser") is False and any(
+                    str(v.get("kind") or "").strip().lower()
+                    in {"dom", "url", "download", "network"}
+                    for v in failed_det_entries
+                ):
+                    verifiers_text += (
+                        " (desktop-only world has no browser; replace with file/db verifiers)"
+                    )
+                parts.append(verifiers_text)
+            pert_err = str(info.get("perturbation_error") or "").strip()
+            if pert_err:
+                parts.append(pert_err)
+            if parts:
+                facts.append(f"{key}: {'; '.join(parts)}")
+    per_scenario = evidence.get("per_scenario")
+    seen_cheat = False
+    if isinstance(per_scenario, Mapping):
+        for key, item in per_scenario.items():
+            if not isinstance(item, Mapping):
+                continue
+            sub_ev = item.get("evidence")
+            if isinstance(sub_ev, Mapping):
+                sub_failures = [
+                    str(f).strip()
+                    for f in (sub_ev.get("failures") or ())
+                    if str(f).strip()
+                ]
+                if sub_failures:
+                    seen_cheat = True
+                    facts.append(f"{key}: {', '.join(sub_failures[:6])}")
+    if not seen_cheat:
+        top_failures = [
+            str(f).strip()
+            for f in (evidence.get("failures") or ())
+            if str(f).strip()
+        ]
+        if top_failures:
+            facts.append("failures=" + ", ".join(top_failures[:6]))
+    if not facts:
+        return base
+    extra = redact_outbound_text(" | ".join(facts))[:600].strip()
+    return f"{base} [{extra}]" if extra else base
+
+
+def _run_cua_cert_soft_problems(failing_checks: Sequence[Any]) -> tuple[RepairProblem, ...]:
+    return tuple(
         RepairProblem(
             code=f"cua_certification_failed:{check.name}",
-            detail=check.detail,
+            detail=_format_cua_cert_detail(check),
             severity="soft",
         )
         for check in failing_checks
     )
-    return False, "cua_certification_failed", soft_problems
 
 
 def _unsupported_chat_ingress_error(
@@ -2382,6 +2638,120 @@ def _readiness_probe_opening_message(contract) -> str:
     return "Hello"
 
 
+def _find_spawn_infrastructure_diagnostic(
+    diagnostics: tuple[Any, ...],
+) -> Any | None:
+    return next(
+        (
+            item
+            for item in diagnostics
+            if getattr(item, "code", None) == "runtime_spawn_infrastructure_failed"
+        ),
+        None,
+    )
+
+
+def _spawn_infrastructure_failure(
+    exc: BaseException,
+    *,
+    detail: str,
+    diagnostic: Any,
+) -> Any:
+    from .job import FailureDomain, HarnessFailure, HarnessStage
+    from .process_runtime import ProcessRuntimeError
+
+    return HarnessFailure(
+        domain=FailureDomain.INFRASTRUCTURE,
+        stage=HarnessStage.BUILDING_ENVIRONMENT,
+        code=(
+            exc.code
+            if isinstance(exc, ProcessRuntimeError) and exc.code
+            else "spawn_failed"
+        ),
+        message=detail,
+        retryable=diagnostic.retryable,
+        cause=exc.cause if isinstance(exc, ProcessRuntimeError) else None,
+    )
+
+
+def early_readiness_refusal(
+    exc: RuntimeValidationError,
+    *,
+    job: HarnessJob,
+    source: Path,
+    authoring: Path,
+) -> HarnessFailure | None:
+    """Return a terminal failure only when end-of-build repair cannot fix ``exc``."""
+    from .diagnostics import RepairOwner
+    from .input_requests import InputPolicy
+    from .job import FailureDomain, HarnessFailure, HarnessStage
+    from .repair_controller import (
+        CandidateObservation,
+        RepairAction,
+        RepairController,
+        RepairPhase,
+    )
+
+    if _is_soft_only_error(exc) or exc.input_request is not None:
+        return None
+    diagnostics = exc.diagnostics or (_fallback_diagnostic(exc, authoring=authoring),)
+    phase = (
+        RepairPhase.SCENARIOS
+        if exc.phase == "scenarios"
+        else RepairPhase.RUNTIME
+        if exc.phase == "runtime"
+        else RepairPhase.ENVIRONMENT
+    )
+    decision = RepairController(input_policy=InputPolicy.from_job(job)).decide(
+        CandidateObservation(
+            candidate_hash=_generic_candidate_hash(source, authoring),
+            phase=phase,
+            diagnostics=diagnostics,
+        ),
+        error=exc,
+        source=source,
+    )
+    if decision.action is not RepairAction.REJECT:
+        return None
+    if refusal_of(exc) is not None and kit_adapt.applicable(
+        kit_adapt.AdaptContext(
+            job=job,
+            source=source,
+            authoring=authoring,
+            exc=exc,
+            diagnostics=tuple(diagnostics),
+            validate=validate_once,
+            headroom=lambda: None,
+        )
+    ):
+        return None
+    if exc.failure is not None:
+        return exc.failure
+    refusal = refusal_of(exc)
+    reason = exc.reason or refusal
+    code = (
+        reason.code.value
+        if reason is not None
+        else (diagnostics[0].code if diagnostics else f"early_readiness_{exc.phase}")
+    )
+    owner = diagnostics[0].owner if diagnostics else RepairOwner.ENVIRONMENT
+    domain = (
+        diagnostics[0].domain
+        if refusal is not None
+        else FailureDomain.AGENT
+        if owner is RepairOwner.AGENT
+        else FailureDomain.ENVIRONMENT
+    )
+    return HarnessFailure(
+        domain=domain,
+        stage=HarnessStage.CONNECTING_AGENT,
+        code=code,
+        message=str(exc),
+        retryable=False,
+        cause=exc.cause,
+    )
+
+
 async def _probe_runtime_readiness(
     *,
     job,
@@ -2411,6 +2781,33 @@ async def _probe_runtime_readiness(
         raise RuntimeValidationError(
             "runtime", "generated_runtime_plan_invalid: unsupported chat ingress"
         )
+    if (
+        interface.kind == "command"
+        and contract.runtime is not None
+        and contract.runtime.command
+    ):
+        from .bundle_author_v2 import _is_streamlit_command
+        from .runtime_repair import command_entrypoint_not_cli_problem
+
+        if not _is_streamlit_command(contract.runtime.command):
+            if cli_problem := command_entrypoint_not_cli_problem(
+                contract.runtime, source
+            ):
+                from .diagnostics import HarnessDiagnostic
+                from .job import HarnessStage
+
+                raise RuntimeValidationError(
+                    "environment",
+                    cli_problem,
+                    diagnostics=(
+                        HarnessDiagnostic.create(
+                            stage=HarnessStage.CONNECTING_AGENT,
+                            component="chat_ingress",
+                            code="chat_ingress_failed",
+                            message=cli_problem,
+                        ),
+                    ),
+                )
     baseline = await factory.create(runtime, rng=random.Random(job.seed or 0))
     baseline_digest = _baseline_world_digest(baseline) if compare_baseline else None
     receipt = {
@@ -2465,11 +2862,30 @@ async def _probe_runtime_readiness(
         except RuntimeValidationError:
             raise
         except Exception as exc:
+            exc_diagnostics = tuple(getattr(exc, "diagnostics", ()))
+            reset_phase = "environment"
+            reset_failure = getattr(exc, "failure", None)
+            reset_detail = f"Readiness reset failed: {exc}"
+            if (
+                spawn_infra_diag := _find_spawn_infrastructure_diagnostic(
+                    exc_diagnostics
+                )
+            ) is not None:
+                reset_phase = "infrastructure"
+                if reset_failure is None:
+                    reset_failure = _spawn_infrastructure_failure(
+                        exc,
+                        detail=outbound.redact_outbound_text(
+                            reset_detail, extra_secret_values=redactions
+                        ),
+                        diagnostic=spawn_infra_diag,
+                    )
             raise RuntimeValidationError(
-                "environment",
-                f"Readiness reset failed: {exc}",
-                diagnostics=tuple(getattr(exc, "diagnostics", ())),
+                reset_phase,
+                reset_detail,
+                diagnostics=exc_diagnostics,
                 cause=exc.cause if isinstance(exc, ProcessRuntimeError) else None,
+                failure=reset_failure,
             ) from exc
         receipt["reset"] = "equivalent" if compare_baseline else "restarted"
         receipt["status"] = "passed"
@@ -2569,6 +2985,183 @@ class ValidationOutcome(int):
         return instance
 
 
+_REMOTE_CUA_ERROR_MAP: Mapping[str, str] = {
+    "target_auth_failed": "cua_endpoint_auth_failed",
+    "target_timeout": "cua_endpoint_timeout",
+    "target_protocol_error": "cua_endpoint_protocol_error",
+    "policy_protocol_error": "cua_endpoint_protocol_error",
+    "target_agent_failed": "cua_endpoint_unreachable",
+}
+_REMOTE_CUA_RETRYABLE_CODES = frozenset(
+    {"cua_endpoint_unreachable", "cua_endpoint_timeout"}
+)
+
+
+def _remote_cua_probe_error(
+    code: str,
+    raw_message: str,
+    *,
+    secrets: tuple[str, ...],
+) -> RuntimeValidationError:
+    from .diagnostics import HarnessDiagnostic
+    from .job import FailureDomain, HarnessFailure, HarnessStage
+
+    redacted = outbound.redact_outbound_text(
+        raw_message, extra_secret_values=secrets
+    )
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="cua_endpoint",
+        code=code,
+        message=raw_message,
+        secret_values=secrets,
+    )
+    failure = HarnessFailure(
+        domain=FailureDomain.AGENT,
+        stage=HarnessStage.CONNECTING_AGENT,
+        code=code,
+        message=redacted,
+        retryable=code in _REMOTE_CUA_RETRYABLE_CODES,
+    )
+    return RuntimeValidationError(
+        "runtime",
+        f"{code}: {redacted}",
+        diagnostics=(diagnostic,),
+        failure=failure,
+    )
+
+
+def _remote_cua_platform_error(
+    raw_message: str,
+    *,
+    secrets: tuple[str, ...] = (),
+) -> RuntimeValidationError:
+    from .diagnostics import HarnessDiagnostic
+    from .job import HarnessFailure, HarnessStage
+
+    redacted = outbound.redact_outbound_text(
+        raw_message, extra_secret_values=secrets
+    )
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+        component="cua_endpoint",
+        code="cua_surface_unavailable",
+        message=raw_message,
+        secret_values=secrets,
+    )
+    failure = HarnessFailure(
+        domain=diagnostic.domain,
+        stage=diagnostic.stage,
+        code=diagnostic.code,
+        message=redacted,
+        retryable=diagnostic.retryable,
+    )
+    return RuntimeValidationError(
+        "runtime",
+        f"{diagnostic.code}: {redacted}",
+        diagnostics=(diagnostic,),
+        failure=failure,
+    )
+
+
+async def _probe_remote_cua_endpoint(
+    *,
+    job: HarnessJob,
+    bundle: Path,
+    provider: ProcessRuntimeProvider,
+    runtime: EnvironmentRuntime,
+    factory: ProcessWorldFactory,
+    work: Path,
+    scenarios: Sequence[Scenario],
+    target_secret_values: Mapping[str, str] | None,
+    redaction_values: Mapping[str, str] | None = None,
+    deadline_s: float = 90.0,
+) -> CheckStatus:
+    """Prove a remote ``cua_endpoint`` over one real ``alk.cua-turn.v1`` round trip."""
+    from .hosted_scheduler import CallAborted
+    from .surface_agent import (
+        CUA_ENDPOINT_TOKEN_SECRET,
+        probe_endpoint,
+        surface_task_for,
+    )
+
+    await provider.reset(runtime, work_directory=work)
+    world = await factory.create(runtime, rng=random.Random(job.seed or 0))
+    browser = getattr(world, "browser_session", None)
+    desktop = getattr(world, "desktop_session", None)
+    if browser is None and desktop is None:
+        raise _remote_cua_platform_error(
+            "surface_unavailable: remote CUA validation world has no browser or desktop attached"
+        )
+
+    has_desktop = desktop is not None
+    job_metadata = getattr(job, "metadata", None)
+    representative = None
+    for candidate in sorted(
+        scenarios or (),
+        key=lambda item: str(getattr(item, "scenario_key", "") or ""),
+    ):
+        task = surface_task_for(
+            bundle,
+            candidate,
+            job_metadata,
+            has_desktop=has_desktop,
+        )
+        if str(task.get("instruction") or "").strip():
+            representative = candidate
+            break
+    if representative is None:
+        raise RuntimeValidationError(
+            "scenarios",
+            "Remote CUA validation requires a representative scenario with a surface instruction",
+        )
+
+    token = (target_secret_values or {}).get(CUA_ENDPOINT_TOKEN_SECRET)
+    secrets = tuple(
+        dict.fromkeys(
+            str(value)
+            for value in (
+                token,
+                *(
+                    redaction_values.values()
+                    if isinstance(redaction_values, Mapping)
+                    else ()
+                ),
+            )
+            if value
+        )
+    )
+    try:
+        episode = await probe_endpoint(
+            job,
+            bundle,
+            representative,
+            world,
+            token=token,
+            deadline_s=deadline_s,
+        )
+    except CallAborted as exc:
+        mapped = _REMOTE_CUA_ERROR_MAP.get(exc.code)
+        if mapped is not None:
+            raise _remote_cua_probe_error(
+                mapped, str(exc), secrets=secrets
+            ) from exc
+        raise _remote_cua_platform_error(str(exc), secrets=secrets) from exc
+
+    if episode.turns >= 1:
+        return CheckStatus.PASSED
+    if episode.status == "deadline_exceeded":
+        raise _remote_cua_probe_error(
+            "cua_endpoint_timeout",
+            f"cua_endpoint completed 0 turns ({episode.status})",
+            secrets=secrets,
+        )
+    raise _remote_cua_platform_error(
+        f"surface_observe_timeout: remote CUA surface failed before first turn ({episode.status})",
+        secrets=secrets,
+    )
+
+
 async def validate_once(
     job,
     source: Path,
@@ -2583,6 +3176,7 @@ async def validate_once(
     review=None,
     readiness_only: bool = False,
     preserve_authored: bool = False,
+    provider_metadata: Mapping[str, Any] | None = None,
 ) -> ValidationOutcome:
     """Certify the live runtime; preserve_authored keeps approved pre-run conversations unchanged."""
     from .bundle_author_v2 import author_bundle_v2
@@ -2591,11 +3185,16 @@ async def validate_once(
     from .contract import AgentContract
     from .hosted_entrypoint import ProcessWorldFactory, job_secret_purposes
     from .hosted_scheduler import _classify_ready, _run_phase
-    from .job import ProviderExecutionMode, SourceKind, provider_owns_tool_execution
+    from .job import (
+        ProviderExecutionMode,
+        SourceKind,
+        provider_owns_tool_execution,
+        provider_records_run_tools,
+    )
     from .process_preflight import preflight_bundle
     from .process_runtime import ProcessRuntimeError
     from .scenario_source import does_nothing, load_scenarios
-    from .source_data_invariants import author_invariants, check_invariants
+    from .source_data_invariants import SourceInvariantViolation, author_invariants, check_invariants
     from .tool_certification import ToolAvailability, certification_source, certify_tool_inventory
 
     broker_socket = None
@@ -2621,7 +3220,10 @@ async def validate_once(
         and getattr(getattr(job, "agent", None), "mode", None)
         is ProviderExecutionMode.CONNECT_ONLY
     )
-    provider_owned_tools = provider_owns_tool_execution(job)
+    # A certify-only job may not say how its agent runs; the bundle it reseals does.
+    provider_owned_tools = provider_records_run_tools(
+        provider_metadata
+    ) or provider_owns_tool_execution(job)
     generic = bool(
         isinstance(getattr(job, "metadata", None), dict)
         and job.metadata.get("generic_harness_v1") is True
@@ -2634,8 +3236,10 @@ async def validate_once(
         (authoring / "generic-harness" / "runtime-readiness.json").unlink(
             missing_ok=True
         )
+        if remote_cua_surface(job) is not None:
+            return ValidationOutcome(0)
     if generic:
-        from .certification import CheckStatus, GenericHarnessArtifactStore
+        from .certification import GenericHarnessArtifactStore
 
         artifact_root = authoring / "generic-harness"
         # A prior certified bundle is an output of validation, never an input to a fresh
@@ -2697,33 +3301,46 @@ async def validate_once(
         work = Path(root)
         from . import input_requests
 
+        from .process_diagnostics import filter_harness_diagnostic_redactions
+
         build_input_values = input_requests.sync_non_secret_build_inputs(job, authoring)
-        redactable_build_inputs = {
-            key: value
-            for key, value in build_input_values.items()
-            if len(value) >= outbound._SHORTEST_REDACTABLE_SECRET
-        }
+        redactable_build_inputs = (
+            filter_harness_diagnostic_redactions(
+                {
+                    key: value
+                    for key, value in build_input_values.items()
+                    if len(value) >= outbound._SHORTEST_REDACTABLE_SECRET
+                },
+                target_only=True,
+            )
+            or {}
+        )
         secrets = _prepare_runtime_work(
             job, work, secrets_path, local_runtime=local_runtime
         )
         raw_secrets = json.loads(secrets.read_text())
+        purposes = job_secret_purposes(job)
+        filtered_raw_secrets = (
+            filter_harness_diagnostic_redactions(raw_secrets, purposes=purposes) or {}
+        )
         # Redact both secrets and non-secret build inputs long enough not to be short config
         # values (e.g. "3") so user-supplied values never leak into LLM repair prompts without
-        # mangling timestamps and ordinary log text. Real secrets remain unfiltered at any length.
-        redaction_values = {**redactable_build_inputs, **raw_secrets}
+        # mangling timestamps and ordinary log text. Real secrets remain unfiltered at any length;
+        # verified non-secret target config shapes (e.g. DEFAULT_MODEL, DEFAULT_LLM_FAMILY, local
+        # bind HOST/PORT, plain toggles) are exempt from diagnostic redaction on target_provider
+        # secrets and non-secret build inputs alike.
+        redaction_values = {**redactable_build_inputs, **filtered_raw_secrets}
         process_logs = authoring / "generic-harness" / "process-logs"
         logs_before = set(process_logs.glob("*.log"))
         validation_error = None
         manifest = None
         from .hosted_entrypoint import peek_target_provider_secret_values
 
-        target_secret_values = peek_target_provider_secret_values(
-            secrets, job_secret_purposes(job)
-        )
+        target_secret_values = peek_target_provider_secret_values(secrets, purposes)
         secret_values = tuple(
             dict.fromkeys(
                 [
-                    *(str(value) for value in raw_secrets.values()),
+                    *(str(value) for value in filtered_raw_secrets.values()),
                     *redactable_build_inputs.values(),
                 ]
             )
@@ -2819,17 +3436,48 @@ async def validate_once(
             )
             egress_sensitive = False
             if review is not None:
-                # Only the source data review, against this world, while scenarios are written.
+                # Source data review against this world while scenarios are written,
+                # preceded once by the existing readiness probe on the running stack.
                 await provider.reset(runtimes[0], work_directory=work)
                 surface_lookup = getattr(provider, "world_surface", None)
-                world = await ProcessWorldFactory(
+                factory = ProcessWorldFactory(
                     work,
+                    bundle,
                     **(
                         {"surface_lookup": surface_lookup}
                         if surface_lookup is not None
                         else {}
                     ),
-                ).create(runtimes[0], rng=random.Random(job.seed or 0))
+                )
+                if (
+                    getattr(review, "_probe_readiness", False)
+                    and generic
+                    and not external_provider
+                    and remote_cua_surface(job) is None
+                ):
+                    contract = AgentContract.model_validate_json(
+                        (bundle / "contract.json").read_text(encoding="utf-8")
+                    )
+                    if contract.modality != "voice":
+                        clear_runtime_proxy_blocked_hosts(runtimes[0])
+                        egress_sensitive = True
+                        await _probe_runtime_readiness(
+                            job=job,
+                            source=source,
+                            authoring=authoring,
+                            manifest=manifest,
+                            contract=contract,
+                            provider=provider,
+                            runtime=runtimes[0],
+                            factory=factory,
+                            work=work,
+                            values=target_secret_values,
+                            redactions=redaction_values,
+                        )
+                        egress_sensitive = False
+                world = await factory.create(
+                    runtimes[0], rng=random.Random(job.seed or 0)
+                )
                 await review(world.read_only(), runtimes[0].endpoints)
                 return ValidationOutcome(0)
             # From here onward the generated build/start plan has succeeded. Failures belong to
@@ -2972,6 +3620,15 @@ async def validate_once(
                     collected_invariant_warnings.append(redacted)
                 return redacted
 
+            held_invariants: dict[str, list[str]] = {}
+            # --certify-only serves both a run cache miss and a strict, run-less validation.
+            run_seal = (
+                generic
+                and reuse_invariants_only
+                and not warn_on_source_invariants
+                and job.metadata.get("certify_only") is not True
+            )
+
             # A failure under an in-place reset is re-checked once against a full restart.
             in_place = os.environ.get("ALK_VALIDATION_RESET_IN_PLACE", "1") != "0"
 
@@ -2979,14 +3636,25 @@ async def validate_once(
                 suite = scenarios if suite is None else suite
                 failures: list[str] = []
                 diagnostics: list = []
+                carried_failures: list[tuple[str, Any]] = []
 
                 async def lane(own, against):
                     for scenario in own:
                         try:
                             await check_setup(scenario, invariants, against)
+                        except SourceInvariantViolation as exc:
+                            held_invariants[scenario.scenario_key] = [
+                                outbound.redact_outbound_text(
+                                    name, extra_secret_values=secret_values
+                                )
+                                for name in exc.names
+                            ]
                         except RuntimeValidationError as exc:
-                            failures.append(str(exc))
+                            text = str(exc)
+                            failures.append(text)
                             diagnostics.extend(exc.diagnostics)
+                            if exc.failure is not None:
+                                carried_failures.append((text, exc.failure))
                         else:
                             cleared.append(scenario)
 
@@ -2998,8 +3666,52 @@ async def validate_once(
                     )
                 )
                 if failures:
+                    combined_message = "\n".join(sorted(failures))
+                    aggregated_failure = None
+                    if carried_failures:
+                        from .job import FailureDomain
+
+                        ordered = sorted(
+                            carried_failures,
+                            key=lambda item: (
+                                0 if item[1].domain is not FailureDomain.AGENT else 1,
+                                item[0],
+                            ),
+                        )
+                        representative = ordered[0][1]
+                        if len(carried_failures) > 1:
+                            scenario_keys: set[str] = set()
+                            for _, item_failure in carried_failures:
+                                details = getattr(item_failure, "details", None) or {}
+                                key = details.get("scenario_key")
+                                if isinstance(key, str) and key:
+                                    scenario_keys.add(key)
+                                keys = details.get("scenario_keys")
+                                if isinstance(keys, (list, tuple, set)):
+                                    scenario_keys.update(
+                                        k for k in keys if isinstance(k, str) and k
+                                    )
+                            merged_details = {
+                                "scenario_keys": sorted(scenario_keys),
+                                "phase": (
+                                    getattr(representative, "details", None) or {}
+                                ).get("phase"),
+                            }
+                        else:
+                            merged_details = dict(
+                                getattr(representative, "details", None) or {}
+                            )
+                        aggregated_failure = representative.model_copy(
+                            update={
+                                "message": combined_message[:2000],
+                                "details": merged_details,
+                            }
+                        )
                     raise RuntimeValidationError(
-                        phase, "\n".join(sorted(failures)), diagnostics=diagnostics
+                        phase,
+                        combined_message,
+                        diagnostics=diagnostics,
+                        failure=aggregated_failure,
                     )
 
             async def check_setup(scenario, invariants, against=None):
@@ -3056,6 +3768,7 @@ async def validate_once(
                             raise RuntimeValidationError(
                                 "runtime",
                                 detail,
+                                cause=getattr(against, "unhealthy_cause", None),
                                 diagnostics=(
                                     HarnessDiagnostic.create(
                                         stage=HarnessStage.BUILDING_ENVIRONMENT,
@@ -3093,8 +3806,42 @@ async def validate_once(
                         },
                     )
                     if result.failure:
+                        from .diagnostics import HarnessDiagnostic
+                        from .job import FailureDomain, HarnessFailure, HarnessStage
+
+                        detail = f"{scenario.scenario_key}: {name}: {result.failure}"
+                        try:
+                            domain = FailureDomain(result.failure.domain)
+                        except ValueError:
+                            domain = FailureDomain.HARNESS
+                        diag_code = (
+                            "generated_setup_invalid"
+                            if name == "setup"
+                            else "ready_condition_invalid"
+                        )
+                        diagnostics = (
+                            HarnessDiagnostic.create(
+                                stage=HarnessStage.VALIDATING_SCENARIOS,
+                                component="runtime_validation",
+                                code=diag_code,
+                                message=detail,
+                            ),
+                        )
                         raise RuntimeValidationError(
-                            phase, f"{scenario.scenario_key}: {name}: {result.failure}"
+                            phase,
+                            detail,
+                            diagnostics=diagnostics,
+                            failure=HarnessFailure(
+                                domain=domain,
+                                stage=HarnessStage.VALIDATING_SCENARIOS,
+                                code=result.failure.code,
+                                message=detail,
+                                retryable=False,
+                                details={
+                                    "scenario_key": scenario.scenario_key,
+                                    "phase": name,
+                                },
+                            ),
                         )
                     if name == "setup":
                         source_key = (
@@ -3120,6 +3867,8 @@ async def validate_once(
                                 scenario_key=scenario.scenario_key,
                             )
                         except Exception as exc:
+                            if run_seal and isinstance(exc, SourceInvariantViolation):
+                                raise
                             detail = f"{scenario.scenario_key}: source data: {exc}"
                             if warn_on_source_invariants and isinstance(exc, ValueError):
                                 warned_scenario_ids.add(id(scenario))
@@ -3139,9 +3888,34 @@ async def validate_once(
                     if name == "ready":
                         verdict = _classify_ready(result.value)
                         if verdict.broken or not verdict.held:
+                            from .diagnostics import HarnessDiagnostic
+                            from .job import FailureDomain, HarnessFailure, HarnessStage
+
+                            detail = (
+                                f"{scenario.scenario_key}: ready precondition did not hold"
+                            )
                             raise RuntimeValidationError(
                                 phase,
-                                f"{scenario.scenario_key}: ready precondition did not hold",
+                                detail,
+                                diagnostics=(
+                                    HarnessDiagnostic.create(
+                                        stage=HarnessStage.VALIDATING_SCENARIOS,
+                                        component="runtime_validation",
+                                        code="ready_condition_invalid",
+                                        message=detail,
+                                    ),
+                                ),
+                                failure=HarnessFailure(
+                                    domain=FailureDomain.SIMULATOR,
+                                    stage=HarnessStage.VALIDATING_SCENARIOS,
+                                    code="ready_not_ready",
+                                    message=detail,
+                                    retryable=False,
+                                    details={
+                                        "scenario_key": scenario.scenario_key,
+                                        "phase": "ready",
+                                    },
+                                ),
                             )
 
             async def restart_for_agent_call(scenario) -> None:
@@ -3179,6 +3953,9 @@ async def validate_once(
                 )
                 await check_setups(invariants, active)
                 if generic:
+                    manifest = seal_provider_metadata(
+                        bundle, manifest, provider_metadata
+                    )
                     _write_runtime_evidence(
                         job=job,
                         authoring=authoring,
@@ -3194,7 +3971,8 @@ async def validate_once(
                     )
                     _freeze_certified_bundle(bundle, authoring)
                 return ValidationOutcome(len(scenarios))
-            if generic:
+
+            async def check_chat(suite):
                 from .chat_call_runner import (
                     _scenario_document,
                     _with_scenario_edits,
@@ -3204,7 +3982,19 @@ async def validate_once(
 
                 chat_ingress = CheckStatus.NOT_APPLICABLE
                 interface = contract.runtime.interface if contract.runtime else None
-                if contract.modality != "voice":
+                if remote_cua_surface(job) is not None:
+                    chat_ingress = await _probe_remote_cua_endpoint(
+                        job=job,
+                        bundle=bundle,
+                        provider=provider,
+                        runtime=runtime,
+                        factory=factory,
+                        work=work,
+                        scenarios=scenarios,
+                        target_secret_values=target_secret_values,
+                        redaction_values=redaction_values,
+                    )
+                elif contract.modality != "voice":
                     if interface is None or interface.kind not in {
                         "http",
                         "callable",
@@ -3215,15 +4005,38 @@ async def validate_once(
                             "runtime",
                             "generated_runtime_plan_invalid: unsupported chat ingress",
                         )
-                    if not scenarios:
-                        raise RuntimeValidationError(
-                            "environment",
-                            "Chat readiness requires a representative scenario",
+                    if not suite:
+                        if not held_invariants:
+                            raise RuntimeValidationError(
+                                "environment",
+                                "Chat readiness requires a representative scenario",
+                            )
+                        # Setup checks may have changed the world before every scenario was held.
+                        # Start the readiness probe from a fresh runtime baseline.
+                        await provider.reset(runtime, work_directory=work)
+                        await _probe_runtime_readiness(
+                            job=job,
+                            source=source,
+                            authoring=authoring,
+                            manifest=manifest,
+                            contract=contract,
+                            provider=provider,
+                            runtime=runtime,
+                            factory=factory,
+                            work=work,
+                            values=target_secret_values,
+                            redactions=redaction_values,
                         )
+                        return CheckStatus.PASSED
                     _require_scenario_request_variables(
-                        scenarios, bundle, job, interface
+                        suite, bundle, job, interface
                     )
-                    candidates = _representative_chat_candidates(scenarios, bundle)
+                    from .job import actors_on, job_actors_switch
+
+                    sends_starts_with = actors_on(job_actors_switch(job))
+                    candidates = _representative_chat_candidates(
+                        suite, bundle, sends_starts_with=sends_starts_with
+                    )
                     representative = candidates[0]
                     endpoint = runtime.endpoints.get("target_http")
                     if endpoint is None:
@@ -3232,7 +4045,9 @@ async def validate_once(
                             "generated_runtime_plan_invalid: target_http is absent",
                         )
                     egress_sensitive = True
-                    if getattr(representative, "requires_tool_evidence", False):
+                    if _scenario_requires_tool_evidence(
+                        representative, sends_starts_with=sends_starts_with
+                    ):
                         probe_order = list(candidates[:2])
                         if len(candidates) > 2 and candidates[-1] not in probe_order:
                             probe_order.append(candidates[-1])
@@ -3362,6 +4177,11 @@ async def validate_once(
                         work_directory=work,
                     )
                     chat_ingress = CheckStatus.PASSED
+                return chat_ingress
+
+            chat_ingress = CheckStatus.NOT_APPLICABLE
+            if generic and not run_seal:
+                chat_ingress = await check_chat(scenarios)
             phase = "environment"
             await provider.reset(runtime, work_directory=work)
             baseline = await factory.create(runtime, rng=random.Random(job.seed or 0))
@@ -3373,15 +4193,47 @@ async def validate_once(
                 )
                 invariants[:] = []
             else:
+                from .source_data_invariants import SourceInvariantReviewEmptyError
+
                 print("runtime validation: reviewing source data invariants", flush=True)
-                invariants[:] = await author_invariants(
-                    source,
-                    authoring,
-                    baseline.read_only(),
-                    endpoints=runtime.endpoints,
-                    reuse_only=reuse_invariants_only,
-                    allow_empty_on_reuse=warn_on_source_invariants,
-                )
+                try:
+                    invariants[:] = await author_invariants(
+                        source,
+                        authoring,
+                        baseline.read_only(),
+                        endpoints=runtime.endpoints,
+                        reuse_only=reuse_invariants_only,
+                        allow_empty_on_reuse=warn_on_source_invariants,
+                        remote_surface=remote_cua_surface(job),
+                    )
+                except SourceInvariantReviewEmptyError as exc:
+                    if warn_on_source_invariants:
+                        redacted = record_invariant_warning(str(exc))
+                        print(f"runtime validation: warning: {redacted}", flush=True)
+                        invariants[:] = []
+                    else:
+                        from .diagnostics import HarnessDiagnostic
+                        from .job import FailureDomain, HarnessFailure, HarnessStage
+
+                        diagnostic = HarnessDiagnostic.create(
+                            stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                            component="source_data_invariants",
+                            code="source_invariant_review_empty",
+                            message=str(exc),
+                        )
+                        failure = HarnessFailure(
+                            domain=FailureDomain.INFRASTRUCTURE,
+                            stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                            code="source_invariant_review_empty",
+                            message=str(exc),
+                            retryable=False,
+                        )
+                        raise RuntimeValidationError(
+                            phase,
+                            str(exc),
+                            diagnostics=(diagnostic,),
+                            failure=failure,
+                        ) from exc
                 # Review probes may have effects; none belongs in the test baseline.
                 await provider.reset(runtime, work_directory=work)
                 baseline = await factory.create(runtime, rng=random.Random(job.seed or 0))
@@ -3479,6 +4331,25 @@ async def validate_once(
                 f"invariants, complete in {time.monotonic() - started:.0f}s",
                 flush=True,
             )
+            runnable = [
+                one for one in scenarios if one.scenario_key not in held_invariants
+            ]
+            if generic and held_invariants:
+                # Publish held-case metadata on the manifest before chat readiness so the
+                # receipt carries the digest of the bundle that will be frozen.
+                manifest = manifest.model_copy(
+                    update={
+                        "metadata": {
+                            **manifest.metadata,
+                            bundle_v2.SCENARIO_INVARIANT_FAILURES: held_invariants,
+                        }
+                    }
+                )
+                manifest = manifest.model_copy(
+                    update={"digest": bundle_v2.seal_bundle_v2(manifest)}
+                )
+            if run_seal:
+                chat_ingress = await check_chat(runnable)
             if not readiness_only:
                 # While the stack is up, play each case's reference and controls through the
                 # service-backed and MCP Toolbox tools for real; never fails validation.
@@ -3494,6 +4365,11 @@ async def validate_once(
                         factory=factory,
                         work=work,
                         seed=job.seed or 0,
+                        **(
+                            {"allowed_keys": {one.scenario_key for one in runnable}}
+                            if held_invariants
+                            else {}
+                        ),
                     )
                 except Exception as exc:  # noqa: BLE001 - live proofs only add evidence
                     why = outbound.redact_outbound_text(
@@ -3557,17 +4433,22 @@ async def validate_once(
                     meta_updates["rl_eligible"] = False
                     if rl_blocked_reason:
                         meta_updates["rl_blocked_reason"] = rl_blocked_reason
+                if held_invariants:
+                    (bundle / bundle_v2.BUNDLE_V2_MANIFEST).write_text(
+                        manifest.model_dump_json(indent=2) + "\n", encoding="utf-8"
+                    )
                 if input_files_updated or cert_artifact.is_file() or meta_updates:
                     manifest = _reseal_bundle_manifest(
                         bundle, metadata_updates=meta_updates
                     )
+                manifest = seal_provider_metadata(bundle, manifest, provider_metadata)
                 _write_runtime_evidence(
                     job=job,
                     authoring=authoring,
                     manifest=manifest,
                     source=source,
                     stubbed_stdio_mcp=getattr(provider, "stubbed_stdio_mcp", False),
-                    count=len(scenarios),
+                    count=len(scenarios) - len(held_invariants),
                     external_provider=False,
                     tool_report=tool_report,
                     action_report=action_report,
@@ -3635,6 +4516,9 @@ async def validate_once(
                 blocked_egress_notes=exc.blocked_egress_notes,
                 unconfirmed_proxy_blocked_hosts=exc.unconfirmed_proxy_blocked_hosts,
                 reason=exc.reason,
+                origin_error_type=exc.origin_error_type,
+                origin_stage=exc.origin_stage,
+                origin_code=exc.origin_code,
             )
         except Exception as exc:
             from .input_needed import (
@@ -3642,9 +4526,26 @@ async def validate_once(
                 missing_inputs_from_exception,
             )
 
+            exc_diagnostics = tuple(getattr(exc, "diagnostics", ()))
+            exc_failure = getattr(exc, "failure", None)
+            redacted_detail = outbound.redact_outbound_text(
+                f"{type(exc).__name__}: {exc}", extra_secret_values=secret_values
+            )
             if "CERTIFICATE_VERIFY_FAILED" in str(exc):
                 # Generated data cannot repair the infrastructure trust store.
                 phase = "infrastructure"
+            if (
+                spawn_infra_diag := _find_spawn_infrastructure_diagnostic(
+                    exc_diagnostics
+                )
+            ) is not None:
+                phase = "infrastructure"
+                if exc_failure is None:
+                    exc_failure = _spawn_infrastructure_failure(
+                        exc,
+                        detail=redacted_detail,
+                        diagnostic=spawn_infra_diag,
+                    )
             detected_input = missing_inputs_from_exception(
                 exc,
                 failed_stage="validating_environment",
@@ -3655,16 +4556,18 @@ async def validate_once(
                     else ()
                 ),
             )
+            origin_error_type, origin_stage, origin_code = _extract_error_origin(exc)
             validation_error = RuntimeValidationError(
                 phase,
-                outbound.redact_outbound_text(
-                    f"{type(exc).__name__}: {exc}", extra_secret_values=secret_values
-                ),
-                diagnostics=tuple(getattr(exc, "diagnostics", ())),
+                redacted_detail,
+                diagnostics=exc_diagnostics,
                 cause=exc.cause if isinstance(exc, ProcessRuntimeError) else None,
-                failure=getattr(exc, "failure", None),
+                failure=exc_failure,
                 input_request=detected_input,
                 reason=reason_of(exc),
+                origin_error_type=origin_error_type,
+                origin_stage=origin_stage,
+                origin_code=origin_code,
             )
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
@@ -3815,9 +4718,21 @@ def _classify_validation_reason(
         npm_reason = classify_npm_lockfile(combined)
         if npm_reason is not None:
             return npm_reason
-        py_reason = classify_python_version(build_log=combined)
-        if py_reason is not None:
-            return py_reason
+        if is_hosted_sandbox_execution():
+            # Plan-time (GeneratedRuntimeError) and build/runtime_unsupported paths already
+            # evaluate repo_admits_shipped_python and leave reason=None when the repository
+            # stays repairable; do not re-attach a source-owned reason from logs.
+            if not _is_evaluated_python_version_error(exc):
+                job_source = getattr(job, "source", None)
+                subfolder = getattr(job_source, "subfolder", None)
+                if repo_admits_shipped_python(source, subfolder) is not True:
+                    py_reason = classify_python_version(build_log=combined)
+                    if py_reason is not None:
+                        return py_reason
+        else:
+            py_reason = classify_python_version(build_log=combined)
+            if py_reason is not None:
+                return py_reason
 
     if has_env_missing_signal(combined) and source.is_dir():
         try:
@@ -3934,6 +4849,16 @@ async def prove_on_sealed_runtime(
             from .scenario_tools import load_scenarios
             from .proofs import proof_key
 
+            held_metadata = manifest.metadata.get(bundle_v2.SCENARIO_INVARIANT_FAILURES)
+            if held_metadata:
+                if not isinstance(held_metadata, dict):
+                    raise ValueError("malformed scenario invariant failure metadata")
+                runnable = {proof_key(one) for one in load_scenarios(authoring)} - set(
+                    held_metadata
+                )
+                keys = runnable if keys is None else keys & runnable
+                if not keys:
+                    return {}
             cases = sum(
                 1
                 for one in load_scenarios(authoring)
@@ -4362,13 +5287,19 @@ async def play_this_attempt(
     factory,
     work: Path,
     seed: int,
+    allowed_keys: set[str] | None = None,
 ) -> dict[str, live_proof.LiveResult]:
     """Play this validation attempt's cases on its live runtime. Only this attempt's plays count: an earlier attempt's
     results are dropped first, since a repair between attempts may have changed the cases they were played on. After a
     held-case round that changed only some cases and nothing they share (`mark_replay`), only those are played again
     and the rest keep their results."""
     keys, removed = _replay_keys(authoring)
+    if keys is not None and allowed_keys is not None:
+        # A current hold supersedes a prior success even for an unchanged case.
+        removed.update(live_proof.load_live(authoring).keys() - allowed_keys)
     live_proof.forget_live(authoring, None if keys is None else keys | removed)
+    if allowed_keys is not None:
+        keys = allowed_keys if keys is None else keys & allowed_keys
     if keys is not None:
         print(
             f"runtime validation: proving again only the {len(keys)} cases the round changed",
@@ -4404,10 +5335,13 @@ def _invariants_the_ir_still_breaks(world, authoring: Path) -> list[str]:
         return []
 
 
-def _promote_data_store(contract, authoring: Path, candidate_dir: Path) -> int:
+def _promote_data_store(
+    contract, authoring: Path, candidate_dir: Path, *, new_schema_in: Path | None = None
+) -> int:
     """Copy only ``data_store`` from a candidate reading onto the saved contract, and save it.
 
-    Returns 0 when it was promoted, 1 when the candidate has none to give.
+    Returns 0 when it was promoted, 1 when the candidate has none to give. With ``new_schema_in`` (the source),
+    it also has none to give unless the bundle author finds every schema file it had there and at least one more.
     """
     from .contract import AgentContract, write_contract
 
@@ -4419,8 +5353,23 @@ def _promote_data_store(contract, authoring: Path, candidate_dir: Path) -> int:
     )
     if candidate.data_store is None or not candidate.data_store.kind.strip():
         return 1
-    payload = contract.model_dump()
-    payload["data_store"] = candidate.data_store.model_dump()
+    saved = contract.model_dump()
+    payload = {**saved, "data_store": candidate.data_store.model_dump()}
+    if new_schema_in is not None:
+        from .bundle_author_v2 import BundleAuthorError, _source_schema_paths
+
+        try:
+            had = set(_source_schema_paths(new_schema_in, contract=saved))
+            found = set(_source_schema_paths(new_schema_in, contract=payload))
+        except BundleAuthorError:
+            # A listed file the source does not hold would fail the next build as ours, not the source's.
+            found = had = set()
+        if not had < found:
+            print(
+                "runtime validation: data store not promoted: no new source schema file listed",
+                flush=True,
+            )
+            return 1
     write_contract(AgentContract.model_validate(payload), authoring)
     return 0
 
@@ -4718,9 +5667,14 @@ async def _validate_and_repair(
                     # patching or rebuild world.sqlite; seal cleanly as eval-only instead.
                     return 1
                 artifact_root = authoring / "generic-harness"
-                if generic and {item.code for item in _active_repair_diagnostics} == {
-                    "generated_storage_declaration_missing"
-                }:
+                from .chat_readiness import MISSING_POSTGRES_ROLE
+
+                repair_codes = {item.code for item in _active_repair_diagnostics}
+                role_missing = MISSING_POSTGRES_ROLE in repair_codes
+                if generic and (
+                    role_missing
+                    or repair_codes == {"generated_storage_declaration_missing"}
+                ):
                     from .cli import _understand
                     from .contract import AgentContract
 
@@ -4728,7 +5682,9 @@ async def _validate_and_repair(
                     contract = AgentContract.model_validate_json(
                         contract_path.read_text(encoding="utf-8")
                     )
-                    if contract.data_store is not None:
+                    # A missing declaration has nothing to recover once declared; a missing role has
+                    # no schema list to add a roles file to without one.
+                    if (contract.data_store is None) == role_missing:
                         return 1
                     # The contract can quote the source, so it is masked like the guidance, and
                     # left out if the masks can't be built.
@@ -4754,12 +5710,20 @@ async def _validate_and_repair(
                                 guidance=[
                                     guidance,
                                     (
-                                        "Inspect source to recover the missing data_store declaration. "
+                                        "Find the source SQL file that creates the missing role and add it "
+                                        "to data_store.schema_from, keeping every file already listed. List only "
+                                        "a file you have read in source: you cannot create one, and a path named "
+                                        "in documentation is not a file. If no source file creates the role, "
+                                        "submit data_store unchanged. Do not "
+                                        "invent a schema, a role or a grant, or change source behavior. Only "
+                                        "data_store will be promoted. Current contract:\n"
+                                        if role_missing
+                                        else "Inspect source to recover the missing data_store declaration. "
                                         "Record explicit filesystem, in_memory, none, or database storage "
                                         "only when source supports it. Do not invent a schema or change "
                                         "source behavior. Only data_store will be promoted. Current contract:\n"
-                                        + contract_text
-                                    ),
+                                    )
+                                    + contract_text,
                                 ],
                             )
                         )
@@ -4769,7 +5733,10 @@ async def _validate_and_repair(
 
                         try:
                             return _promote_data_store(
-                                contract, authoring, Path(candidate_dir)
+                                contract,
+                                authoring,
+                                Path(candidate_dir),
+                                new_schema_in=source if role_missing else None,
                             )
                         except ContractCredentialRefused as refused:
                             # Names the field, never the value; the contract stays as it was.
@@ -4963,6 +5930,7 @@ async def _validate_and_repair(
         last_validation = 0.0
         last_drivable: dict[str, str | None] | None = None
         unresolved_modules: set[str] = set()
+        unresolved_unfillable_callables: set[UnfillableCallable] = set()
         last_error: RuntimeValidationError | None = None
         ask_loop_headroom = MAX_QUESTIONS_PER_BUILD if policy.enabled else 0
         attempt = 0
@@ -5058,6 +6026,27 @@ async def _validate_and_repair(
                     )
                     raise
                 unresolved_modules |= missing_module_names(str(exc))
+                if current_unfillable := unfillable_callables(diagnostics):
+                    if repeated := current_unfillable & unresolved_unfillable_callables:
+                        print(
+                            "runtime validation: a repair did not resolve the unfillable "
+                            f"callable parameters ({', '.join(sorted(map(str, repeated)))}); not repairable",
+                            flush=True,
+                        )
+                        raise
+                    if not _unfillable_callable_has_alternative_ingress(
+                        source,
+                        authoring,
+                        frozenset(item.name for item in current_unfillable),
+                    ):
+                        print(
+                            "runtime validation: callable has unfillable required parameters "
+                            f"({', '.join(sorted(map(str, current_unfillable)))}) and no alternative "
+                            "chat ingress exists; not repairable",
+                            flush=True,
+                        )
+                        raise
+                    unresolved_unfillable_callables |= current_unfillable
                 _active_soft_cua_certification = _is_cua_certification_soft_error(exc)
                 phase = (
                     RepairPhase.SCENARIOS
@@ -5161,9 +6150,15 @@ async def _validate_and_repair(
                 if decision.action is RepairAction.REJECT:
                     if (sealed := seal_soft_outcome(exc)) is not None:
                         return sealed
+                    from .job import FailureDomain
+
                     if (
                         exc.reason is None
                         and exc.cause is None
+                        and not (
+                            exc.failure is not None
+                            and exc.failure.domain is FailureDomain.INFRASTRUCTURE
+                        )
                         and any(
                             marker in decision.reason
                             for marker in (
@@ -5287,6 +6282,7 @@ async def _validate_and_repair(
                             RuntimePlanPatch,
                             UnsupportedChatIngressRefusal,
                             apply_runtime_plan_patch,
+                            diagnostics_allow_failure_rule_repair,
                             validate_unsupported_chat_ingress_refusal,
                         )
 
@@ -5380,6 +6376,10 @@ async def _validate_and_repair(
                                     },
                                     available_secret_aliases=available_secret_aliases,
                                     allow_ingress_repair=readiness_only,
+                                    allow_failure_rule_repair=diagnostics_allow_failure_rule_repair(
+                                        _active_repair_diagnostics
+                                    ),
+                                    diagnostics=_active_repair_diagnostics,
                                 )
                             except ContractCredentialRefused as refused:
                                 # A failed repair, as a rejected world patch is: the field is

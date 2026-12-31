@@ -103,12 +103,14 @@ def apply_chat_policy(
             model=spec.model,
             gated=spec.gated,
             thinking=spec.thinking,
+            effort=spec.effort,
             permission_override=spec.permission_override,
             idle_timeout_seconds=spec.idle_timeout_seconds,
             conversation=spec.conversation,
             # No workers either: each brings its own tools, so the stage could still act.
             workers={},
             read_root=spec.read_root,
+            read_hint_roots=spec.read_hint_roots,
         )
     builtins = tuple(
         name
@@ -125,9 +127,11 @@ def apply_chat_policy(
         ask=spec.ask if policy.can_request_user_input else None,
         gated=spec.gated,
         thinking=spec.thinking,
+        effort=spec.effort,
         permission_override=spec.permission_override,
         idle_timeout_seconds=spec.idle_timeout_seconds,
         conversation=spec.conversation,
         workers=dict(spec.workers),
         read_root=spec.read_root,
+        read_hint_roots=spec.read_hint_roots,
     )

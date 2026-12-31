@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from fi.alk.harness.releases import (
+    AGENT_BRIEF,
     ATTACHED,
     POLICY,
     POLICY_TABLE,
@@ -33,6 +34,7 @@ from fi.alk.harness.releases import (
     WORLD,
     WORLD_IMPLEMENTATION,
     ReleaseError,
+    load_agent_brief,
     seal_environment_release,
     seal_suite_release,
     world_tool_specs,
@@ -41,6 +43,7 @@ from fi.alk.harness.world.runtime import GeneratedWorld
 from fi.alk.harness.world.snapshot import save
 
 SPEC = "environment.json"
+SAMPLE_AGENT = "sample_agent.md"
 # World tables the runtime keeps for itself (the clock, who is calling, who is acting): not records.
 _RUNTIME_TABLES = {"clock", "session_caller", "current_actor"}
 SUITE = "suite"
@@ -56,6 +59,10 @@ def build_environment(here: Path, destination: Path) -> str:
     destination.mkdir(parents=True)
     shutil.copyfile(here / TOOLS, destination / TOOLS)
     shutil.copyfile(here / POLICY, destination / POLICY)
+    if (here / SAMPLE_AGENT).is_file():
+        # Sealed with the release, so a trainer that drives episodes itself is served the same brief the sample agent has.
+        shutil.copyfile(here / SAMPLE_AGENT, destination / AGENT_BRIEF)
+        load_agent_brief(destination)  # an unreadable or oversized brief never becomes a release
     if (here / SERVERS).is_file():
         shutil.copyfile(here / SERVERS, destination / SERVERS)
     if (here / ATTACHED).is_dir():
@@ -171,7 +178,12 @@ def catalogue(here: Path, environment: Path) -> dict[str, Any]:
 
 
 def build_suite(
-    here: Path, destination: Path, environment: Path, *, postgres_dsn: str | None = None
+    here: Path,
+    destination: Path,
+    environment: Path,
+    *,
+    postgres_dsn: str | None = None,
+    trusted_source: bool = False,
 ) -> str:
     source = here / SUITE
     shutil.copytree(
@@ -187,6 +199,7 @@ def build_suite(
             (source / POLICY_PROFILE).read_text(encoding="utf-8")
         ),
         postgres_dsn=postgres_dsn,
+        trusted_source=trusted_source,
     )
     return sealed.digest
 
@@ -208,7 +221,11 @@ def main(here: Path, argv: list[str] | None = None) -> int:
     try:
         environment = build_environment(here, out / "environment")
         suite_digest = build_suite(
-            here, out / "suite", out / "environment", postgres_dsn=args.postgres_dsn
+            here,
+            out / "suite",
+            out / "environment",
+            postgres_dsn=args.postgres_dsn,
+            trusted_source=here.resolve().parent == Path(__file__).resolve().parent,
         )
     except ReleaseError as exc:
         print(json.dumps({"error": exc.code, "detail": exc.detail}), file=sys.stderr)

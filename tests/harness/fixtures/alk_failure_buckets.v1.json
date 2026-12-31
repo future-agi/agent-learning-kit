@@ -1,11 +1,13 @@
 {
   "agent_crashed_on_start": "user_actionable",
+  "agent_postgres_role_missing": "user_actionable",
   "build_cache_unavailable": "platform_internal",
   "callback_entrypoint_ambiguous": "user_actionable",
   "compose_dependency_exited": "user_actionable",
   "depends_on_timeout": "platform_internal",
   "generated_runtime_entrypoint_ambiguous": "user_actionable",
   "generated_runtime_extra_omitted": "user_actionable",
+  "js_manifest_invalid": "user_actionable",
   "npm_lockfile_out_of_sync": "user_actionable",
   "python_version_unsupported": "user_actionable",
   "repair_exhausted": "platform_internal",

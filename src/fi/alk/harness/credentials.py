@@ -2348,11 +2348,139 @@ class ConfigurationAdmission(BaseModel):
             raise MissingConfigurationError(self.missing)
 
 
+def _normalize_model_override(
+    model_setting: str,
+    model_provider: str,
+) -> tuple[str, str]:
+    setting = model_setting.strip() if isinstance(model_setting, str) else ""
+    provider_raw = model_provider.strip() if isinstance(model_provider, str) else ""
+    if not setting or not provider_raw:
+        return ("", "")
+
+    from .runtime_repair import _canon_provider
+    from .scan_document import MODEL_PROVIDER_KEYS
+
+    if setting in MODEL_PROVIDER_KEYS:
+        return ("", "")
+    canon_provider = _canon_provider(provider_raw)
+    if not canon_provider:
+        return ("", "")
+    return (setting, canon_provider)
+
+
+def _overridden_provider_key_alternatives(
+    environment_name: str,
+    *,
+    customer_supplied: AbstractSet[str],
+    setting: str,
+    canon_provider: str,
+) -> list[str]:
+    from .runtime_repair import _alias_providers
+    from .scan_document import MODEL_PROVIDER_KEYS
+
+    if (
+        environment_name not in MODEL_PROVIDER_KEYS
+        or setting not in customer_supplied
+        or canon_provider not in _alias_providers(frozenset({environment_name}))
+    ):
+        return []
+    return sorted(
+        name
+        for name in MODEL_PROVIDER_KEYS
+        if name != environment_name and name in customer_supplied
+    )
+
+
+def release_overridden_model_provider_names(
+    missing_names: Sequence[str],
+    *,
+    customer_supplied: AbstractSet[str],
+    model_setting: str,
+    model_provider: str,
+) -> list[str]:
+    if not missing_names:
+        return []
+    setting, canon_provider = _normalize_model_override(model_setting, model_provider)
+    if not setting or not canon_provider:
+        return list(missing_names)
+
+    kept: list[str] = []
+    logged: set[str] = set()
+    for name in missing_names:
+        alternatives = _overridden_provider_key_alternatives(
+            name,
+            customer_supplied=customer_supplied,
+            setting=setting,
+            canon_provider=canon_provider,
+        )
+        if alternatives:
+            if name not in logged:
+                logged.add(name)
+                _LOG.info(
+                    "plan: %s not required: %s selects the model and %s is supplied",
+                    name,
+                    setting,
+                    ", ".join(alternatives),
+                )
+            continue
+        kept.append(name)
+    return kept
+
+
+def _release_overridden_model_provider_keys(
+    missing: list[EnvironmentObligation],
+    *,
+    customer_supplied_by_process: Mapping[str, AbstractSet[str]],
+    model_setting: str,
+    model_provider: str,
+) -> list[EnvironmentObligation]:
+    if not missing:
+        return missing
+    setting, canon_provider = _normalize_model_override(model_setting, model_provider)
+    if not setting or not canon_provider:
+        return missing
+
+    compose_required = {
+        (obligation.process, obligation.environment_name)
+        for obligation in missing
+        if obligation.origin != "runtime_declaration"
+    }
+    kept: list[EnvironmentObligation] = []
+    logged: set[tuple[str, str]] = set()
+    for obligation in missing:
+        key = (obligation.process, obligation.environment_name)
+        if obligation.origin == "runtime_declaration" and key not in compose_required:
+            customer_supplied = customer_supplied_by_process.get(
+                obligation.process, frozenset()
+            )
+            alternatives = _overridden_provider_key_alternatives(
+                obligation.environment_name,
+                customer_supplied=customer_supplied,
+                setting=setting,
+                canon_provider=canon_provider,
+            )
+            if alternatives:
+                if key not in logged:
+                    logged.add(key)
+                    _LOG.info(
+                        "plan: %s not required: %s selects the model and %s is supplied",
+                        obligation.environment_name,
+                        setting,
+                        ", ".join(alternatives),
+                    )
+                continue
+        kept.append(obligation)
+    return kept
+
+
 def assess_configuration(
     *,
     runtime: Runtime | None = None,
     selected: NativeSelection | ComposeSelection | None = None,
     supplied_by_process: Mapping[str, AbstractSet[str]] | None = None,
+    customer_supplied_by_process: Mapping[str, AbstractSet[str]] | None = None,
+    model_setting: str = "",
+    model_provider: str = "",
 ) -> ConfigurationAdmission:
     from .runtime_selection import ComposeSelection
 
@@ -2398,12 +2526,23 @@ def assess_configuration(
                             source_location=f"{selected.compose_file.name}:services.{process}.environment",
                         )
                     )
+    missing = [
+        obligation
+        for obligation in obligations
+        if obligation.environment_name
+        not in supplied_by_process.get(obligation.process, set())
+    ]
+    missing = _release_overridden_model_provider_keys(
+        missing,
+        customer_supplied_by_process=(
+            supplied_by_process
+            if customer_supplied_by_process is None
+            else customer_supplied_by_process
+        ),
+        model_setting=model_setting,
+        model_provider=model_provider,
+    )
     return ConfigurationAdmission(
         status="validation_pending",
-        missing=[
-            obligation
-            for obligation in obligations
-            if obligation.environment_name
-            not in supplied_by_process.get(obligation.process, set())
-        ],
+        missing=missing,
     )

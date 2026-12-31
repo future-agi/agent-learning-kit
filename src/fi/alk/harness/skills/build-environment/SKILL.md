@@ -788,6 +788,8 @@ argument name, a permitted value missing, a rule that is not really a rule. Corr
 on the contract, so what came from the agent stays separable from what was added later.
 
 Never work around a contract you believe is wrong. Everything after you inherits it.
+Never remove a contract tool with `fix_tool` to pass coverage. If a tool cannot be bound
+or reached, stop without saving and report: `tool <name> could not be reached: <reason>`.
 
 ## How to work
 

@@ -174,7 +174,10 @@ def test_certified_compose_reuse_requires_either_optin(
             bundle_author_v2._reuse_certified_bundle(**kwargs)
 
 
-def test_native_readiness_bundle_and_validation_exclude_public_suite(native_bundle, tmp_path, monkeypatch):
+@pytest.mark.parametrize("world_healthy", [True, False])
+def test_native_readiness_bundle_and_validation_exclude_public_suite(
+    native_bundle, tmp_path, monkeypatch, world_healthy
+):
     from types import SimpleNamespace
     from fi.alk.harness import scenario_source
 
@@ -201,6 +204,10 @@ def test_native_readiness_bundle_and_validation_exclude_public_suite(native_bund
             calls.append("provision")
             return [SimpleNamespace()]
 
+        async def healthy(self, runtime, **kwargs):
+            calls.append("healthy")
+            return world_healthy
+
         async def close(self, **kwargs):
             calls.append("close")
 
@@ -214,10 +221,16 @@ def test_native_readiness_bundle_and_validation_exclude_public_suite(native_bund
     monkeypatch.setattr(compose_integration, "provider", lambda *args: Provider())
     monkeypatch.setattr(authoring_runtime_validation, "_probe_runtime_readiness", probe)
     monkeypatch.setattr(scenario_source, "load_scenarios", forbidden)
-    assert asyncio.run(compose_integration.validate_native(
+    validation = compose_integration.validate_native(
         job=job, source=source, authoring=authoring, bundle=bundle, manifest=manifest,
         work=tmp_path, values={}, redactions={}, executor=None, readiness_only=True,
-    )) == 0
-    assert calls == ["provision", "probe_and_reset", "close"]
+    )
+    if world_healthy:
+        assert asyncio.run(validation) == 0
+        assert calls == ["provision", "healthy", "probe_and_reset", "close"]
+    else:
+        with pytest.raises(authoring_runtime_validation.RuntimeValidationError, match="health check"):
+            asyncio.run(validation)
+        assert calls == ["provision", "healthy", "close"]
     assert not (authoring / "generic-harness/runtime-evidence.json").exists()
     assert not (authoring / "generic-harness/certified-bundle").exists()

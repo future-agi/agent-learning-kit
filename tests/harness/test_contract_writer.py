@@ -1991,29 +1991,25 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ),
     # A composition's chat workspace is laid out from sealed release archives: the files are
     # copied as the releases hold them (contract.json among them), never written anew.
-    ("fi.alk.harness.composition_edit", "_lay_out", "shutil.copytree"): (
-        2,
-        "copies the suite's scenarios and the release's handlers from the archives",
+    ("fi.alk.harness.composition_edit", "_lay_out_world", "shutil.copytree"): (
+        1,
+        "copies the release's handlers from the archive",
     ),
-    ("fi.alk.harness.composition_edit", "_lay_out", "shutil.copyfile"): (
-        2,
-        "copies the suite's sub_goals.json and simulator prompt from the archive",
+    ("fi.alk.harness.composition_edit", "_lay_out_world", "shutil.copyfile"): (
+        1,
+        "copies the release's world files from the archive",
     ),
-    ("fi.alk.harness.composition_edit", "_lay_out", "_write_json"): (
+    ("fi.alk.harness.composition_edit", "_lay_out_world", "_write_json"): (
         1,
         "writes the generated contract for the agent's view of the release's tools",
     ),
-    ("fi.alk.harness.composition_edit", "_lay_out", "write_index"): (
+    ("fi.alk.harness.composition_edit", "_lay_out_world", "_lay_out_servers"): (
         1,
-        "writes the scenario index the builder reads",
+        "copies the release's servers.json and attached files from the archive",
     ),
     ("fi.alk.harness.composition_edit", "open_composition", "_lay_out"): (
         1,
         "opens the workspace: the layout above",
-    ),
-    ("fi.alk.harness.composition_edit", "_lay_out", "_lay_out_servers"): (
-        1,
-        "copies the release's servers.json and attached files from the archive",
     ),
     ("fi.alk.harness.composition_edit", "open_composition", "_lay_out_servers"): (
         1,
@@ -2102,6 +2098,16 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ): (1, _READS + " (the certificate)"),
     (
         "fi.alk.harness.authoring_runtime_validation",
+        "_validate_and_repair.repair",
+        "_promote_data_store",
+    ): (1, _READS + " (role repair: promotes the data store through write_contract only when a real source file is added)"),
+    (
+        "fi.alk.harness.authoring_runtime_validation",
+        "_promote_data_store",
+        "_source_schema_paths",
+    ): (2, _READS + " (lists the source schema files before and after a role repair; writes nothing)"),
+    (
+        "fi.alk.harness.authoring_runtime_validation",
         "_validate_and_repair",
         "adapt",
     ): (2, _READS + " (kit-adapt.json ledger, not contract.json)"),
@@ -2156,6 +2162,15 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     (
         "fi.alk.harness.authoring_runtime_validation",
         "validate_once",
+        "seal_provider_metadata",
+    ): (
+        2,
+        _READS
+        + " (reseals manifest.json with prior provider metadata before writing runtime evidence, not the contract)",
+    ),
+    (
+        "fi.alk.harness.authoring_runtime_validation",
+        "validate_once",
         "shutil.copyfile",
     ): (
         1,
@@ -2171,7 +2186,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "fi.alk.harness.authoring_runtime_validation",
         "validate_once",
         "_probe_runtime_readiness",
-    ): (1, _READS + " (the readiness record)"),
+    ): (2, _READS + " (the readiness record)"),
     (
         "fi.alk.harness.authoring_runtime_validation",
         "validate_once",
@@ -2179,12 +2194,17 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ): (1, _READS + " (the invariants file)"),
     (
         "fi.alk.harness.authoring_runtime_validation",
-        "validate_once",
+        "validate_once.check_chat",
+        "_probe_runtime_readiness",
+    ): (1, _READS + " (the readiness record when no case has a valid setup)"),
+    (
+        "fi.alk.harness.authoring_runtime_validation",
+        "validate_once.check_chat",
         "probe_chat_ingress",
     ): (1, _READS + " (the ingress probe record)"),
     (
         "fi.alk.harness.authoring_runtime_validation",
-        "validate_once",
+        "validate_once.check_chat",
         "probe_chat_workflow",
     ): (1, _READS + " (the workflow probe record)"),
     # Added by dev's actors (2aed5a4d): pre_run.refresh_stale rewrites a scenario's pre_run session
@@ -2236,12 +2256,12 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ): (1, _READS + " (the live proofs file)"),
     (
         "fi.alk.harness.authoring_runtime_validation",
-        "validate_once",
+        "validate_once.check_chat",
         "record_tool_routing",
     ): (1, _READS + " (the tool routing observations)"),
     (
         "fi.alk.harness.authoring_runtime_validation",
-        "validate_once",
+        "validate_once.check_chat",
         "request_uncovered_tools",
     ): (1, _READS + " (the tool requests ledger and the routing observations)"),
     ("fi.alk.harness.authoring_runtime_validation", "_validate_and_repair", "record"): (
@@ -2253,8 +2273,8 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         _READS + " (the agent reading's document, agent.json)",
     ),
     ("fi.alk.harness.authoring_runtime_validation", "validate_once", "write_text"): (
-        1,
-        _READS + " (validation records)",
+        2,
+        _READS + " (generic-harness/setup-checks-passed.json and the bundle's manifest.json)",
     ),
     ("fi.alk.harness.bundle_author_v2", "_reuse_certified_bundle", "Path.rename"): (
         3,
@@ -2300,8 +2320,25 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "checks contract.json is there; writes the job state",
     ),
     ("fi.alk.harness.source_data_invariants", "author_invariants", "write_text"): (
-        2,
+        1,
         _READS + " (the invariants file)",
+    ),
+    (
+        "fi.alk.harness.source_data_invariants",
+        "author_invariants",
+        "_record_not_applicable",
+    ): (
+        2,
+        _READS + " (writes the not-applicable invariants file)",
+    ),
+    (
+        "fi.alk.harness.source_data_invariants",
+        "author_invariants",
+        "_purge_world_batches",
+    ): (
+        1,
+        _READS
+        + " (deletes stale invariant batch JSON files under world/ before retrying review, not the contract)",
     ),
     # Copies: each carries the authoring contract.json, already cleaned, into a bundle.
     ("fi.alk.harness.bundle", "export_session_bundle", "Path.replace"): (1, _COPIES),
@@ -2480,6 +2517,10 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ),
     # Two: the copied contract, and the reviewed-source pin a reseal carries forward.
     ("fi.alk.harness.bundle_author_v2", "reseal_scenarios", "write_text"): (2, _COPIES),
+    ("fi.alk.harness.bundle_author_v2", "reseal_scenarios", "seal_bundle"): (
+        1,
+        _COPIES,
+    ),
     ("fi.alk.harness.compose_integration", "compile_bundle", "Path.rename"): (
         1,
         _COPIES,
@@ -2680,6 +2721,10 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         2,
         "writes the build's failure file when the agent needs an environment the job lacks",
     ),
+    ("fi.alk.harness.cli", "_auto_stages", "refuse_saved_native_js_lockfile"): (
+        1,
+        "writes the build's failure file when a native JS source manifest cannot be built",
+    ),
     ("fi.alk.harness.cli", "_auto_stages", "run_website_capture_pipeline"): (
         1,
         "runs the URL-to-Gym capture/classify/compile stages, saving contract.json through write_contract",
@@ -2752,6 +2797,10 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ("fi.alk.harness.solvability", "run_solvability", "_write_coverage"): (
         4,
         "reads contract.json to detect CUA/live sites; writes generic-harness/procedural-coverage.json, not the contract",
+    ),
+    ("fi.alk.harness.solvability", "run_solvability", "_preserve_failure_logs"): (
+        1,
+        "reads contract.json to detect CUA/live sites; copies failure process logs into generic-harness/solvability-logs/, not the contract",
     ),
     ("fi.alk.harness.tools", "contract_tools.submit_contract", "write_failure_file"): (
         1,

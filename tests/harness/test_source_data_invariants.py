@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sqlite3
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -273,6 +274,21 @@ def test_all_failing_relationships_are_reported_in_one_repair_set():
         asyncio.run(subject.check_invariants(world, [declaration(), second]))
     assert "aliases resolve to source records" in str(failed.value)
     assert "every alias has a corresponding label" in str(failed.value)
+
+
+def test_invariant_timeout_reports_the_check_name_and_sql(monkeypatch):
+    def slow_query(sql):
+        time.sleep(0.05)
+        return []
+
+    monkeypatch.setattr(subject, "_CHECK_TIMEOUT_SECONDS", 0.001)
+    check = {**declaration(), "name": "slow"}
+    with pytest.raises(ValueError) as failed:
+        asyncio.run(subject.check_invariants(SimpleNamespace(query=slow_query), [check]))
+
+    message = str(failed.value)
+    assert "'slow' timed out" in message
+    assert check["violations_sql"] in message
 
 
 def test_validation_queries_cannot_change_the_database():
@@ -642,6 +658,31 @@ def test_postgres_invariant_sql_runs_on_a_sqlite_world_with_json_arrays():
         )
 
 
+@pytest.mark.parametrize("pg_type", ["numeric", "decimal", "float", "real", "DOUBLE PRECISION"])
+def test_sqlite_numeric_cast_preserves_fractional_division(pg_type):
+    connection = sqlite3.connect(":memory:")
+    try:
+        connection.executescript(
+            "CREATE TABLE orders (id INTEGER, paid_cents INTEGER, total_cents INTEGER);"
+            "INSERT INTO orders VALUES (1, 60, 100);"
+        )
+        sql = f"SELECT id FROM orders WHERE paid_cents::{pg_type} / total_cents < 0.5"
+        assert connection.execute(subject.sqlite_dialect(sql)).fetchall() == []
+    finally:
+        connection.close()
+
+
+def test_sqlite_leaves_unsupported_casts_for_the_database_to_refuse():
+    connection = sqlite3.connect(":memory:")
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            connection.execute(subject.sqlite_dialect("SELECT 1::interval"))
+        sql = '''SELECT 'x::numeric' AS "value::numeric"'''
+        assert subject.sqlite_dialect(sql) == sql
+    finally:
+        connection.close()
+
+
 SEED = """INSERT INTO market_config (market, cash_supported, currency, surge_multiplier, available_products) VALUES
   ('US-SF',  FALSE, 'USD', 1.00, ARRAY['uberx','comfort','uberxl','black','wav']),
   ('US-NYC', FALSE, 'USD', 1.35, ARRAY['uberx','comfort','uberxl','black']),
@@ -831,3 +872,298 @@ def test_authoring_drops_a_recorded_universal_check_only_the_seed_violates(
     assert json.loads((out / subject.ARTIFACT).read_text())["checks"] == checks
     asyncio.run(subject.check_invariants(world, checks))
     asyncio.run(subject.check_invariants(world, checks, scenario_key="book-sf"))
+
+
+def test_remote_cua_surface_with_business_tables_records_not_applicable_without_llm(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    out = tmp_path / "authoring"
+    out.mkdir()
+    contract = out / "contract.json"
+    contract.write_text(
+        json.dumps(
+            {
+                "agent": "cua_agent",
+                "modality": "chat",
+                "environment_needs": ["browser"],
+                "tools": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    world = SimpleNamespace(
+        state=lambda: {
+            "orders": [{"id": "ord-1", "customer_name": "Maya Lin"}],
+            "tickets": [{"id": "tkt-1", "status": "open"}],
+        }
+    )
+
+    async def _forbid_review(*_a, **_k):
+        raise AssertionError("review_missing must not run for source-less remote CUA")
+
+    monkeypatch.setattr(subject, "review_missing", _forbid_review)
+
+    assert (
+        asyncio.run(
+            subject.author_invariants(source, out, world, remote_surface="browser")
+        )
+        == []
+    )
+    review = json.loads((out / subject.ARTIFACT).read_text(encoding="utf-8"))
+    assert review["status"] == "not_applicable"
+    assert "cua_endpoint" in review["reason"]
+    assert "(browser)" in review["reason"]
+    assert review["checks"] == []
+    assert review["source_sha256"] == {}
+    assert review["contract_sha256"]
+
+    # Certify-only reuse succeeds cleanly when unchanged.
+    assert (
+        asyncio.run(
+            subject.author_invariants(
+                source,
+                out,
+                world,
+                reuse_only=True,
+                remote_surface="browser",
+            )
+        )
+        == []
+    )
+
+    # Contract mutation is still caught on reuse.
+    contract.write_text(
+        json.dumps(
+            {
+                "agent": "cua_agent_v2",
+                "modality": "chat",
+                "environment_needs": ["browser"],
+                "tools": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="changed"):
+        asyncio.run(
+            subject.author_invariants(
+                source,
+                out,
+                world,
+                reuse_only=True,
+                remote_surface="browser",
+            )
+        )
+
+
+def test_local_empty_source_with_business_tables_does_not_skip_invariant_review(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    out = tmp_path / "authoring"
+    out.mkdir()
+    (out / "contract.json").write_text(
+        json.dumps({"agent": "local-cua", "modality": "chat", "tools": []}),
+        encoding="utf-8",
+    )
+    world = SimpleNamespace(
+        state=lambda: {"orders": [{"id": "ord-1"}]},
+    )
+
+    called = False
+
+    async def _fake_review(*_a, **_k):
+        nonlocal called
+        called = True
+        return []
+
+    monkeypatch.setattr(subject, "review_missing", _fake_review)
+    with pytest.raises(ValueError, match="declared no executable check"):
+        asyncio.run(subject.author_invariants(source, out, world))
+    assert called is True
+
+
+def test_author_invariants_retries_full_review_with_feedback_when_cached_batches_yield_zero_checks(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "app.py").write_text(
+        "SEED_ORDER = ('ord-bad-seed', 'unverified-seed')\n"
+        "def query_orders():\n"
+        "    return 'SELECT id, note FROM orders WHERE status IS NULL'\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "authoring"
+    sc_dir = out / "scenarios" / "s1"
+    sc_dir.mkdir(parents=True)
+    (sc_dir / "scenario.json").write_text(json.dumps({"name": "s1"}), encoding="utf-8")
+    (out / "contract.json").write_text(
+        json.dumps({"agent": "demo", "modality": "chat", "tools": [{"name": "t"}]}),
+        encoding="utf-8",
+    )
+    world_key = subject.world_digest(out)
+    sc_hash = subject.scenario_digest(sc_dir)
+    # Pre-populate BATCHES with a world_key batch whose check is violated by submitted seed data
+    # AND an unrelated world's batch (which must be preserved on purge).
+    cached_check = subject.validate_evidence(
+        {
+            "name": "order_status_not_null",
+            "violations_sql": "SELECT id, note FROM orders WHERE status IS NULL",
+            "scenarios": [],
+            "evidence": [
+                {
+                    "path": "app.py",
+                    "quote": "SELECT id, note FROM orders WHERE status IS NULL",
+                }
+            ],
+        },
+        subject.source_files(source),
+    )
+    (out / subject.BATCHES).parent.mkdir(parents=True, exist_ok=True)
+    (out / subject.BATCHES).write_text(
+        json.dumps(
+            [
+                {
+                    "world": world_key,
+                    "session": "stale",
+                    "scenarios": {"s1": sc_hash},
+                    "checks": [cached_check],
+                    "probes": [],
+                },
+                {
+                    "world": "other-world-digest",
+                    "session": "keep",
+                    "scenarios": {},
+                    "checks": [],
+                    "probes": [],
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    class _FakeWorld:
+        def state(self):
+            return {"orders": [{"id": "ord-bad-seed", "status": None}]}
+
+        def query(self, sql: str):
+            if "status IS NULL" in sql:
+                return [{"id": "ord-bad-seed", "note": "unverified-seed"}]
+            return []
+
+    calls: list[dict] = []
+
+    async def _fake_review(
+        files, scenarios, world, services, *, world_key, known=(), retry_feedback=""
+    ):
+        calls.append(
+            {
+                "scenarios": sorted(scenarios),
+                "known": list(known),
+                "retry_feedback": retry_feedback,
+            }
+        )
+        if not retry_feedback:
+            return {"world": world_key, "session": "s0", "scenarios": {}, "checks": [], "probes": []}
+        return {
+            "world": world_key,
+            "session": "s1",
+            "scenarios": {"s1": sc_hash},
+            "checks": [
+                {
+                    "name": "order_id_present",
+                    "violations_sql": "SELECT id FROM orders WHERE id IS NULL",
+                    "scenarios": ["s1"],
+                    "evidence": [{"path": "app.py", "quote": "def query_orders():"}],
+                }
+            ],
+            "probes": [],
+        }
+
+    # Test both first-share and parallel-share propagation by setting share size to 1 with 2 scenarios.
+    sc2_dir = out / "scenarios" / "s2"
+    sc2_dir.mkdir(parents=True)
+    (sc2_dir / "scenario.json").write_text(json.dumps({"name": "s2"}), encoding="utf-8")
+    monkeypatch.setenv("ALK_INVARIANT_REVIEW_SHARE", "1")
+    monkeypatch.setattr(subject, "_review", _fake_review)
+
+    checks = asyncio.run(subject.author_invariants(source, out, _FakeWorld()))
+    assert len(checks) == 1
+    assert checks[0]["name"] == "order_id_present"
+    # Cached world_key batch was purged while other-world-digest remained.
+    remaining_batches = json.loads((out / subject.BATCHES).read_text(encoding="utf-8"))
+    assert [b["world"] for b in remaining_batches] == ["other-world-digest"]
+    # Retry calls covered BOTH shares (first share and parallel share) with retry_feedback naming dropped check.
+    retry_calls = [c for c in calls if c["retry_feedback"]]
+    assert len(retry_calls) == 2
+    assert all("order_status_not_null" in c["retry_feedback"] for c in retry_calls)
+    assert sorted(s for c in retry_calls for s in c["scenarios"]) == ["s1", "s2"]
+
+
+def test_review_session_appends_retry_feedback_to_prompt(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    app = source / "app.py"
+    app.write_text("x = 1\n", encoding="utf-8")
+    captured_prompts: list[str] = []
+
+    class _FakeStage:
+        def __init__(self, spec, *, name=""):
+            captured_prompts.append(spec.system_prompt)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return None
+
+        async def say(self, _msg):
+            return None
+
+    monkeypatch.setattr(subject, "Stage", _FakeStage)
+    asyncio.run(
+        subject._review_session(
+            {"app.py": app},
+            {},
+            SimpleNamespace(),
+            {},
+            retry_feedback="Prior universal checks were violated by seed data.",
+        )
+    )
+    assert len(captured_prompts) == 1
+    assert "Retry feedback from prior attempt:" in captured_prompts[0]
+    assert "Prior universal checks were violated by seed data." in captured_prompts[0]
+
+
+def test_author_invariants_raises_typed_value_error_after_single_retry(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "app.py").write_text("x = 1\n", encoding="utf-8")
+    out = tmp_path / "authoring"
+    sc_dir = out / "scenarios" / "s1"
+    sc_dir.mkdir(parents=True)
+    (sc_dir / "scenario.json").write_text(json.dumps({"name": "s1"}), encoding="utf-8")
+    (out / "contract.json").write_text(
+        json.dumps({"agent": "demo", "modality": "chat", "tools": [{"name": "t"}]}),
+        encoding="utf-8",
+    )
+    world = SimpleNamespace(state=lambda: {"orders": [{"id": "1"}]})
+    attempts = 0
+
+    async def _always_empty(*_args, **_kwargs):
+        nonlocal attempts
+        attempts += 1
+        return []
+
+    monkeypatch.setattr(subject, "review_missing", _always_empty)
+    with pytest.raises(subject.SourceInvariantReviewEmptyError) as exc_info:
+        asyncio.run(subject.author_invariants(source, out, world))
+    assert isinstance(exc_info.value, ValueError)
+    assert "declared no executable check" in str(exc_info.value)
+    assert attempts == 2
+

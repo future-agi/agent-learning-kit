@@ -5,8 +5,15 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
+from fi.alk.harness.actors import ACTORS_FILE, StartsWith
 from fi.alk.harness.catalogue import Catalogue, SubGoal
+from fi.alk.harness.contract import AgentContract
+from fi.alk.harness.job import ACTORS_SWITCH_ENV
 from fi.alk.harness.leaks import leaks
+from fi.alk.harness.prove import BlockedReason, load_world_actors, prove
+from fi.alk.harness.scenario import Scenario, Step
+
+from proof_world import control, install
 
 WORLD = {"orders": {"O-123": {"total": 18.0}}}
 
@@ -54,6 +61,55 @@ def test_expected_total_not_in_world_leaks():
     assert [(one.grader_field, one.excerpt) for one in found] == [("check literal", "42.50")]
 
 
+def test_event_opening_with_a_check_literal_blocks_proof(monkeypatch, tmp_path):
+    monkeypatch.setenv(ACTORS_SWITCH_ENV, '{"enabled":true,"share":[0.0,1.0]}')
+    world = {"orders": {"O-1": {"age_days": 1, "cents": 4250}}, "refunds": []}
+    install(monkeypatch, data=world)
+    refund = Step(tool="refund_order", arguments={"order_id": "O-1"}, fixed={"order_id": "the order"})
+    case = Scenario(
+        name="order refund",
+        starts_with=StartsWith(text="Refund order O-1 for 42.50"),
+        sub_goals=["refund_total"],
+        solution=[refund],
+        negative_controls=[control("twice", "Refunds the same order twice", [refund, refund])],
+    )
+    check = _check(
+        "cents = sum(world.data['orders'][order]['cents'] for order in world.data['refunds'])\n"
+        "return None if cents / 100 == 42.50 else 'wrong'"
+    )
+    goals = _catalogue(refund_total={"check": check})
+    contract = AgentContract(agent="refunds", conversational=False, real_use_cases=["order refund"])
+
+    [leak] = leaks(case, goals, contract, world)
+    assert (leak.who, leak.field, leak.grader_field) == ("tested agent", "starts_with.text", "check literal")
+    proof = prove(case, goals, tmp_path, contract=contract)
+    assert not proof.proved and proof.blocked_reason() == BlockedReason.ANSWER_LEAKED
+    clean = case.model_copy(update={"starts_with": StartsWith(text="Refund order O-1")})
+    assert prove(clean, goals, tmp_path, contract=contract).proved
+
+
+def test_event_opening_checks_the_sender_and_the_hidden_instruction(tmp_path):
+    hidden = "Find the receipt in the store ledger before issuing the refund"
+    case = Scenario(
+        name="incoming request",
+        instruction=f"{hidden} for 42.50",
+        starts_with=StartsWith(actor="clerk", text=hidden),
+        sub_goals=["refund_total"],
+    )
+    roles = [
+        {"id": role, "name": role, "knowledge": [{"kind": "facts", "text": "42.50"}]}
+        for role in ("clerk", "observer")
+    ]
+    (tmp_path / ACTORS_FILE).write_text(json.dumps({"actors": roles}), encoding="utf-8")
+    goals = _catalogue(refund_total={"check": _check("return None if world.data['refunded'] == 42.50 else 'wrong'")})
+    found = leaks(case, goals, SimpleNamespace(conversational=False), WORLD, load_world_actors(tmp_path))
+    assert {(one.who, one.field, one.grader_field) for one in found} == {
+        ("simulated person", "instruction", "check literal"),
+        ("tested agent", "starts_with.text", "instruction"),
+        ("actor", "clerk.knowledge", "check literal"),
+    }
+
+
 def test_actor_brief_leak():
     judged = "The agent explains the fourteen day refund window before refusing politely"
     catalogue = _catalogue(explains_window={"judged": judged})
@@ -62,6 +118,43 @@ def test_actor_brief_leak():
     found = leaks(case, catalogue, None, WORLD, actors)
     assert [one.who for one in found] == ["actor"]
     assert found[0].grader_field == "sub_goal:explains_window.judged"
+
+
+def test_proof_checks_the_participating_actors_saved_and_scenario_briefs(monkeypatch, tmp_path):
+    from fi.alk.harness.actors import Actor, ActorList, save_actors
+    from fi.alk.harness.prove import BlockedReason, load_world_actors, prove
+    from fi.alk.harness.scenario import Scenario
+
+    from proof_world import LOOKED_UP_O10, install, refund_case
+
+    install(monkeypatch)
+    judged = "Summarize the review process and name the next available appointment"
+    clerk = Actor(id="clerk", name="Clerk", goal=judged)
+    opener = Actor(id="opener", name="Opener", prompt=judged)
+    other = Actor(id="visitor", name="Visitor", goal=judged)
+    actors = [clerk, opener, other]
+    save_actors(tmp_path, ActorList(actors=actors))
+    assert load_world_actors(tmp_path) == [actor.model_dump() for actor in actors]
+
+    refund = refund_case(
+        actors=[{"id": "clerk", "instruction": "Ask about 37.25.", "knowledge": [{"kind": "facts", "text": judged}]}],
+        starts_with={"actor": "opener", "text": "Begin the review."},
+    )
+    case = Scenario.model_validate(vars(refund))
+    after_fee = _check(
+        "total = sum(world.data['orders'][order]['total'] - 5.25 for order in world.data['refunds'])\n"
+        "return None if total == 37.25 else 'wrong refund total'"
+    )
+    goals = _catalogue(refund_once={"judged": judged, "check": after_fee}, looked_up={"check": LOOKED_UP_O10})
+    proof = prove(case, goals, tmp_path)
+
+    assert not proof.proved and proof.blocked_reason() == BlockedReason.ANSWER_LEAKED
+    assert {(one["field"], one["grader_field"]) for one in proof.leaks if one["who"] == "actor"} == {
+        ("clerk.goal", "sub_goal:refund_once.judged"),
+        ("clerk.scenario.instruction", "check literal"),
+        ("clerk.scenario.knowledge", "sub_goal:refund_once.judged"),
+        ("opener.prompt", "sub_goal:refund_once.judged"),
+    }
 
 
 def test_initial_message_repeating_instruction_leaks():
@@ -110,6 +203,14 @@ def test_failure_message_is_not_grader_only():
 
 def _step(tool, **arguments):
     return SimpleNamespace(tool=tool, arguments=arguments)
+
+
+def test_reference_email_to_an_actors_own_identity_is_not_a_leak():
+    address = "clerk@example.test"
+    case = _case(actors=[{"id": "clerk"}], solution=[_step("email.send", to=address)])
+    actors = [{"id": "clerk", "identities": {"email": address}}]
+
+    assert leaks(case, Catalogue(), actors=actors, world_state=None) == []
 
 
 def test_solution_argument_in_the_opening_is_a_leak():

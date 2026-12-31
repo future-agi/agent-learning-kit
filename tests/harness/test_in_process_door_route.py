@@ -115,6 +115,45 @@ def test_a_plain_function_tool_gets_the_worlds_answer_as_a_value_and_a_refusal_r
         bootstrap.door("start_return")(start_return)("W404")
 
 
+def test_a_claude_agent_sdk_tool_called_by_keyword_still_sends_the_dict_inside(world_mcp, monkeypatch):
+    monkeypatch.setattr(bootstrap, "FRAMEWORK", "claude_agent_sdk")
+
+    async def lookup_order(**kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("the customer's backend is never called")
+
+    async def lookup_by_param(tool_input: dict[str, Any]) -> dict[str, Any]:
+        raise AssertionError("the customer's backend is never called")
+
+    asyncio.run(bootstrap.door("lookup_order")(lookup_order)(args={"order_id": "W1001"}))
+    asyncio.run(bootstrap.door("lookup_order")(lookup_by_param)(tool_input={"order_id": "W1002"}))
+    assert world_mcp.calls == [
+        ("lookup_order", {"order_id": "W1001"}),
+        ("lookup_order", {"order_id": "W1002"}),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("declared", "sent"),
+    [
+        ({"lookup_order": ["order_id"]}, {"order_id": "W1001"}),
+        ({"lookup_order": ["tool_input"]}, {"tool_input": {"order_id": "W1001"}}),
+        ({}, {"tool_input": {"order_id": "W1001"}}),
+    ],
+    ids=["contract_names_the_keys", "contract_names_the_parameter", "no_contract"],
+)
+def test_the_world_gets_a_one_dict_handlers_arguments_as_the_contract_names_them(
+    world_mcp, monkeypatch, declared, sent
+):
+    monkeypatch.setattr(bootstrap, "FRAMEWORK", "")
+    monkeypatch.setattr(bootstrap, "DECLARED_ARGUMENTS", declared, raising=False)
+
+    def lookup_order(tool_input: dict[str, Any]) -> dict[str, Any]:
+        raise AssertionError("the customer's backend is never called")
+
+    bootstrap.door("lookup_order")(lookup_order)({"order_id": "W1001"})
+    assert world_mcp.calls == [("lookup_order", sent)]
+
+
 def test_a_world_out_of_reach_is_the_tools_error_never_the_customers_backend(monkeypatch):
     monkeypatch.setattr(bootstrap, "URL", "http://127.0.0.1:1")
     monkeypatch.setattr(bootstrap, "ROUTE", "mcp")

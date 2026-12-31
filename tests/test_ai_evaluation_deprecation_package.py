@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import configparser
 import email.parser
+import os
 import pathlib
 import subprocess
 import sys
@@ -42,9 +44,15 @@ def test_ai_evaluation_wheel_and_sdist_ship_zero_fi_files_and_deprecation_metada
             members = zf.namelist()
             fi_members = [m for m in members if m == "fi" or m.startswith("fi/")]
             assert fi_members == [], f"deprecated wheel must ship zero fi/ files: {fi_members}"
-            assert not any(m.endswith("/entry_points.txt") for m in members), (
-                "deprecated wheel must not expose conflicting console_scripts (e.g. `fi`)"
+            # The only console script is the `fi` retirement notice, which replaces the crashing
+            # `fi` of ai-evaluation<=1.1.0. It lives in ai_evaluation, never in fi/.
+            entry_points_name = next(
+                m for m in members if m.endswith(".dist-info/entry_points.txt")
             )
+            entry_points = configparser.ConfigParser()
+            entry_points.read_string(zf.read(entry_points_name).decode("utf-8"))
+            assert entry_points.sections() == ["console_scripts"]
+            assert dict(entry_points["console_scripts"]) == {"fi": "ai_evaluation._fi_cli:main"}
             metadata_name = next(m for m in members if m.endswith(".dist-info/METADATA"))
             raw_meta = zf.read(metadata_name).decode("utf-8")
 
@@ -126,3 +134,48 @@ def test_ai_evaluation_imports_deprecation_warning_and_coinstalls_cleanly_with_f
             text=True,
         )
         assert proc.returncode == 0
+
+
+def test_ai_evaluation_fi_script_prints_retirement_notice_without_fi_package() -> None:
+    """The stub's `fi` script works with no fi/ files installed (as after an in-place upgrade)."""
+    with tempfile.TemporaryDirectory(prefix="ai-eval-fi-notice-") as tmp:
+        tmp_path = pathlib.Path(tmp)
+        shim_wheel, _ = _build_package(tmp_path / "dist")
+        venv_dir = tmp_path / "venv"
+        venv.create(venv_dir, with_pip=True)
+        bin_dir = venv_dir / ("Scripts" if sys.platform == "win32" else "bin")
+        subprocess.run(
+            [
+                str(bin_dir / "python"), "-m", "pip", "install",
+                "--no-deps", "--no-index", str(shim_wheel),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        fi_exe = str(bin_dir / ("fi.exe" if sys.platform == "win32" else "fi"))
+        empty_cwd = tmp_path / "empty"
+        empty_cwd.mkdir()
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+
+        def run_fi(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [fi_exe, *args], cwd=empty_cwd, env=env, capture_output=True, text=True, check=False
+            )
+
+        info_calls = (
+            (), ("--help",), ("-h",), ("--version",), ("-v",), ("run", "--help"), ("init", "--help")
+        )
+        for args in info_calls:
+            proc = run_fi(*args)
+            assert proc.returncode == 0, (args, proc.stdout, proc.stderr)
+            assert "retired 'ai-evaluation' package" in proc.stdout, (args, proc.stdout)
+            assert "--force-reinstall --no-deps agent-learning-kit" in proc.stdout
+            assert "Traceback" not in proc.stderr, (args, proc.stderr)
+
+        for args in (("run", "eval.yaml"), ("run", "eval.yaml", "-v")):
+            proc = run_fi(*args)
+            assert proc.returncode == 1, (args, proc.stdout, proc.stderr)
+            assert proc.stdout == ""
+            assert "retired 'ai-evaluation' package" in proc.stderr
+            assert "Traceback" not in proc.stderr

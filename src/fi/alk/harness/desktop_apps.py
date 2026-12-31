@@ -20,6 +20,13 @@ class DesktopApp:
     needs_browser_site: bool = False
 
 
+INKSCAPE_APP = DesktopApp(
+    label="Inkscape vector editor",
+    binary="inkscape",
+    how="already open at start on Inkscape design worlds (`inkscape design.svg`)",
+    needs_browser_site=False,
+)
+
 DESKTOP_APPS: tuple[DesktopApp, ...] = (
     DesktopApp(
         label="Chromium web browser",
@@ -53,7 +60,11 @@ DESKTOP_APPS: tuple[DesktopApp, ...] = (
         how="launch from Workspace Terminal (`pcmanfm`) or the application menu",
         needs_browser_site=False,
     ),
+    INKSCAPE_APP,
 )
+
+# Opt-in desktop apps not yet promoted into `DESKTOP_APPS`.
+OPTIONAL_DESKTOP_APPS: tuple[DesktopApp, ...] = ()
 
 
 _APP_ACTION_VERB = r"(?:open|launch|start|run|use|click|switch\s+to|in)"
@@ -125,11 +136,22 @@ _BROWSER_APP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
-def installed_apps(*, has_browser_site: bool) -> tuple[DesktopApp, ...]:
+def installed_apps(*, has_browser_site: bool, app: str = "") -> tuple[DesktopApp, ...]:
     """Return the desktop apps available in this sandbox configuration."""
-    if has_browser_site:
-        return DESKTOP_APPS
-    return tuple(app for app in DESKTOP_APPS if not app.needs_browser_site)
+    base = (
+        DESKTOP_APPS
+        if has_browser_site
+        else tuple(entry for entry in DESKTOP_APPS if not entry.needs_browser_site)
+    )
+    selected = str(app or "").strip().lower()
+    if selected:
+        extras = tuple(
+            entry
+            for entry in OPTIONAL_DESKTOP_APPS
+            if entry.binary.lower() == selected and entry not in base
+        )
+        return base + extras
+    return base
 
 
 def missing_app_mentions(text: str) -> list[str]:

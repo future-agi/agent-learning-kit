@@ -48,7 +48,7 @@ from .actors import ActorList, load_actors, without_actors
 from .job import actors_on, current_actors_switch
 from .catalogue import Catalogue
 from .checks import OUTCOME_HELPERS, Outcome, reference_of, run_check
-from .contract import AgentContract
+from .contract import EMBEDDED_STORE_MARKERS, AgentContract
 from .controls import (
     JUDGED_CONTROL_TEXT,
     JUDGED_ONLY_TEXT,
@@ -234,15 +234,24 @@ class Proof:
         """Rules the case does not cite that the judge found its expected outcome may contradict: advice only."""
         return [one for one in self.policy_checks if one.get("conflict") is True and one.get("advisory")]
 
+    @property
+    def unchecked_rules(self) -> list[PolicyCheck]:
+        """Cited rules for which the judge returned no verdict."""
+        return [one for one in self.policy_checks if one["conflict"] is None and not one.get("advisory")]
+
     def advice(self) -> str:
-        """The advisory conflicts in words, "" when none."""
-        if not self.advisories:
-            return ""
-        return (
-            "a model judged that this case may contradict a rule it does not cite (advice, not a hold): "
-            + "; ".join(one["why"] or "contradicted" for one in self.advisories)
-            + ". Read the agent's rules against the case: change the case, or cite the rule that allows it."
-        )
+        """Non-blocking notes about the rule checks, or an empty string when there are none."""
+        notes = []
+        if self.advisories:
+            notes.append(
+                "a model judged that this case may contradict a rule it does not cite (advice, not a hold): "
+                + "; ".join(one["why"] or "contradicted" for one in self.advisories)
+                + ". Read the agent's rules against the case: change the case, or cite the rule that allows it."
+            )
+        if unchecked := self.unchecked_rules:
+            rules = "; ".join(f"{one['ref']} ({one['rule']})" for one in unchecked)
+            notes.append(f"rule conflict not checked: {rules}")
+        return " ".join(notes)
 
     @property
     def ran_controls(self) -> list[ControlResult]:
@@ -378,12 +387,12 @@ class Proof:
                     return BlockedReason.CONTROL_MISSES_CASE_GOAL
             elif any(one.get("failed") is False for one in self.judged_controls):
                 return BlockedReason.NEGATIVE_CONTROL_PASSED
-        if self.conflicts:
-            return BlockedReason.POLICY_CONFLICT
         if self.leaks:
             return BlockedReason.ANSWER_LEAKED
         if self.unresolved_sources:
             return BlockedReason.SOURCE_UNRESOLVED
+        if self.conflicts:
+            return BlockedReason.POLICY_CONFLICT
         if self.deferred or self.postgres_only:
             return BlockedReason.PROOF_DEFERRED
         if self.assumed:
@@ -408,8 +417,20 @@ class Proof:
     def _source_faults(self) -> str:
         """What the case's own text and sources got wrong, checked before any gate: a contradicted rule, a leaked
         answer, a source that does not resolve; "" when none."""
+        faults = []
+        if self.leaks:
+            details = "\n  - ".join(
+                f"{one['who']}: {one['field']} repeats \"{one['excerpt']}\" from {one['grader_field']}"
+                for one in self.leaks
+            )
+            faults.append(f"what the simulated person or the agent sees gives the answer away:\n  - {details}")
+        if self.unresolved_sources:
+            details = "\n  - ".join(
+                f"{one['kind']} {one['ref']}: {one['problem']}" for one in self.unresolved_sources
+            )
+            faults.append(f"a cited source does not resolve:\n  - {details}")
         if self.conflicts:
-            return (
+            faults.append(
                 "a model judged that its expected outcome may contradict a cited rule (a judgment, not a proof):\n  - "
                 + "\n  - ".join(
                     f"possible conflict with {one['ref'] or 'rule'} \"{one['rule']}\": {one['why'] or 'contradicted'}"
@@ -417,18 +438,9 @@ class Proof:
                 )
                 + "\n\nRead the rule against the case. If the case does what the rule says (the rule's worker does the "
                 "work, or the rule does not apply here), make that plain in the case or cite the rule it follows; if "
-                "not, change the case. Left as it is, the case is kept as written with this warning."
+                "not, change the case. If the judgment is the only issue, the case is kept as written with this warning."
             )
-        if self.leaks:
-            return "what the simulated person or the agent sees gives the answer away:\n  - " + "\n  - ".join(
-                f"{one['who']}: {one['field']} repeats \"{one['excerpt']}\" from {one['grader_field']}"
-                for one in self.leaks
-            )
-        if self.unresolved_sources:
-            return "a cited source does not resolve:\n  - " + "\n  - ".join(
-                f"{one['kind']} {one['ref']}: {one['problem']}" for one in self.unresolved_sources
-            )
-        return ""
+        return "\n\n".join(faults)
 
     def why(self) -> str:
         """What to fix, in the order worth fixing it."""
@@ -2541,15 +2553,10 @@ def _schema_texts(value: Any) -> list[str]:
     return []
 
 
-# The store kinds the bundle reads as one the agent embeds (`_generic_postgres_seed_artifacts`), spelled as it
-# compares them: in lower case, with "_" for each "-" and space.
-_EMBEDDED_STORES = ("none", "in_process", "in_memory", "memory", "sqlite", "filesystem", "file_store", "local_state")
-
-
 def _captures_live_schema(root: Path, source_root: Path, contract: dict[str, Any] | None) -> bool:
     """Whether the bundle adopts a live schema captured from the agent's source when that source holds no schema of
     its own, as `_generic_postgres_seed_artifacts` does: a capture can be made, as `live.detect` finds how the source
-    makes its database, and either the store is not one the agent embeds (`_EMBEDDED_STORES`), or neither
+    makes its database, and either the store is not one the agent embeds (`EMBEDDED_STORE_MARKERS`), or neither
     `world.sqlite` nor an uploaded bundle's sealed schema gives the schema instead. Read broadly: a contract that
     declares no tools, or a run that may keep a schema of its own, is not set apart, which only withholds more."""
     from .bundle_author_v2 import PROVIDED_SOURCE_SCHEMA, _store_kind
@@ -2558,7 +2565,7 @@ def _captures_live_schema(root: Path, source_root: Path, contract: dict[str, Any
     if not live.detect(source_root, contract):
         return False
     kind = _store_kind(contract).strip().lower().replace("-", "_").replace(" ", "_")
-    if not any(marker in kind for marker in _EMBEDDED_STORES):
+    if not any(marker in kind for marker in EMBEDDED_STORE_MARKERS):
         return True
     return not (root / "world.sqlite").is_file() and not (root / PROVIDED_SOURCE_SCHEMA).is_file()
 
@@ -3065,7 +3072,7 @@ def load_world_actors(world_root: Path) -> list[dict[str, Any]]:
     except (OSError, ValueError) as exc:
         logger.info("actors not read for the proof, so no actor's view is checked: %s", type(exc).__name__)
         return []
-    return [one if isinstance(one, dict) else getattr(one, "model_dump", lambda: {})() for one in loaded or []]
+    return [one.model_dump() for one in loaded.actors]
 
 
 class _WorldProofCache:
@@ -3152,6 +3159,42 @@ _ORIG_RUN_STEPS = run_steps
 _ORIG_LEAKS = leaks
 
 
+# Bump whenever a proof gate changes so carried proofs re-run.
+PROVER_VERSION = 1
+
+
+def _policy_checks(
+    scenario: Scenario,
+    catalogue: Catalogue,
+    contract: AgentContract | None,
+    world_root: Path,
+    source_root: Path | None,
+    conflict_judge: Callable[[str, str], tuple[bool | None, str]] | None = None,
+) -> list[PolicyCheck]:
+    rules = [str(one) for one in (getattr(contract, "hard_constraints", None) or [])] if contract is not None else []
+    if not rules:
+        return []
+    return policy_conflicts(
+        scenario,
+        catalogue,
+        rules,
+        world_root,
+        judge=conflict_judge,
+        source_root=source_root,
+        workers=getattr(contract, "workers", None) or (),
+    )
+
+
+def judge_cited_rules(scenarios: Sequence[Scenario], catalogue: Catalogue, world_root: Path) -> None:
+    """Judge each scenario's cited rules as `prove` does, for scenarios whose proof is reused: sealing asks
+    no judge (`releases._prove_all`), so a reused proof never did. Verdicts are kept beside the world."""
+    contract = load_proof_contract(world_root)
+    source_root = agent_source_root(world_root)
+    on = actors_on(current_actors_switch())
+    for scenario in scenarios:
+        _policy_checks(scenario if on else without_actors(scenario), catalogue, contract, world_root, source_root)
+
+
 def prove(
     scenario: Scenario,
     catalogue: Catalogue,
@@ -3225,20 +3268,7 @@ def prove(
     if source_root is None:
         source_root = _world_cache.source_root if use_cache else agent_source_root(world_root)
     proof.sources = resolve_sources(scenario, contract, world_root, source_root)
-    rules = [str(one) for one in (getattr(contract, "hard_constraints", None) or [])] if contract is not None else []
-    proof.policy_checks = (
-        policy_conflicts(
-            scenario,
-            catalogue,
-            rules,
-            world_root,
-            judge=conflict_judge,
-            source_root=source_root,
-            workers=getattr(contract, "workers", None) or (),
-        )
-        if rules
-        else []
-    )
+    proof.policy_checks = _policy_checks(scenario, catalogue, contract, world_root, source_root, conflict_judge)
     checks = checks_for(scenario, catalogue)
     proof.judged_goals = [
         name for name in scenario.sub_goals if (goal := catalogue.named(name)) is not None and not goal.check.strip()

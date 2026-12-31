@@ -424,3 +424,41 @@ def test_a_contract_s_folder_inside_the_source_loads(folder: str) -> None:
     from fi.alk.harness.contract import Runtime
 
     assert Runtime.model_validate({"language": "python", "source_subfolder": folder}).source_subfolder == folder
+
+
+def test_world_schema_gate_replays_alter_table_clauses_in_order(tmp_path) -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness.world.tools import _tables_the_source_lacks
+
+    (tmp_path / "schema.sql").write_text(
+        "CREATE TABLE users (rider_id TEXT PRIMARY KEY, legacy TEXT, "
+        "handle TEXT NOT NULL, bio TEXT NOT NULL);\n"
+        "ALTER TABLE IF EXISTS ONLY public.users * ADD COLUMN `nickname` TEXT;\n"
+        "ALTER TABLE users DROP COLUMN legacy;\n"
+        "ALTER TABLE users RENAME COLUMN handle TO username;\n"
+        "ALTER TABLE users ALTER COLUMN bio DROP NOT NULL;\n"
+        "ALTER TABLE ghost ADD COLUMN x TEXT;\n"
+    )
+    contract = SimpleNamespace(model_dump=dict)
+
+    assert (
+        _tables_the_source_lacks(
+            {"users": [{"rider_id": "r1", "username": "alice", "nickname": "ali"}]},
+            str(tmp_path),
+            contract,
+        )
+        == []
+    )
+    dropped_problems = _tables_the_source_lacks(
+        {"users": [{"rider_id": "r1", "username": "alice", "legacy": "old"}]},
+        str(tmp_path),
+        contract,
+    )
+    assert any("users.{legacy}" in p for p in dropped_problems)
+    ghost_problems = _tables_the_source_lacks(
+        {"ghost": [{"x": "1"}]},
+        str(tmp_path),
+        contract,
+    )
+    assert any("ghost (the whole table)" in p for p in ghost_problems)

@@ -743,3 +743,39 @@ def test_validate_and_repair_never_runs_world_ir_patch_on_soft_cua_certification
         )
         == "environment"
     )
+    # Bug #28: expects_no_mutation cap exceeded routes to scenarios repair (not dead-end environment).
+    assert (
+        _cua_certification_repair_phase(
+            [
+                RepairProblem(
+                    code="cua_certification_failed:reset_idempotency",
+                    detail="expects_no_mutation cap exceeded: 2/3 no-mutation scenario(s)",
+                    severity="soft",
+                ),
+                RepairProblem(
+                    code="cua_certification_failed:zero_action_baseline",
+                    detail="expects_no_mutation cap exceeded: 2/3 no-mutation scenario(s)",
+                    severity="soft",
+                ),
+            ]
+        )
+        == "scenarios"
+    )
+    # clone_integrity precedence: combined with expects_no_mutation cap exceeded STILL routes to environment.
+    assert (
+        _cua_certification_repair_phase(
+            [
+                RepairProblem(
+                    code="cua_certification_failed:clone_integrity",
+                    detail="clone failed",
+                    severity="soft",
+                ),
+                RepairProblem(
+                    code="cua_certification_failed:reset_idempotency",
+                    detail="expects_no_mutation cap exceeded: 2/3 no-mutation scenario(s)",
+                    severity="soft",
+                ),
+            ]
+        )
+        == "environment"
+    )

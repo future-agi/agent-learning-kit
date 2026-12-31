@@ -12,14 +12,32 @@ whether a particular value is among them.
 
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Any, Mapping
+
+from .stores.inprocess import collection_rows
 
 COUNT = "count"
 
 
-def check_state(
-    state: Mapping[str, list[dict[str, Any]]], expected: Mapping[str, Any]
-) -> list[str]:
+def _matches(actual: Any, expected: Any) -> bool:
+    if isinstance(expected, bool):
+        if isinstance(actual, str):
+            return actual.lower() in (("true", "1") if expected else ("false", "0"))
+        return actual == expected
+    if isinstance(expected, (int, float, Decimal)) and isinstance(
+        actual, (int, float, Decimal)
+    ):
+        # Compare fractional JSON numbers at their decimal spelling, as stored by NUMERIC.
+        if isinstance(expected, float) and not expected.is_integer():
+            expected = Decimal(str(expected))
+        if isinstance(actual, float) and not actual.is_integer():
+            actual = Decimal(str(actual))
+        return actual == expected
+    return str(actual) == str(expected)
+
+
+def check_state(state: Mapping[str, Any], expected: Mapping[str, Any]) -> list[str]:
     """Every expectation that does not hold, said in terms of what was found instead."""
     failures: list[str] = []
     for path, want in (expected or {}).items():
@@ -30,7 +48,7 @@ def check_state(
                 f"{', '.join(sorted(state)) or 'nothing'}"
             )
             continue
-        rows = state[table]
+        rows = collection_rows(state[table])
         if column in ("", COUNT):
             if len(rows) != want:
                 failures.append(f"{path}: {len(rows)} rows, expected {want}")
@@ -41,14 +59,16 @@ def check_state(
                 f"{', '.join(sorted(rows[0]))}"
             )
             continue
-        present = {str(row.get(column)) for row in rows}
+        present = [row.get(column) for row in rows]
         # A list means every one of these has to be somewhere, which is how an expectation about
         # a basket of several items is naturally written. Compared as a single value it could
         # never hold, and an expectation that cannot hold grades nothing while appearing to.
         wanted = list(want) if isinstance(want, (list, tuple)) else [want]
-        absent = [value for value in wanted if str(value) not in present]
+        absent = [
+            value for value in wanted if not any(_matches(item, value) for item in present)
+        ]
         if absent:
-            found = ", ".join(sorted(present)[:6]) or "nothing"
+            found = ", ".join(sorted({str(item) for item in present})[:6]) or "nothing"
             failures.append(
                 f"{path}: no row has {column}="
                 + " or ".join(repr(value) for value in absent)
@@ -58,7 +78,7 @@ def check_state(
 
 
 def unresolvable(
-    state: Mapping[str, list[dict[str, Any]]], expected: Mapping[str, Any]
+    state: Mapping[str, Any], expected: Mapping[str, Any]
 ) -> list[str]:
     """Expectations that name a table or column the world does not have.
 
@@ -84,8 +104,8 @@ def unresolvable(
                     else ""
                 )
             )
-        elif (
-            column not in ("", COUNT) and state[table] and column not in state[table][0]
-        ):
-            problems.append(f"{path}: {table} has no column {column!r}")
+        elif column not in ("", COUNT):
+            rows = collection_rows(state[table])
+            if rows and column not in rows[0]:
+                problems.append(f"{path}: {table} has no column {column!r}")
     return problems

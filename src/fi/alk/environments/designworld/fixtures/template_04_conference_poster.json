@@ -1,0 +1,96 @@
+{
+  "license": "Apache-2.0",
+  "task_id": "template_04_conference_poster",
+  "title": "Systems Engineering Conference Poster",
+  "split": "train",
+  "assets": [
+    {"id": "asset_conf_mark_04", "label": "Conference Geometric Mark", "width": 180, "height": 180}
+  ],
+  "document": {
+    "schema_version": "alk.design-document.v1",
+    "source": {"kind": "world_table", "app": "figma", "version": "1.0"},
+    "width": 1080,
+    "height": 1350,
+    "background": "#111827",
+    "elements": [
+      {
+        "id": "e1",
+        "kind": "shape",
+        "shape": "rect",
+        "x": 72,
+        "y": 80,
+        "width": 936,
+        "height": 340,
+        "angle": 0,
+        "opacity": 1.0,
+        "fill": "#1d4ed8",
+        "asset_id": "",
+        "text": "",
+        "font_family": "",
+        "font_size": 0
+      },
+      {
+        "id": "e2",
+        "kind": "text",
+        "x": 116,
+        "y": 140,
+        "width": 840,
+        "height": 140,
+        "angle": 0,
+        "opacity": 1.0,
+        "fill": "#f8fafc",
+        "asset_id": "",
+        "text": "DISTRIBUTED SYSTEMS\nSYMPOSIUM 2026",
+        "font_family": "Source Serif 4",
+        "font_size": 62
+      },
+      {
+        "id": "e3",
+        "kind": "shape",
+        "shape": "circle",
+        "x": 740,
+        "y": 540,
+        "width": 240,
+        "height": 240,
+        "angle": 0,
+        "opacity": 0.9,
+        "fill": "#f59e0b",
+        "asset_id": "",
+        "text": "",
+        "font_family": "",
+        "font_size": 0
+      },
+      {
+        "id": "e4",
+        "kind": "text",
+        "x": 116,
+        "y": 580,
+        "width": 560,
+        "height": 120,
+        "angle": 0,
+        "opacity": 0.95,
+        "fill": "#e5e7eb",
+        "asset_id": "",
+        "text": "Consensus, Storage Engines,\nand Deterministic Simulation",
+        "font_family": "Inter",
+        "font_size": 36
+      },
+      {
+        "id": "e5",
+        "kind": "image",
+        "x": 116,
+        "y": 1060,
+        "width": 180,
+        "height": 180,
+        "angle": 0,
+        "opacity": 1.0,
+        "fill": "",
+        "asset_id": "asset_conf_mark_04",
+        "text": "",
+        "font_family": "",
+        "font_size": 0
+      }
+    ],
+    "skipped": []
+  }
+}

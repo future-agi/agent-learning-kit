@@ -156,7 +156,7 @@ def test_local_run_preserves_scenario_errors_and_evidence(
     ))
     monkeypatch.setattr(local, "_make_local_seed_files_readable", lambda _: None)
     monkeypatch.setattr(local, "WorldPool", Pool)
-    monkeypatch.setattr(local, "load_scenarios", lambda _: [])
+    monkeypatch.setattr(local, "load_scenarios", lambda _, *, defer_execution: [])
     monkeypatch.setattr(local, "_default_build_call_runner", lambda *args: None)
     monkeypatch.setattr(local, "HostedScheduler", Scheduler)
 
@@ -217,3 +217,46 @@ def test_compose_execution_receives_only_target_credentials(tmp_path, monkeypatc
     monkeypatch.setattr(compose_integration, "provider", provider)
     with pytest.raises(ObservedConfiguration):
         asyncio.run(local.run_local_certified(job, source=tmp_path, authoring=authoring))
+
+
+def test_per_user_isolation_uses_hosted_user_resolution_with_required_declared_users(
+    tmp_path, monkeypatch, job
+):
+    from fi.alk.harness import process_runtime as pr
+    from fi.alk.harness.privilege import IsolationMode
+
+    monkeypatch.setenv("ALK_FIXED_SANDBOX_USER", "1")
+    monkeypatch.setattr(local, "isolation_mode", lambda: IsolationMode.PER_USER)
+    monkeypatch.setattr(pr, "isolation_mode", lambda: IsolationMode.PER_USER)
+    authoring = tmp_path / "authoring"
+    certified_bundle(authoring)
+    work = tmp_path / "work"
+    sink = local.LocalCertifiedSink(work / "run")
+
+    monkeypatch.setattr(
+        local,
+        "load_bundle_v2",
+        lambda _: SimpleNamespace(runtime=SimpleNamespace(kind=RuntimeKindV2.PROCESS)),
+    )
+    monkeypatch.setattr(local, "_make_local_seed_files_readable", lambda _: None)
+
+    class ObservedPerUser(Exception):
+        pass
+
+    class Provider:
+        def __init__(self, **kwargs):
+            assert kwargs["user_resolver"] is default_user_resolver
+            assert kwargs["require_declared_user"] is True
+            raise ObservedPerUser
+
+    monkeypatch.setattr(local, "ProcessRuntimeProvider", Provider)
+    with pytest.raises(ObservedPerUser):
+        asyncio.run(
+            local.run_frozen_bundle(
+                job,
+                source=tmp_path,
+                bundle_dir=authoring / "generic-harness" / "certified-bundle",
+                work=work,
+                sink=sink,
+            )
+        )

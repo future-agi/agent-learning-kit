@@ -367,8 +367,8 @@ def test_desktop_apps_inventory_and_detection_precision() -> None:
     assert all(isinstance(app, DesktopApp) for app in DESKTOP_APPS)
     with_browser = [a.binary for a in installed_apps(has_browser_site=True)]
     without_browser = [a.binary for a in installed_apps(has_browser_site=False)]
-    assert with_browser == ["alk-chromium", "xterm", "mousepad", "pcmanfm"]
-    assert without_browser == ["xterm", "mousepad", "pcmanfm"]
+    assert with_browser == ["alk-chromium", "xterm", "mousepad", "pcmanfm", "inkscape"]
+    assert without_browser == ["xterm", "mousepad", "pcmanfm", "inkscape"]
 
     # Word-boundary & Chromium non-false-positive checks
     assert missing_app_mentions("Use Chromium for this excellent budget glimpse.") == []

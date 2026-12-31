@@ -5,7 +5,7 @@ backing: []
 artifact_kinds: []
 commands:
   - agent-learn doctor
-postcondition: python -c "from fi.alk.config import API_KEY_ENV_NAMES; assert API_KEY_ENV_NAMES[0] == 'AGENT_LEARNING_API_KEY'; print('ok')"
+postcondition: python -c "from fi.alk.config import API_KEY_ENV_NAMES; assert API_KEY_ENV_NAMES[0] == 'FI_API_KEY'; print('ok')"
 claims: []
 doctor_checks:
   - api_key_configured
@@ -27,14 +27,14 @@ nothing about the local artifact contract changes.
 
 Configuration is one frozen dataclass (`AgentLearningConfig`) read from the
 environment at import time and adjustable at runtime with `configure()`. One
-key is the intended setup: `AGENT_LEARNING_API_KEY`. The legacy aliases exist
+key is the intended setup: `FI_API_KEY`. The legacy aliases exist
 for compatibility, and precedence is positional — the first non-empty name in
 each tuple wins.
 
 ## 2. Run it
 
 ```bash
-export AGENT_LEARNING_API_KEY="..."   # optional — omit for offline mode
+export FI_API_KEY="..."   # optional — omit for offline mode
 agent-learn doctor
 ```
 
@@ -42,7 +42,7 @@ agent-learn doctor
 from fi.alk import configure
 from fi.alk.config import current_config, get_api_key
 
-configure(api_key="...")          # optional override of AGENT_LEARNING_API_KEY
+configure(api_key="...")          # optional override of FI_API_KEY
 print(current_config().api_url)   # https://api.futureagi.com by default
 print(bool(get_api_key()))        # False in offline mode — and that is fine
 ```
@@ -53,16 +53,16 @@ print(bool(get_api_key()))        # False in offline mode — and that is fine
 ## 3. What you built
 
 ```bash
-python -c "from fi.alk.config import API_KEY_ENV_NAMES; assert API_KEY_ENV_NAMES[0] == 'AGENT_LEARNING_API_KEY'; print('ok')"
+python -c "from fi.alk.config import API_KEY_ENV_NAMES; assert API_KEY_ENV_NAMES[0] == 'FI_API_KEY'; print('ok')"
 ```
 
 Alias precedence, exactly as coded (first non-empty value wins):
 
 | Setting | Precedence order | Default |
 | --- | --- | --- |
-| API key | `AGENT_LEARNING_API_KEY` → `FUTURE_AGI_API_KEY` → `FI_API_KEY` | unset (offline) |
-| Secret key | `AGENT_LEARNING_SECRET_KEY` → `FUTURE_AGI_SECRET_KEY` → `FI_SECRET_KEY` | falls back to the API key |
-| API URL | `AGENT_LEARNING_API_URL` → `FUTURE_AGI_API_URL` | `https://api.futureagi.com` |
+| API key | `FI_API_KEY` → `FUTURE_AGI_API_KEY` → `AGENT_LEARNING_API_KEY` | unset (offline) |
+| Secret key | `FI_SECRET_KEY` → `FUTURE_AGI_SECRET_KEY` → `AGENT_LEARNING_SECRET_KEY` | falls back to the API key |
+| API URL | `FI_BASE_URL` → `FUTURE_AGI_API_URL` → `AGENT_LEARNING_API_URL` | `https://api.futureagi.com` |
 | Project id | `AGENT_LEARNING_PROJECT_ID` → `FUTURE_AGI_PROJECT_ID` | unset |
 | Workspace id | `AGENT_LEARNING_WORKSPACE_ID` → `FUTURE_AGI_WORKSPACE_ID` | unset |
 
@@ -75,7 +75,7 @@ Behavior worth knowing before you wire CI:
   `FI_API_KEY` and new code reading `AGENT_LEARNING_API_KEY` see one value.
 - `get_api_key(required=True)` raises
   `RuntimeError: Missing Future AGI API key. Set one of:
-  AGENT_LEARNING_API_KEY, FUTURE_AGI_API_KEY, FI_API_KEY.` — commands that
+  FI_API_KEY, FUTURE_AGI_API_KEY, AGENT_LEARNING_API_KEY.` — commands that
   need the platform fail with that named-variable message rather than a stack
   of HTTP errors.
 - The environment is read once at import; export variables before launching

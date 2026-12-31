@@ -85,6 +85,21 @@ def test_postgres_catalogue_primary_key_names_are_text() -> None:
     assert PostgresStore()._primary_key(Connection(), "orders") == ["slot", "region"]
 
 
+def test_disk_reset_verifies_values_even_when_row_counts_match(tmp_path, monkeypatch) -> None:
+    from unittest.mock import Mock
+
+    from fi.alk.harness.world.stores import WorldResetRefused
+    from fi.alk.harness.world.stores.postgres import AttachedPostgresStore
+
+    store = AttachedPostgresStore("unused")
+    monkeypatch.setattr(store, "freeze", lambda: Snapshot(rows={"files": [{"b": b"original"}]}))
+    store.save_to(tmp_path)
+    monkeypatch.setattr(store, "_select_ordered", lambda *args: [{"b": b"changed"}])
+    monkeypatch.setattr(store, "restore", lambda saved: store._verify_reset(Mock(), saved, [("public", "files")]))
+    with pytest.raises(WorldResetRefused, match=r"public\.files"):
+        store.load_from(tmp_path)
+
+
 # --- with docker: a real engine, really reset -------------------------------------------
 
 pg = pytest.mark.skipif(not docker_available(), reason="docker daemon unavailable")
@@ -198,6 +213,27 @@ def test_restore_puts_the_rows_back_exactly(seeded) -> None:
 
     seeded.restore(baseline)
     assert seeded.state() == baseline.rows
+
+
+@pg
+def test_attached_postgres_loads_saved_bytea_values_exactly(seeded, tmp_path) -> None:
+    from fi.alk.harness.world.stores.postgres import AttachedPostgresStore
+
+    dsn = seeded.dsn()
+    store = AttachedPostgresStore(dsn, admin_dsn=dsn)
+    store.execute("CREATE TABLE attachments (id int PRIMARY KEY, b bytea)")
+    try:
+        values = [b"\x89PNG", b"abc"]
+        for key, value in enumerate(values, 1):
+            store.execute("INSERT INTO attachments VALUES (%s, %s)", (key, value))
+        store.save_to(tmp_path)
+        store.execute("UPDATE attachments SET b = %s", (b"changed",))
+
+        reopened = AttachedPostgresStore(dsn, admin_dsn=dsn)
+        reopened.load_from(tmp_path)
+        assert reopened.query("SELECT b FROM attachments ORDER BY id") == [{"b": value} for value in values]
+    finally:
+        store.execute("DROP TABLE attachments")
 
 
 @pg

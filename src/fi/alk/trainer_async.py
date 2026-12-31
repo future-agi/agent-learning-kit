@@ -34,12 +34,16 @@ from .trainer import (
     _DEFAULT_TIMEOUT,
     _STARTING_PATIENCE,
     _STREAM_READ_TIMEOUT,
+    CORPUS_SYSTEM_PROMPT as CORPUS_SYSTEM_PROMPT,
     DEFAULT_KEEPALIVE_SECONDS,
+    WEIGHTED_REWARD_HEADER,
     ActionAmbiguous,
     BackendStarting,
     Episode,
     EpisodeResult,
+    Observation,
     SseParser,
+    TaskGroup,
     ToolResult,
     TrainerError,
     _classify_stream_error,
@@ -48,10 +52,13 @@ from .trainer import (
     _is_transient_transport,
     _label_headers,
     _note_listing,
+    _parse_task_groups,
+    _raise_if_split_too_large,
     _refuse_stream,
     _root,
     _starting,
     _waited_too_long,
+    _weighted_reward_id,
     retry_terminal,
 )
 
@@ -257,8 +264,11 @@ class AsyncEpisode:
         self._finished = False
         self._last_action: tuple[str, str, Mapping[str, Any]] | None = None
         self._terminal_tool: str | None = None
+        self._terminal_arg: str | None = None
+        self._terminal_listed = False
         self._speech_tool: str | None = None
         self._listed = False
+        self._warned_prompt_media = False
         self._ended: EpisodeResult | None = None
 
     @property
@@ -267,16 +277,27 @@ class AsyncEpisode:
 
     async def terminal_tool(self) -> str | None:
         """The tool that ends the episode and returns its reward, as the environment advertises it."""
-        if self._terminal_tool is None:
+        if not self._terminal_listed and self._terminal_tool is None:
             await self._listing()
         return self._terminal_tool
+
+    async def terminal_arg(self) -> str | None:
+        """The string argument the terminal tool expects for a final answer, or ``None``."""
+        if not self._terminal_listed:
+            await self._listing()
+        return self._terminal_arg
 
     async def speech_tool(self) -> str | None:
         """The tool that speaks to the simulated person, as the environment advertises it; ``None`` when it has none."""
         if not self._listed:
             terminal = self._terminal_tool
+            terminal_arg = self._terminal_arg
+            terminal_listed = self._terminal_listed
             await self._listing("openai")
             self._terminal_tool = terminal or self._terminal_tool
+            if terminal_listed:
+                self._terminal_arg = terminal_arg
+                self._terminal_listed = True
             self._listed = True
         return self._speech_tool
 
@@ -298,11 +319,24 @@ class AsyncEpisode:
             return body
         raise AssertionError("unreachable")
 
-    async def prompt(self) -> str:
-        """The task, and anything the simulated person has said so far."""
-        return Episode._parse_prompt(
+    async def observation(self) -> Observation:
+        """The task observation with ordered text and multimodal image/audio parts."""
+        return Episode._parse_observation(
             await self._get_once(f"{self._base}/{self._environment}/prompt")
         )
+
+    async def prompt(self) -> str:
+        """The task, and anything the simulated person has said so far."""
+        obs = await self.observation()
+        if obs.media and not self._warned_prompt_media:
+            self._warned_prompt_media = True
+            warnings.warn(
+                "this episode's prompt includes image or audio media that prompt() discards; "
+                "call episode.observation() instead",
+                UserWarning,
+                stacklevel=2,
+            )
+        return obs.text
 
     async def tools(self, format: str | None = None) -> list[dict[str, Any]]:  # noqa: A002
         """The tools this task permits; ``format`` as in ``Episode.tools``."""
@@ -384,29 +418,40 @@ class AsyncEpisode:
             return await self._run(tool, arguments, action_id, reconnecting=True)
         return Episode._parse_stream_json(final, action_id)
 
-    async def finish(self) -> EpisodeResult:
+    async def finish(self, answer: str | None = None) -> EpisodeResult:
         """Grade the episode and release it. Safe to call once."""
         if self._finished:
             raise TrainerError("this episode is already finished")
+        terminal: str | None = None
+        terminal_args: dict[str, Any] = {}
+        if self._ended is None:
+            if not self._terminal_listed:
+                await self._listing()
+            terminal = self._terminal_tool
+            if terminal is None:
+                raise TrainerError(
+                    "this environment advertises no terminal tool to end an episode"
+                )
+            terminal_args = Episode._terminal_arguments(answer, self._terminal_arg)
+        elif answer is not None and self._terminal_arg is None:
+            raise TrainerError(
+                "this environment's terminal tool accepts no answer argument; call finish() without answer"
+            )
         self._finished = True
         unreleased: str | None = None
         payload: Mapping[str, Any] | None = None
         try:
             if self._ended is None:
-                terminal = await self.terminal_tool()
-                if terminal is None:
-                    raise TrainerError(
-                        "this environment advertises no terminal tool to end an episode"
-                    )
+                assert terminal is not None
                 action_id = uuid.uuid4().hex
                 try:
-                    payload = await self._run(terminal, {}, action_id)
+                    payload = await self._run(terminal, terminal_args, action_id)
                 except (TrainerError, httpx.HTTPError) as exc:
                     if not retry_terminal(exc):
                         raise
                     # Same id: the service replays the call if it already ran, never runs it twice.
                     payload = await self._run(
-                        terminal, {}, action_id, reconnecting=True
+                        terminal, terminal_args, action_id, reconnecting=True
                     )
         finally:
             try:
@@ -510,8 +555,63 @@ async def async_tasks(
     finally:
         if owned is not None:
             await owned.aclose()
+    _raise_if_split_too_large(status, body, environment, split)
     Episode._raise_for(status, body)
     return list((body or {}).get("tasks") or [])
+
+
+async def async_task_groups(
+    environment: str,
+    *,
+    split: str = "train",
+    base_url: str | None = None,
+    api_key: str | None = None,
+    secret_key: str | None = None,
+    transport: AsyncTransport | None = None,
+) -> list[TaskGroup]:
+    """The contiguous task groups in one split, as ``trainer.task_groups``."""
+    base = _root(base_url)
+    owned = HttpxAsyncTransport() if transport is None else None
+    client = _AsyncPatient(transport or owned)  # type: ignore[arg-type]
+    try:
+        status, body = await client.request(
+            "POST",
+            f"{base}/{environment}/task_groups",
+            headers=_headers(api_key, secret_key),
+            json_body={"split": split},
+        )
+    finally:
+        if owned is not None:
+            await owned.aclose()
+    Episode._raise_for(status, body)
+    return _parse_task_groups(body)
+
+
+async def async_num_tasks(
+    environment: str,
+    *,
+    split: str = "train",
+    base_url: str | None = None,
+    api_key: str | None = None,
+    secret_key: str | None = None,
+    transport: AsyncTransport | None = None,
+) -> int:
+    """Total number of tasks in one split without downloading handle lists."""
+    base = _root(base_url)
+    owned = HttpxAsyncTransport() if transport is None else None
+    client = _AsyncPatient(transport or owned)  # type: ignore[arg-type]
+    try:
+        status, body = await client.request(
+            "POST",
+            f"{base}/{environment}/num_tasks",
+            headers=_headers(api_key, secret_key),
+            json_body={"split": split},
+        )
+    finally:
+        if owned is not None:
+            await owned.aclose()
+    Episode._raise_for(status, body)
+    return int((body or {}).get("num_tasks") or 0)
 
 
 @asynccontextmanager
@@ -524,6 +624,7 @@ async def async_episode(
     training_run: str | None = None,
     round: int | None = None,  # noqa: A002
     checkpoint: str | None = None,
+    weighted_reward: str | None = None,
     base_url: str | None = None,
     api_key: str | None = None,
     secret_key: str | None = None,
@@ -539,11 +640,13 @@ async def async_episode(
         raise TrainerError("give exactly one of index= or task=")
     if keepalive_seconds is not None and keepalive_seconds <= 0:
         raise ValueError("keepalive_seconds must be positive or None")
+    weighted = _weighted_reward_id(weighted_reward)
     base = _root(base_url)
     headers = {
         **_headers(api_key, secret_key),
         "X-Deployment": environment,
         **_label_headers(training_run, round, checkpoint),
+        **({WEIGHTED_REWARD_HEADER: weighted} if weighted else {}),
     }
     # A transport made here is closed here, after the release; one passed in belongs to the caller.
     owned = (
@@ -580,6 +683,8 @@ async def async_episode(
     else:
         opening["split"] = split
         opening["index"] = index
+    if weighted:
+        opening["weighted_reward"] = weighted
     in_session = {**headers, "X-Session-ID": session_id}
     open_episode: AsyncEpisode | None = None
     pinger: asyncio.Task[None] | None = None

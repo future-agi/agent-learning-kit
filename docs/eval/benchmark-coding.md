@@ -56,6 +56,9 @@ python examples/bench_coding_quickstart.py artifacts/bench-coding.json
 The same scoring from the CLI, against the suite's reference solutions:
 
 ```bash
+agent-learn bench list
+agent-learn bench coding --mode artifact_in --reference
+agent-learn bench codeexec --mode artifact_in --reference
 agent-learn bench examples/bench_suites/coding_starter.json --mode artifact_in --reference
 ```
 

@@ -43,13 +43,13 @@ import random
 import re
 import time
 import uuid
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from threading import RLock
-from typing import Annotated, Any, ClassVar, Literal, Protocol
+from typing import IO, Annotated, Any, ClassVar, Literal, Protocol
 from urllib.parse import urlparse
 
 try:  # N30: fcntl is POSIX-only; the guest is Linux-only, but the module must still IMPORT
@@ -1900,7 +1900,7 @@ class Transport(Protocol):
         *,
         headers: dict[str, str],
         json_body: dict[str, Any] | None = None,
-        data: bytes | Iterator[bytes] | None = None,
+        data: bytes | Iterator[bytes] | IO[bytes] | None = None,
         timeout: float = 30.0,
     ) -> TransportResponse: ...
 
@@ -1921,12 +1921,32 @@ class RequestsTransport:
         *,
         headers: dict[str, str],
         json_body: dict[str, Any] | None = None,
-        data: bytes | Iterator[bytes] | None = None,
+        data: bytes | Iterator[bytes] | IO[bytes] | None = None,
         timeout: float = 30.0,
     ) -> TransportResponse:
+        send_headers = headers
+        if (
+            data is not None
+            and isinstance(data, Iterable)
+            and not isinstance(
+                data, (bytes, bytearray, memoryview, str, list, tuple, Mapping)
+            )
+            and not hasattr(data, "read")
+            and any(k.lower() == "content-length" for k in headers)
+        ):
+            # RFC 9112 §6.1: requests frames a non-file-like iterable with Transfer-Encoding: chunked,
+            # so a caller-supplied Content-Length header would emit both and trigger proxy HTTP 400.
+            send_headers = {
+                k: v for k, v in headers.items() if k.lower() != "content-length"
+            }
         try:
             response = self._session.request(
-                method, url, headers=headers, json=json_body, data=data, timeout=timeout
+                method,
+                url,
+                headers=send_headers,
+                json=json_body,
+                data=data,
+                timeout=timeout,
             )
         except requests.RequestException as exc:
             raise TransportError(str(exc)) from exc
@@ -2188,6 +2208,7 @@ def classify_response(
             FailureDomain.CONNECTIVITY,
             error_code or "server_error",
             message,
+            retry_after_seconds=retry_after_seconds,
             status_code=status_code,
         )
     if 400 <= status_code < 500:
@@ -2250,6 +2271,7 @@ class RetryPolicy:
 
     initial_backoff_seconds: float = 1.0
     max_backoff_seconds: float = 15.0
+    max_retry_after_seconds: float = 120.0
     max_attempts: int = 8
 
 
@@ -2332,9 +2354,12 @@ def _perform_with_retry(
             return response, error
         delay = error.retry_after_seconds
         if delay is not None:
-            delay = min(
-                delay, retry_policy.max_backoff_seconds
-            )  # N5: clamp Retry-After
+            retry_after_cap = max(
+                retry_policy.max_backoff_seconds, retry_policy.max_retry_after_seconds
+            )
+            capped = min(delay, retry_after_cap)  # N5: clamp Retry-After
+            jitter = (1.0 - rng()) * min(5.0, capped * 0.25)
+            delay = min(retry_after_cap, capped + jitter)
         else:
             delay = compute_backoff_seconds(
                 attempt,
@@ -2749,6 +2774,8 @@ class CallSummary(BaseModel):
     reward_definition: str | None = None
     # Sent only for an agent driven with text instead of speech; such a call has no speed figures.
     mode: Literal["text_rehearsal"] | None = None
+    # RL path B multi-harness: trusted CLI harness summary from CliHarnessDriver & PolicyRelay.
+    cli_harness: dict[str, Any] | None = None
 
     @model_validator(mode="after")
     def _validate(self) -> "CallSummary":
@@ -2805,6 +2832,7 @@ _LATER_CALL_FIELDS = frozenset(
         "attempt_id",
         "reward_definition",
         "mode",
+        "cli_harness",
     }
 )
 

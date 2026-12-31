@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import importlib.metadata
 import json
+import logging
 import os
 import re
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 from . import observability
@@ -24,8 +26,15 @@ from .failure_reasons import (
     build_failure_cause_payload,
     reason_of,
 )
-from .privilege import IsolationUnavailable, establish_isolation
+from .model_route import (
+    DIRECT_GATEWAY_API_KEY_ENV,
+    DIRECT_GATEWAY_URL_ENV,
+    ModelRoute,
+)
+from .privilege import IsolationUnavailable, disable_dumpable, establish_isolation
 from .secrets import mark_controller_process
+
+logger = logging.getLogger(__name__)
 
 _SECRETS_PATH = Path("/run/futureagi/secrets.json")
 _ADC_PATH = Path("/work/.authoring-credentials/google.json")
@@ -249,15 +258,22 @@ def configure_authoring_credentials() -> tuple[dict[str, str], dict[str, str]]:
     """Put the platform's generation credentials in this process's environment; return every
     value the secrets channel holds, and the gateway's values."""
     # This process authors the environment but never runs the submitted target. Do not let a
-    # launcher-provided parent environment accidentally bypass the target-secrets file boundary.
-    for name in _TARGET_CREDENTIAL_NAMES:
+    # launcher-provided parent environment accidentally bypass the target-secrets file boundary
+    # or carry the direct-gateway channel in process environment variables.
+    for name in (
+        *_TARGET_CREDENTIAL_NAMES,
+        DIRECT_GATEWAY_URL_ENV,
+        DIRECT_GATEWAY_API_KEY_ENV,
+    ):
         os.environ.pop(name, None)
     all_values = _load_values(_SECRETS_PATH)
     values = _platform_simulator_values(all_values)
     # The launch-time fallback authoring command runs before hosted_entrypoint consumes this
     # control-plane channel. Read only the allowlisted platform-owned authoring values and leave
     # the file for hosted_entrypoint to consume and delete. Never copy customer target credentials
-    # here.
+    # here. ALK_AUTHORING_GATEWAY_API_KEY is deliberately not read from this file: the platform
+    # keeps it out of simulator-secrets.json (the run phase reads that file) and exports it as
+    # environment to the authoring steps only. Environment is its one channel.
     try:
         raw_gateway_values = _load_values(_SIMULATOR_SECRETS_PATH)
     except (OSError, ValueError):
@@ -283,6 +299,48 @@ def configure_authoring_credentials() -> tuple[dict[str, str], dict[str, str]]:
     return all_values, gateway_values
 
 
+def _resolve_backend_route(gateway_values: Mapping[str, str]) -> tuple[str, str]:
+    for source in (gateway_values, os.environ):
+        for url_key, api_key in (
+            ("ALK_CLAUDE_GATEWAY_URL", "ALK_CLAUDE_GATEWAY_API_KEY"),
+            ("AGENTCC_BASE_URL", "AGENTCC_API_KEY"),
+        ):
+            url = (source.get(url_key) or "").strip()
+            token = (source.get(api_key) or "").strip()
+            if url and token:
+                return url, token
+    return "", ""
+
+
+def start_model_route(gateway_values: Mapping[str, str]) -> ModelRoute | None:
+    """Start the loopback model forwarder when direct-gateway values are present."""
+    direct_url = (gateway_values.get(DIRECT_GATEWAY_URL_ENV) or "").strip()
+    direct_key = (gateway_values.get(DIRECT_GATEWAY_API_KEY_ENV) or "").strip()
+    if not direct_url or not direct_key:
+        return None
+    backend_url, backend_key = _resolve_backend_route(gateway_values)
+    if not backend_url or not backend_key:
+        return None
+    try:
+        route = ModelRoute(
+            gateway_base_url=direct_url,
+            gateway_api_key=direct_key,
+            backend_base_url=backend_url,
+            backend_api_key=backend_key,
+        )
+    except (ValueError, OSError, RuntimeError) as exc:
+        logger.warning(
+            "could not start direct model route (%s); continuing on backend route",
+            type(exc).__name__,
+        )
+        return None
+    os.environ["ALK_CLAUDE_GATEWAY_URL"] = route.base_url
+    os.environ["ALK_CLAUDE_GATEWAY_API_KEY"] = route.local_token
+    os.environ["AGENTCC_BASE_URL"] = route.base_url
+    os.environ["AGENTCC_API_KEY"] = route.local_token
+    return route
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         establish_isolation()
@@ -290,35 +348,44 @@ def main(argv: list[str] | None = None) -> int:
         # Infrastructure, not the environment (not 78): the platform retries within its budget.
         print(f"IsolationUnavailable: {exc}", file=sys.stderr, flush=True)
         return 2
-    all_values, gateway_values = configure_authoring_credentials()
-    # This process holds the platform's generation credentials, and authoring loads the customer's
-    # .env into it: only through the same allowlist as the sandbox controller.
-    mark_controller_process()
-    target_values = {
-        name: all_values[name]
-        for name in _TARGET_CREDENTIAL_NAMES
-        if all_values.get(name)
-    }
-    forwarded = list(argv) if argv is not None else sys.argv[1:]
-    if target_values and "--target-secrets" not in forwarded:
-        _TARGET_SECRETS_PATH.write_text(
-            json.dumps(target_values, separators=(",", ":")), encoding="utf-8"
-        )
-        _TARGET_SECRETS_PATH.chmod(0o600)
-        forwarded.extend(["--target-secrets", str(_TARGET_SECRETS_PATH)])
-    if "--conversation-capabilities" in forwarded:
-        os.environ["ALK_FOREGROUND_COORDINATOR"] = "1"
-    job_id, run_id, telemetry, default_provider = _authoring_job_context(forwarded)
-    if job_id:
-        # Spans carry tool output, and a tool can print a key.
-        observability.begin(
-            job_id,
-            run_id,
-            telemetry,
-            secret_values=_span_secret_values(all_values, gateway_values),
-        )
-        observability.stage("authoring")
     try:
+        disable_dumpable()
+    except OSError as exc:
+        logger.warning("prctl(PR_SET_DUMPABLE, 0) failed: %s", exc)
+    all_values, gateway_values = configure_authoring_credentials()
+    model_route: ModelRoute | None = None
+    try:
+        model_route = start_model_route(gateway_values)
+        # This process holds the platform's generation credentials, and authoring loads the customer's
+        # .env into it: only through the same allowlist as the sandbox controller.
+        mark_controller_process()
+        target_values = {
+            name: all_values[name]
+            for name in _TARGET_CREDENTIAL_NAMES
+            if all_values.get(name)
+        }
+        forwarded = list(argv) if argv is not None else sys.argv[1:]
+        if target_values and "--target-secrets" not in forwarded:
+            _TARGET_SECRETS_PATH.write_text(
+                json.dumps(target_values, separators=(",", ":")), encoding="utf-8"
+            )
+            _TARGET_SECRETS_PATH.chmod(0o600)
+            forwarded.extend(["--target-secrets", str(_TARGET_SECRETS_PATH)])
+        if "--conversation-capabilities" in forwarded:
+            os.environ["ALK_FOREGROUND_COORDINATOR"] = "1"
+        job_id, run_id, telemetry, default_provider = _authoring_job_context(forwarded)
+        if job_id:
+            # Spans carry tool output, and a tool can print a key.
+            span_secrets = _span_secret_values(all_values, gateway_values)
+            if model_route is not None:
+                span_secrets = (*span_secrets, model_route.local_token)
+            observability.begin(
+                job_id,
+                run_id,
+                telemetry,
+                secret_values=span_secrets,
+            )
+            observability.stage("authoring")
         from . import input_requests
         from .authoring_runtime_validation import RuntimeValidationError
         from .input_needed import (
@@ -398,6 +465,8 @@ def main(argv: list[str] | None = None) -> int:
                 return parked
             raise
     finally:
+        if model_route is not None:
+            model_route.close()
         observability.end()
         try:
             _ADC_PATH.unlink(missing_ok=True)

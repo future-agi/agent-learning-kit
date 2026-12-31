@@ -5,3 +5,36 @@ This product includes software developed by Future AGI.
 
 Agent Learning Kit is licensed under the Apache License, Version 2.0.
 See the LICENSE file for the full license text.
+
+---
+
+Third-Party Attributions
+
+FineEnvs (https://github.com/FineEnvs / https://huggingface.co/FineEnvs)
+Licensed under the Apache License, Version 2.0.
+Portions of Agent Learning Kit derive from or port environments and verifiers
+from FineEnvs, including:
+- RetroEnv retrosynthesis verification and reward formulation
+  (src/fi/alk/bench/runners/retro.py)
+- PortSim and AirOps discrete-event simulation environments
+  (src/fi/alk/bench/runners/discrete_event.py, src/fi/alk/bench/runners/_sim/)
+- Wordle stateful game environment (src/fi/alk/bench/runners/game.py)
+- SmolDataEnvs and Harbor task-bundle runner derivations
+  (src/fi/alk/bench/runners/harbor_bundle.py, src/fi/alk/bench/runners/_harbor_task.py)
+- Scott Wu card-arithmetic math checker, solver, and deterministic deal generator
+  (src/fi/alk/bench/runners/card_arithmetic.py, src/fi/alk/bench/runners/_cards/)
+- Jupyter notebook cell tracker and task definitions
+  (src/fi/alk/bench/runners/notebook_cells.py, src/fi/alk/bench/runners/_notebook/)
+- Watercolour aesthetic environment anti-cheat gate and scoring specification
+  (src/fi/alk/environments/watercolour/)
+- LaTeX OCR reward rubric and environment prompt
+  (src/fi/alk/harness/corpora/latex.py, src/fi/alk/harness/corpora/adapters/latex_ocr.py)
+  Portions adapted from FineEnvs 01-latex-ocr (adapted from openenv/OpenEnv PR #1003,
+  commit 9fc674b9922f22d2e62274b09476236bcf7984eb), licensed under the BSD 3-Clause License,
+  Copyright (c) Meta Platforms, Inc. and affiliates; Copyright (c) 2026, Hugging Face, Inc.
+  See LICENSES/BSD-3-Clause-FineEnvs-latex-ocr.txt for the full license text.
+
+Additional per-suite upstream license and notice obligations (including
+MIT-licensed SmolDataEnvs trajectory grader derivatives and Apache-2.0
+Repo2RLEnv / SCALER verifier notices) are documented in
+src/fi/alk/bench/runners/HARBOR_SUITES_NOTICE.md.

@@ -17,14 +17,17 @@ when an attended session supplies an operator callback; unattended authoring kee
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import os
 import re
 import uuid
-from collections.abc import AsyncIterator
+from collections import deque
+from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing
 from datetime import date, datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from fi import agentcc
@@ -33,6 +36,7 @@ from .base import (
     ASK_TOOL,
     CALL_BUDGET_SPENT,
     FILE_TOOLS,
+    READ_LOOP,
     Call,
     ModelReply,
     Say,
@@ -45,7 +49,7 @@ from .base import (
     qualified,
     tool_input_schema,
 )
-from .files import file_tools
+from .files import MAX_READ_LINES, file_tools
 
 DEFAULT_MODEL = "gemini-3.7-flash"
 
@@ -148,7 +152,7 @@ def _generate_content_config(model: str) -> Any:
 
 def _llm(model: str) -> Any:
     """What an agent runs on: the model name for Vertex, or a Gemini aimed at the gateway."""
-    gateway = agentcc.gateway()
+    gateway = agentcc.authoring_gateway()
     if gateway is None:
         return agentcc.vendor_model(model)
     from google.adk.models import Gemini
@@ -215,43 +219,108 @@ def _bare(name: str) -> str:
     return name.rsplit("__", 1)[-1]
 
 
-def _forget_old_reads(contents: list[Any]) -> None:
-    """Collapse superseded reads; the whole Part is replaced because ADK shallow-copies it."""
+def _forget_old_reads(
+    contents: list[Any],
+    *,
+    normalize: Callable[[str], str | None] | None = None,
+) -> dict[str, list[tuple[int, int]] | None]:
+    """Collapse superseded reads; return dropped Read spans not covered by surviving Reads."""
     from google.genai import types
 
-    arguments: dict[str, str] = {}
-    reads: list[tuple[Any, str, str, int]] = []
+    arguments_by_id: dict[str, str] = {}
+    read_calls_by_id: dict[str, tuple[str, tuple[int, int] | None]] = {}
+    pending_calls_by_name: dict[
+        str, deque[tuple[str, str | None, tuple[int, int] | None]]
+    ] = {}
+    reads: list[
+        tuple[Any, str, str, str, str | None, tuple[int, int] | None, bool, int]
+    ] = []
     held = 0
     for content in contents:
         for part in getattr(content, "parts", None) or []:
             call = getattr(part, "function_call", None)
             if call is not None:
-                arguments[getattr(call, "id", "") or ""] = json.dumps(
-                    dict(getattr(call, "args", None) or {}), default=str
-                )[:160]
+                call_name = _bare(getattr(call, "name", "") or "")
+                call_id = getattr(call, "id", "") or ""
+                raw_args = getattr(call, "args", None)
+                call_args = dict(raw_args) if isinstance(raw_args, dict) else {}
+                said = json.dumps(call_args, default=str)[:160]
+                raw_path = call_args.get("file_path") or call_args.get("path")
+                path_val = (
+                    raw_path if isinstance(raw_path, str) and raw_path.strip() else None
+                )
+                read_span: tuple[int, int] | None = None
+                if call_name == "Read":
+                    window = _read_window(call_args)
+                    if window is not None:
+                        start, limit = window
+                        read_span = (start, start + limit - 1)
+                if call_id:
+                    arguments_by_id[call_id] = said
+                    if path_val is not None:
+                        read_calls_by_id[call_id] = (path_val, read_span)
+                else:
+                    pending_calls_by_name.setdefault(call_name, deque()).append(
+                        (said, path_val, read_span)
+                    )
             answer = getattr(part, "function_response", None)
             if answer is None:
                 continue
             name = _bare(getattr(answer, "name", "") or "")
             if name not in _REREADABLE:
                 continue
-            text = _flattened(getattr(answer, "response", None))
+            resp_id = getattr(answer, "id", "") or ""
+            if resp_id:
+                said = arguments_by_id.get(resp_id, "")
+                path_val, read_span = read_calls_by_id.get(resp_id, (None, None))
+            else:
+                queue = pending_calls_by_name.get(name)
+                said, path_val, read_span = (
+                    queue.popleft() if queue else ("", None, None)
+                )
+            resp = getattr(answer, "response", None)
+            is_error = bool(isinstance(resp, dict) and resp.get("is_error"))
+            text = _flattened(resp)
             if text.startswith(_FORGOTTEN):
                 continue
             held += len(text)
-            reads.append((part, name, getattr(answer, "id", "") or "", len(text)))
+            reads.append(
+                (part, name, resp_id, said, path_val, read_span, is_error, len(text))
+            )
     if held <= _READ_CHARS_BEFORE_FORGETTING:
-        return
+        return {}
     recent: dict[str, int] = {}
     kept_chars = 0
-    for part, name, call_id, size in reversed(reads):
+    kept_spans: dict[str, list[tuple[int, int]]] = {}
+    dropped_spans: dict[str, list[tuple[int, int] | None]] = {}
+    for (
+        part,
+        name,
+        resp_id,
+        said,
+        path_val,
+        read_span,
+        is_error,
+        size,
+    ) in reversed(reads):
         recent[name] = recent.get(name, 0) + 1
-        if recent[name] <= _READS_KEPT_WHOLE or kept_chars + size <= _READ_CHARS_BEFORE_FORGETTING:
+        norm_path = (
+            (normalize(path_val) if normalize is not None else path_val)
+            if name == "Read" and path_val is not None
+            else None
+        )
+        if (
+            recent[name] <= _READS_KEPT_WHOLE
+            or kept_chars + size <= _READ_CHARS_BEFORE_FORGETTING
+        ):
             kept_chars += size
+            if norm_path is not None and not is_error and read_span is not None:
+                kept_spans.setdefault(norm_path, []).append(read_span)
             continue
-        said = arguments.get(call_id, "")
+        if norm_path is not None and not is_error:
+            dropped_spans.setdefault(norm_path, []).append(read_span)
         part.function_response = types.FunctionResponse(
-            id=call_id or None,
+            id=resp_id or None,
             name=part.function_response.name,
             response={
                 "content": [
@@ -262,10 +331,328 @@ def _forget_old_reads(contents: list[Any]) -> None:
                 ]
             },
         )
+    invalidated: dict[str, list[tuple[int, int]] | None] = {}
+    for path, spans in dropped_spans.items():
+        if any(span is None for span in spans):
+            invalidated[path] = None
+            continue
+        merged_drops: list[tuple[int, int]] = []
+        for span in spans:
+            if span is not None:
+                merged_drops = _merged_spans(merged_drops, span[0], span[1])
+        uncovered = _subtract_spans(merged_drops, kept_spans.get(path, []))
+        if uncovered:
+            invalidated[path] = uncovered
+    return invalidated
 
 
-def _pruned_history(callback_context: Any, llm_request: Any) -> None:
-    _forget_old_reads(llm_request.contents or [])
+REREAD_COVERED = 0.8
+REREADS_BEFORE_ESCALATE = 3
+REREADS_BEFORE_STOP = 10
+_READ_ONLY_TOOLS = frozenset({"Read", "Glob", "Grep"})
+_StatFingerprint = tuple[int, int, int, int, int]
+
+
+def _read_window(args: dict[str, Any]) -> tuple[int, int] | None:
+    """Normalize offset/limit identically to files.py's Read handler."""
+    try:
+        offset = max(int(args.get("offset") or 1), 1)
+        limit = min(int(args.get("limit") or MAX_READ_LINES), MAX_READ_LINES)
+    except (TypeError, ValueError):
+        return None
+    if limit <= 0:
+        return None
+    return offset, limit
+
+
+def _run_scope_key(agent_key: str, context: Any) -> str:
+    """Key worker read state per run (isolation_scope/branch/invocation) so fresh
+    or parallel single-turn worker runs never share stale read state."""
+    if not agent_key:
+        return ""
+    if context is not None:
+        scope = (
+            getattr(context, "isolation_scope", None)
+            or getattr(context, "branch", None)
+            or getattr(context, "invocation_id", None)
+        )
+        if not scope:
+            inv = getattr(context, "_invocation_context", None)
+            if inv is not None:
+                scope = (
+                    getattr(inv, "branch", None)
+                    or getattr(inv, "invocation_id", None)
+                )
+        if scope:
+            return f"{agent_key}:{scope}"
+    return agent_key
+
+
+def _read_stat(path: str) -> _StatFingerprint | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _covered_lines(spans: list[tuple[int, int]], start: int, end: int) -> int:
+    total = 0
+    for lo, hi in spans:
+        if hi < start:
+            continue
+        if lo > end:
+            break
+        total += min(hi, end) - max(lo, start) + 1
+    return total
+
+
+def _merged_spans(
+    spans: list[tuple[int, int]], start: int, end: int
+) -> list[tuple[int, int]]:
+    ordered = sorted([*spans, (start, end)])
+    merged: list[tuple[int, int]] = []
+    for lo, hi in ordered:
+        if not merged or lo > merged[-1][1] + 1:
+            merged.append((lo, hi))
+        else:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+    return merged
+
+
+def _subtract_spans(
+    spans: list[tuple[int, int]],
+    removed: list[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Return intervals in ``spans`` not covered by ``removed``."""
+    if not spans or not removed:
+        return list(spans)
+    result = list(spans)
+    for r_lo, r_hi in removed:
+        next_result: list[tuple[int, int]] = []
+        for s_lo, s_hi in result:
+            if r_hi < s_lo or r_lo > s_hi:
+                next_result.append((s_lo, s_hi))
+            else:
+                if s_lo < r_lo:
+                    next_result.append((s_lo, r_lo - 1))
+                if r_hi < s_hi:
+                    next_result.append((r_hi + 1, s_hi))
+        result = next_result
+        if not result:
+            break
+    return result
+
+
+def _uncovered_gaps(
+    spans: list[tuple[int, int]], start: int, end: int
+) -> list[tuple[int, int]]:
+    gaps: list[tuple[int, int]] = []
+    cursor = start
+    for lo, hi in spans:
+        if hi < cursor:
+            continue
+        if lo > end:
+            break
+        if lo > cursor:
+            gaps.append((cursor, lo - 1))
+        cursor = max(cursor, hi + 1)
+        if cursor > end:
+            break
+    if cursor <= end:
+        gaps.append((cursor, end))
+    return gaps
+
+
+def _format_spans(spans: list[tuple[int, int]]) -> str:
+    return ", ".join(f"{lo}" if lo == hi else f"{lo}-{hi}" for lo, hi in spans)
+
+
+def _requested_read_range(
+    args: dict[str, Any], total: int
+) -> tuple[int, int, bool] | None:
+    window = _read_window(args)
+    if window is None:
+        return None
+    start, limit = window
+    if start > total:
+        return (start, start, True)
+    end = min(start + limit - 1, total)
+    if end < start:
+        return None
+    return (start, end, False)
+
+
+@dataclasses.dataclass
+class _SeenRead:
+    stat: _StatFingerprint
+    total: int
+    spans: list[tuple[int, int]]
+
+
+@dataclasses.dataclass
+class _GeminiRereads:
+    """Interval-based Read deduplication and circuit breaker for Gemini sessions."""
+
+    seen: dict[tuple[str, str], _SeenRead] = dataclasses.field(default_factory=dict)
+    streak: dict[str, int] = dataclasses.field(default_factory=dict)
+    last_denied_call: dict[str, int] = dataclasses.field(default_factory=dict)
+    stopped: str = ""
+
+    def on_user_turn(self) -> None:
+        self.last_denied_call.clear()
+        if self.stopped:
+            # Nudging after a read-loop stop keeps streak and seen so a repeat stops immediately.
+            self.stopped = ""
+        else:
+            self.streak.clear()
+            self.seen.clear()
+
+    def clear_agent(self, agent: str) -> None:
+        self.on_history_pruned(agent)
+        self.streak.pop(agent, None)
+        self.last_denied_call.pop(agent, None)
+
+    def on_history_pruned(
+        self,
+        agent: str,
+        paths: dict[str, list[tuple[int, int]] | None] | None = None,
+    ) -> None:
+        if paths is None:
+            for key in [k for k in self.seen if k[0] == agent]:
+                self.seen.pop(key, None)
+            return
+        for path, spans in paths.items():
+            key = (agent, path)
+            if spans is None:
+                self.seen.pop(key, None)
+                continue
+            entry = self.seen.get(key)
+            if entry is None:
+                continue
+            remaining = _subtract_spans(entry.spans, spans)
+            if remaining:
+                entry.spans = remaining
+            else:
+                self.seen.pop(key, None)
+
+    def on_non_read_tool(self, agent: str) -> None:
+        self.streak[agent] = 0
+
+    def check_read(
+        self,
+        agent: str,
+        path: str,
+        args: dict[str, Any],
+        call_number: int,
+    ) -> dict[str, Any] | None:
+        stat = _read_stat(path)
+        if stat is None:
+            return None
+        key = (agent, path)
+        entry = self.seen.get(key)
+        if entry is None:
+            return None
+        if entry.stat != stat:
+            self.seen.pop(key, None)
+            self.streak[agent] = 0
+            return None
+        requested = _requested_read_range(args, entry.total)
+        if requested is None:
+            return None
+        start, end, past_eof = requested
+        covered = 0 if past_eof else _covered_lines(entry.spans, start, end)
+        span_len = max(1, end - start + 1)
+        if not past_eof and (covered / span_len) < REREAD_COVERED:
+            return None
+
+        if self.last_denied_call.get(agent) == call_number:
+            count = max(1, self.streak.get(agent, 0))
+        else:
+            count = self.streak.get(agent, 0) + 1
+            self.streak[agent] = count
+            self.last_denied_call[agent] = call_number
+
+        if past_eof:
+            reason = (
+                f"File {path} only has {entry.total} lines "
+                f"(requested offset {start}), and the file has not changed "
+                "since your earlier Read. Do not Read past end of file. "
+                "Go on to your next step."
+            )
+            last_range = f"offset {start} past EOF ({entry.total} lines)"
+        else:
+            gaps = _uncovered_gaps(entry.spans, start, end)
+            gap_hint = (
+                f" Only lines {_format_spans(gaps)} are new — "
+                "Read just those if you need them."
+                if gaps
+                else ""
+            )
+            reason = (
+                f"Lines {start}-{end} of {path} are already in your context "
+                "from an earlier Read, and the file has not changed since. "
+                "Use that result; do not Read these lines again."
+                f"{gap_hint} Go on to your next step."
+            )
+            last_range = f"lines {start}-{end}"
+
+        if agent:
+            reason += (
+                f" Re-read {count}: stop re-reading and report your "
+                "findings to the parent."
+            )
+        else:
+            reason += (
+                f" Re-read {count}/{REREADS_BEFORE_STOP}: "
+                f"at {REREADS_BEFORE_STOP} this session is stopped."
+            )
+            if REREADS_BEFORE_ESCALATE <= count < REREADS_BEFORE_STOP:
+                reason += (
+                    " Stop re-reading files you already have in context "
+                    "and call your submission tool now."
+                )
+            if count >= REREADS_BEFORE_STOP:
+                self.stopped = (
+                    f"stopped after {count} redundant re-reads of lines "
+                    f"already in context (last: {path} {last_range}) with no "
+                    "new file or non-read tool call between"
+                )
+        return {"content": [{"type": "text", "text": reason}], "is_error": True}
+
+    def record_read(
+        self,
+        agent: str,
+        path: str,
+        args: dict[str, Any],
+        result: Any,
+    ) -> None:
+        if isinstance(result, dict) and result.get("is_error"):
+            return
+        stat = _read_stat(path)
+        if stat is None:
+            return
+        try:
+            total = len(
+                Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+            )
+        except OSError:
+            return
+        window = _read_window(args)
+        if window is None:
+            return
+        start, limit = window
+        end = min(total, start + limit - 1) if total > 0 and start <= total else start
+        key = (agent, path)
+        existing = self.seen.get(key)
+        if existing is not None and existing.stat == stat:
+            existing.total = total
+            if total > 0 and start <= total:
+                existing.spans = _merged_spans(existing.spans, start, end)
+        else:
+            spans = [(start, end)] if total > 0 and start <= total else []
+            self.seen[key] = _SeenRead(stat=stat, total=total, spans=spans)
+            self.streak[agent] = 0
 
 
 def _stopped(said: str) -> Any:
@@ -297,7 +684,7 @@ def _compaction() -> Any:
     )
 
 
-def _spec_tool(name: str, spec: ToolSpec) -> Any:
+def _spec_tool(name: str, spec: ToolSpec, *, with_context: Any = None) -> Any:
     """A ToolSpec as an ADK tool, through ADK's own extension point.
 
     ``BaseTool`` with an explicit ``_get_declaration`` is how ADK says a tool whose contract
@@ -319,6 +706,8 @@ def _spec_tool(name: str, spec: ToolSpec) -> Any:
             )
 
         async def run_async(self, *, args: dict[str, Any], tool_context: Any) -> Any:
+            if with_context is not None:
+                return await with_context(args, tool_context)
             del tool_context
             return await spec.handler(args)
 
@@ -326,8 +715,8 @@ def _spec_tool(name: str, spec: ToolSpec) -> Any:
 
 
 def _ask_tool(callback: Any) -> Any:
-    async def ask(args: dict[str, Any]) -> dict[str, Any]:
-        return await callback(ASK_TOOL, args, None)
+    async def ask(args: dict[str, Any], tool_context: Any = None) -> dict[str, Any]:
+        return await callback(ASK_TOOL, args, tool_context)
 
     return _spec_tool(
         ASK_TOOL,
@@ -347,6 +736,7 @@ def _ask_tool(callback: Any) -> Any:
             },
             handler=ask,
         ),
+        with_context=ask,
     )
 
 
@@ -364,6 +754,8 @@ class VertexGeminiSession:
         # refused for the session's call budget.
         self._calls = 0
         self._budget_spent = False
+        self._rereads = _GeminiRereads()
+        self._last_main_contents_len = 0
         self._active_usage: StageDone | None = None
         self._resume_invocation_id: str | None = None
         context = spec.conversation
@@ -373,11 +765,57 @@ class VertexGeminiSession:
             else f"gemini-{uuid.uuid4().hex[:12]}"
         )
 
+    def _canonical_read_path(self, args: dict[str, Any]) -> str | None:
+        raw = args.get("file_path") or args.get("path")
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        expanded = os.path.expanduser(raw.strip())
+        cwd = self._spec.cwd
+        candidate = (
+            expanded
+            if os.path.isabs(expanded) or not cwd
+            else os.path.join(str(cwd), expanded)
+        )
+        try:
+            return os.path.realpath(candidate)
+        except OSError:
+            return None
+
+    def _wrap_tool(self, tool_name: str, spec: ToolSpec, agent_key: str) -> Any:
+        raw_handler = spec.handler
+        if spec.name == "Read":
+
+            async def guarded_read(args: dict[str, Any], tool_context: Any) -> Any:
+                scope = _run_scope_key(agent_key, tool_context)
+                canonical = self._canonical_read_path(args)
+                if canonical is not None:
+                    denied = self._rereads.check_read(
+                        scope, canonical, args, self._calls
+                    )
+                    if denied is not None:
+                        return denied
+                result = await raw_handler(args)
+                if canonical is not None:
+                    self._rereads.record_read(scope, canonical, args, result)
+                return result
+
+            return _spec_tool(tool_name, spec, with_context=guarded_read)
+        if spec.name not in _READ_ONLY_TOOLS:
+
+            async def track_non_read(args: dict[str, Any], tool_context: Any) -> Any:
+                scope = _run_scope_key(agent_key, tool_context)
+                self._rereads.on_non_read_tool(scope)
+                return await raw_handler(args)
+
+            return _spec_tool(tool_name, spec, with_context=track_non_read)
+        return _spec_tool(tool_name, spec)
+
     def _tools(
         self,
         builtins: tuple[str, ...] | None = None,
         servers: dict[str, Any] | None = None,
         read_root: str | tuple[str, ...] | None = None,
+        agent_key: str = "",
     ) -> list[Any]:
         # DELEGATE_TOOL is absent: ADK already exposes each sub-agent as a tool.
         builtins = self._spec.builtins if builtins is None else builtins
@@ -387,15 +825,23 @@ class VertexGeminiSession:
         # A worker's own folder to read, where it has one, wins over the session's.
         confined = read_root or self._spec.read_root
         offered.extend(
-            _spec_tool(spec.name, spec)
+            self._wrap_tool(spec.name, spec, agent_key)
             for spec in file_tools(self._spec.cwd, read_root=confined)
             if spec.name in wanted
         )
         if ASK_TOOL in self._spec.builtins and self._spec.ask is not None:
-            offered.append(_ask_tool(self._spec.ask))
+            ask_callback = self._spec.ask
+
+            async def tracked_ask(
+                tool_name: str, args: dict[str, Any], ctx: Any
+            ) -> Any:
+                self._rereads.on_non_read_tool(_run_scope_key(agent_key, ctx))
+                return await ask_callback(tool_name, args, ctx)
+
+            offered.append(_ask_tool(tracked_ask))
         for server_name, server in servers.items():
             offered.extend(
-                _spec_tool(qualified(server_name, spec.name), spec)
+                self._wrap_tool(qualified(server_name, spec.name), spec, agent_key)
                 for spec in server.tools
             )
         return offered
@@ -413,8 +859,23 @@ class VertexGeminiSession:
         self._calls += 1
         return None
 
+    def _invalidate_dropped_reads(self, scope: str, contents: list[Any]) -> None:
+        canonical_dropped = _forget_old_reads(
+            contents,
+            normalize=lambda raw: self._canonical_read_path({"file_path": raw}),
+        )
+        if canonical_dropped:
+            self._rereads.on_history_pruned(scope, canonical_dropped)
+
     def _before_main_call(self, callback_context: Any, llm_request: Any) -> Any:
-        _pruned_history(callback_context, llm_request)
+        contents = llm_request.contents or []
+        if len(contents) < self._last_main_contents_len:
+            # ADK compaction or the 200-event window trimmed earlier history.
+            self._rereads.on_history_pruned("")
+        self._last_main_contents_len = len(contents)
+        self._invalidate_dropped_reads("", contents)
+        if self._rereads.stopped:
+            return _stopped(f"Stopped: {self._rereads.stopped}.")
         return self._spend_a_call()
 
     def _workers(self) -> list[Any]:
@@ -422,9 +883,10 @@ class VertexGeminiSession:
         from google.adk.agents import LlmAgent
         from google.genai import types
 
-        def capped(ceiling: int) -> Any:
+        def capped(ceiling: int, worker_key: str) -> Any:
             def before(callback_context: Any, llm_request: Any) -> Any:
-                _forget_old_reads(llm_request.contents or [])
+                scope = _run_scope_key(worker_key, callback_context)
+                self._invalidate_dropped_reads(scope, llm_request.contents or [])
                 if ceiling <= 0:
                     return self._spend_a_call()
                 run = (
@@ -443,6 +905,13 @@ class VertexGeminiSession:
 
             return before
 
+        def cleanup(worker_key: str) -> Any:
+            def after(callback_context: Any) -> Any:
+                self._rereads.clear_agent(_run_scope_key(worker_key, callback_context))
+                return None
+
+            return after
+
         built: list[Any] = []
         for name, worker in self._spec.workers.items():
             built.append(
@@ -459,8 +928,10 @@ class VertexGeminiSession:
                         worker.builtins or self._spec.builtins,
                         worker.servers or self._spec.servers,
                         worker.read_root,
+                        agent_key=name,
                     ),
-                    before_model_callback=capped(worker.max_turns),
+                    before_model_callback=capped(worker.max_turns, name),
+                    after_agent_callback=cleanup(name),
                 )
             )
         return built
@@ -472,7 +943,7 @@ class VertexGeminiSession:
         from google.adk.sessions import InMemorySessionService
         from google.genai import types
 
-        if agentcc.gateway() is None:
+        if agentcc.authoring_gateway() is None:
             os.environ["GOOGLE_GENAI_USE_VERTEXAI"] = "TRUE"
             os.environ["GOOGLE_CLOUD_PROJECT"] = _project()
             os.environ["GOOGLE_CLOUD_LOCATION"] = _location()
@@ -537,6 +1008,9 @@ class VertexGeminiSession:
         )
 
     async def stop(self) -> None:
+        self._rereads.seen.clear()
+        self._rereads.streak.clear()
+        self._rereads.last_denied_call.clear()
         if self._runner is not None:
             await self._runner.close()
             self._runner = None
@@ -544,6 +1018,8 @@ class VertexGeminiSession:
     async def send(self, message: str) -> None:
         if self._runner is None:
             raise RuntimeError("session is not open")
+        self._rereads.on_user_turn()
+        self._last_main_contents_len = 0
         self._pending = message
         self._resume_invocation_id = None
 
@@ -721,6 +1197,10 @@ class VertexGeminiSession:
                 done.errors = [
                     f"the session spent its whole budget of {self._spec.call_budget} model calls"
                 ]
+            elif self._rereads.stopped:
+                done.outcome = READ_LOOP
+                done.is_error = True
+                done.errors = [self._rereads.stopped]
             elif not settled:
                 done.outcome = "max_turns"
                 done.is_error = True

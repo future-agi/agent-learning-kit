@@ -24,7 +24,7 @@ other's dependencies installed.
 from __future__ import annotations
 
 import os
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
@@ -250,6 +250,7 @@ class SessionSpec:
     ask: Any = None
     gated: bool = True
     thinking: bool = False
+    effort: str | None = None
     # A ready-made permission callable that replaces the backend's own gate wholesale. One
     # stage (understand, interactive) passes its gate in fully built; backends without a
     # permission callback concept ignore it, which is safe because their gating is structural.
@@ -279,6 +280,9 @@ class SessionSpec:
     # A call that reaches outside them is refused with where it may read. None leaves
     # them unconfined. A worker with a folder of its own is held to that one instead.
     read_root: str | tuple[str, ...] | None = None
+    # Optional source roots (e.g. agent subfolder + /work/source) to hint when a relative Read
+    # misses in `cwd` (such as /work/authoring). Never weakens `secret_refusal` or `read_root`.
+    read_hint_roots: tuple[str, ...] = ()
 
     def granted(self) -> list[str]:
         """Every tool name this session may call, qualified the way the model calls it."""
@@ -300,6 +304,19 @@ class SessionSpec:
 
 
 # -- what a running session emits --------------------------------------------------------------
+
+_TRAILING_MODEL_TURN_MARKER = "requests ending with a model turn are not supported"
+
+
+def is_trailing_model_turn_error(
+    errors: Sequence[str] | str | None,
+    status: int | None = None,
+) -> bool:
+    """Whether a provider HTTP 400 is Vertex's trailing-model-turn protocol rejection."""
+    if status is not None and status != 400:
+        return False
+    texts = (errors,) if isinstance(errors, str) else tuple(str(e) for e in (errors or ()))
+    return any(_TRAILING_MODEL_TURN_MARKER in text.lower() for text in texts)
 
 
 @dataclass

@@ -42,7 +42,7 @@ from .egress_proxy import (
     is_forbidden_ip,
     is_numeric_ipv4_host,
 )
-from .job import FailureDomain, HarnessFailure, HarnessStage
+from .job import CUA_ENDPOINT, FailureDomain, HarnessFailure, HarnessStage, SourceKind
 from .releases import ReleaseError, validate_site_host
 from .url_gym.determinism import (
     DEFAULT_LOCALE,
@@ -162,6 +162,9 @@ class DesktopConfig:
     local_world: bool = True
     record_video: bool = True
     enable_vnc: bool = False
+    app: Literal["", "inkscape"] = ""
+    design_width: int = 1080
+    design_height: int = 1080
 
 
 @dataclass(frozen=True)
@@ -1108,6 +1111,49 @@ def desktop_config(metadata: Mapping[str, Any] | None) -> DesktopConfig:
                 reason="invalid_flags",
             )
         )
+    raw_app = raw.get("app", "")
+    if raw_app is None:
+        app_val = ""
+    elif isinstance(raw_app, str):
+        app_val = raw_app.strip().lower()
+    else:
+        raise SitesProblem(
+            _failure(
+                DESKTOP_CONFIG_INVALID,
+                "desktop_environment.app must be a string ('', or 'inkscape').",
+                reason="invalid_app",
+            )
+        )
+    if app_val not in ("", "inkscape"):
+        raise SitesProblem(
+            _failure(
+                DESKTOP_CONFIG_INVALID,
+                f"desktop_environment.app {raw_app!r} is unsupported; expected '' or 'inkscape'.",
+                reason="invalid_app",
+            )
+        )
+    doc_meta = metadata.get("document") if isinstance(metadata.get("document"), Mapping) else None
+    raw_dw = raw.get("design_width", doc_meta.get("width") if isinstance(doc_meta, Mapping) else 1080)
+    raw_dh = raw.get("design_height", doc_meta.get("height") if isinstance(doc_meta, Mapping) else 1080)
+    if raw_dw is None:
+        raw_dw = 1080
+    if raw_dh is None:
+        raw_dh = 1080
+    if (
+        isinstance(raw_dw, bool)
+        or isinstance(raw_dh, bool)
+        or not isinstance(raw_dw, int)
+        or not isinstance(raw_dh, int)
+        or not (1 <= raw_dw <= 16384)
+        or not (1 <= raw_dh <= 16384)
+    ):
+        raise SitesProblem(
+            _failure(
+                DESKTOP_CONFIG_INVALID,
+                "desktop_environment design_width/design_height must be integers between 1 and 16384.",
+                reason="invalid_design_dimensions",
+            )
+        )
     return DesktopConfig(
         enabled=enabled,
         width=width,
@@ -1115,6 +1161,27 @@ def desktop_config(metadata: Mapping[str, Any] | None) -> DesktopConfig:
         local_world=local_world,
         record_video=record_video,
         enable_vnc=enable_vnc,
+        app=app_val,  # type: ignore[arg-type]
+        design_width=raw_dw,
+        design_height=raw_dh,
+    )
+
+
+def remote_cua_surface(job: Any) -> Literal["browser", "desktop"] | None:
+    """The surface a remote ``cua_endpoint`` agent drives, or ``None`` for every other agent."""
+    if job is None:
+        return None
+    source = getattr(job, "source", None)
+    agent = getattr(job, "agent", None)
+    if (
+        getattr(source, "kind", None) is not SourceKind.REMOTE
+        or str(getattr(agent, "connector", "") or "").strip().lower() != CUA_ENDPOINT
+    ):
+        return None
+    return (
+        "desktop"
+        if desktop_config(getattr(job, "metadata", None)).enabled
+        else "browser"
     )
 
 
@@ -1306,21 +1373,17 @@ def saved_contract_failure(folder: Path, metadata: Mapping[str, Any] | None) -> 
     """The refusal of the contract saved in ``folder``, when its agent needs an environment the job
     doesn't give. None when there is none to refuse, no contract yet, or one that can't be read:
     that is for the steps that read it."""
-    from .understand import load
+    from .failure_file import load_saved_contract_failure
 
-    try:
-        contract = load(folder)
-    except (OSError, ValueError):
-        return None
-    return None if contract is None else environment_failure(contract, metadata)
+    return load_saved_contract_failure(
+        folder, lambda contract: environment_failure(contract, metadata)
+    )
 
 
 def refuse_saved_contract(folder: Path, metadata: Mapping[str, Any] | None) -> str | None:
     """``saved_contract_failure``, written to ``folder`` for the build; the refusal's code, or None."""
-    from .failure_file import write_failure_file
+    from .failure_file import refuse_saved_contract_with
 
-    failure = saved_contract_failure(folder, metadata)
-    if failure is None:
-        return None
-    write_failure_file(failure, folder)
-    return failure.code
+    return refuse_saved_contract_with(
+        folder, lambda contract: environment_failure(contract, metadata)
+    )

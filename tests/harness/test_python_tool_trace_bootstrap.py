@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
+from types import MappingProxyType
 
 import pytest
 
@@ -373,6 +374,55 @@ def test_a_large_tool_result_is_cut_without_breaking_the_trace_line(
     assert record["truncated"] is True
     assert record["output"] == "x" * 2000 + " [cut from 20000 characters]"
     assert record["arguments"] == {"query": "q" * 2000 + " [cut from 30000 characters]"}
+
+
+def test_truncation_survives_tool_trace_readers_and_evidence_views(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from fi.alk.harness.call_runner import _upload_tool_trace, collect_file_tool_calls
+    from fi.alk.harness.judge import _dump_calls
+    from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeState
+    from fi.alk.harness.run.conversation import Transcript
+    from fi.alk.harness.run.simulation import _calls_of, _semantic_calls
+    from fi.alk.harness.world.runtime import trace_row
+
+    records = _run_agent(
+        tmp_path,
+        "def search(n):\n    return 'x' * n\n",
+        ["search"],
+        "from agent import search\nsearch(20000)\nsearch(1)\n",
+    )
+    assert [r.get("truncated") for r in records] == [True, None]
+    path = tmp_path / "calls.jsonl"
+    runtime = EnvironmentRuntime(
+        runtime_id="trace-test",
+        world_index=0,
+        bundle_digest="sha256:" + "0" * 64,
+        state=RuntimeState.READY,
+        metadata={"tool_trace_path": str(path)},
+    )
+    calls = collect_file_tool_calls(runtime, strict=True)
+    local = _semantic_calls(path)
+    for batch in (calls, local):
+        assert [c.truncated for c in batch] == [True, False]
+        assert batch[0].result == records[0]["output"]
+    upload = AsyncMock()
+    asyncio.run(_upload_tool_trace(upload, calls, scenario_key="search", binding=None))
+    uploaded = [
+        json.loads(row) for row in upload.upload_artifact.call_args.args[0].splitlines()
+    ]
+    for rows in (
+        [trace_row(c) for c in calls],
+        _calls_of(local),
+        json.loads(_dump_calls(calls)),
+        uploaded,
+    ):
+        assert [row.get("truncated") for row in rows] == [True, None]
+    assert "truncated" in Transcript(calls=local).actions().splitlines()[0]
+    assert "truncated" not in Transcript(calls=local).actions().splitlines()[1]
 
 
 def test_a_cut_keeps_the_type_of_every_value_that_fits(tmp_path: Path) -> None:
@@ -2237,3 +2287,259 @@ def test_a_coroutine_that_catches_the_cancel_and_later_ends_on_its_own_error(
         # The profile path cannot see which exception ended the frame: it reads the re-raise
         # after a cancel as the cancel. Pinned as known behaviour of the fallback.
         assert (is_error, "cancel" in output) == (False, True)
+
+
+def test_the_trace_and_the_worlds_door_record_the_same_arguments(tmp_path: Path) -> None:
+    """The two hooks load without ALK beside them, so each has its own copy of the rule: one call goes through
+    both here, and both must record what the contract makes of it (with and without declared names)."""
+    door = Path(__file__).resolve().parents[2] / "src/fi/alk/harness/in_process_door_bootstrap.py"
+    (tmp_path / "shop.py").write_text(
+        "class Executor:\n"
+        "    def _add_sync(self, tool_input):\n"
+        "        return 'ok'\n"
+        "    async def _add_async(self, tool_input):\n"
+        "        return 'ok'\n"
+        "def add_to_cart(tool_input):\n    return 'ok'\n"
+        "def get_cart(_):\n    return 'ok'\n"
+        "def run_tool(tool_input):\n    return 'ok'\n"
+        "def order_tool(order):\n    return 'ok'\n"
+        "def set_filters(filters):\n    return 'ok'\n"
+        "def search(query, filters):\n    return 'ok'\n"
+        "def unlisted(tool_input):\n    return 'ok'\n"
+    )
+    # Tool, callable target, positional arguments, keyword arguments, expected with declared args, expected without.
+    cases = [
+        ("add_to_cart", "add_to_cart", [{"product_id": "P1"}], {}, {"product_id": "P1"}, {"tool_input": {"product_id": "P1"}}),
+        ("add_to_cart", "add_to_cart", [], {"tool_input": {"product_id": "P1"}}, {"product_id": "P1"}, {"tool_input": {"product_id": "P1"}}),
+        ("add_to_cart", "add_to_cart", [MappingProxyType({"product_id": "P1"})], {}, {"product_id": "P1"}, {"tool_input": "{'product_id': 'P1'}"}),
+        ("add_to_cart", "add_to_cart", [{"other": "x"}], {}, {"tool_input": {"other": "x"}}, {"tool_input": {"other": "x"}}),
+        ("add_to_cart", "add_to_cart", [{1: "one"}], {}, {"tool_input": {"1": "one"}}, {"tool_input": {"1": "one"}}),
+        ("add_to_cart", "add_to_cart", ["P1"], {}, {"tool_input": "P1"}, {"tool_input": "P1"}),
+        ("add_sync", "Executor._add_sync", [{"product_id": "P2"}], {}, {"product_id": "P2"}, {"tool_input": {"product_id": "P2"}}),
+        ("add_async", "Executor._add_async", [{"product_id": "P3", "quantity": 2}], {}, {"product_id": "P3", "quantity": 2}, {"tool_input": {"product_id": "P3", "quantity": 2}}),
+        ("get_cart", "get_cart", [{}], {}, {}, {"_": {}}),
+        ("get_cart", "get_cart", [{"messages": []}], {}, {"_": {"messages": []}}, {"_": {"messages": []}}),
+        ("run_tool", "run_tool", [{"query": "x"}], {}, {"tool_input": {"query": "x"}}, {"tool_input": {"query": "x"}}),
+        ("order_tool", "order_tool", [{"id": "O1"}], {}, {"order": {"id": "O1"}}, {"order": {"id": "O1"}}),
+        ("set_filters", "set_filters", [{"brand": "acme"}], {}, {"filters": {"brand": "acme"}}, {"filters": {"brand": "acme"}}),
+        ("set_filters", "set_filters", [{}], {}, {"filters": {}}, {"filters": {}}),
+        ("search", "search", ["stand", {"brand": "acme"}], {}, {"query": "stand", "filters": {"brand": "acme"}}, {"query": "stand", "filters": {"brand": "acme"}}),
+        ("unlisted", "unlisted", [{"product_id": "P1"}], {}, {"tool_input": {"product_id": "P1"}}, {"tool_input": {"product_id": "P1"}}),
+    ]
+    bindings = [
+        {"name": name, "module": "shop", "callable": name}
+        for name in ("add_to_cart", "get_cart", "run_tool", "order_tool", "set_filters", "search", "unlisted")
+    ] + [
+        {"name": "add_sync", "module": "shop", "callable": "Executor._add_sync", "qualname": "Executor._add_sync"},
+        {"name": "add_async", "module": "shop", "callable": "Executor._add_async", "qualname": "Executor._add_async"},
+    ]
+    declared_payload = {
+        "add_to_cart": ["product_id", "quantity", 99, ""],
+        "add_sync": ["product_id"],
+        "add_async": ["product_id", "quantity"],
+        "get_cart": [],
+        "run_tool": ["tool_input"],
+        "order_tool": ["order"],
+        "set_filters": ["filters"],
+        "search": ["query", "filters"],
+        "bad_val": 123,
+        "": ["ignored"],
+    }
+    driver = (
+        "import asyncio, inspect, json\n"
+        "from types import MappingProxyType as mappingproxy\n"
+        "import in_process_door_bootstrap as hook\n"
+        "import shop\n"
+        "hook._begin = lambda tool, arguments: print(json.dumps([tool, arguments]))\n"
+        "executor = shop.Executor()\n"
+        f"for tool, target, args, kwargs, _, _ in {cases!r}:\n"
+        "    if target.startswith('Executor.'):\n"
+        "        fn = getattr(shop.Executor, target.split('.', 1)[1])\n"
+        "        call_args = [executor, *args]\n"
+        "    else:\n"
+        "        fn = getattr(shop, target)\n"
+        "        call_args = args\n"
+        "    wrapped = hook.door(tool)(fn)\n"
+        "    if inspect.iscoroutinefunction(wrapped):\n"
+        "        asyncio.run(wrapped(*call_args, **kwargs))\n"
+        "    else:\n"
+        "        wrapped(*call_args, **kwargs)\n"
+    )
+    for with_declared in (True, False):
+        run_dir = tmp_path / ("declared" if with_declared else "undeclared")
+        run_dir.mkdir()
+        shutil.copy2(door, run_dir / "in_process_door_bootstrap.py")
+        shutil.copy2(tmp_path / "shop.py", run_dir / "shop.py")
+        trace, env = _trace_environment(run_dir, bindings)
+        if with_declared:
+            env["ALK_TOOL_DECLARED_ARGS"] = json.dumps(declared_payload)
+        else:
+            env.pop("ALK_TOOL_DECLARED_ARGS", None)
+        result = subprocess.run(
+            [_TRACED_PYTHON, "-c", driver],
+            check=True,
+            text=True,
+            capture_output=True,
+            env=env,
+        )
+        expected = [
+            [tool, exp_declared if with_declared else exp_undeclared]
+            for tool, _, _, _, exp_declared, exp_undeclared in cases
+        ]
+        door_records = [json.loads(line) for line in result.stdout.splitlines()]
+        traced_records = [
+            [record["name"], record["arguments"]]
+            for record in (json.loads(line) for line in trace.read_text().splitlines())
+        ]
+        assert door_records == traced_records == expected
+
+
+def test_shared_callable_bindings_are_dropped_at_runtime(tmp_path: Path) -> None:
+    (tmp_path / "agent.py").write_text(
+        "def make_db_tools(conn):\n    return ['describe_schema', 'run_sql']\n"
+        "def slack_post_message(channel, text):\n    return f'{channel}:{text}'\n"
+    )
+    trace, env = _trace_environment(
+        tmp_path,
+        [
+            {"name": "describe_schema", "module": "agent", "callable": "make_db_tools"},
+            {"name": "run_sql", "module": "agent", "callable": "make_db_tools"},
+            {"name": "slack_post_message", "module": "agent", "callable": "slack_post_message"},
+        ],
+    )
+
+    subprocess.run(
+        [
+            _TRACED_PYTHON,
+            "-c",
+            "from agent import make_db_tools, slack_post_message\n"
+            "make_db_tools('pg://local')\n"
+            "slack_post_message('#ops', 'ok')\n",
+        ],
+        check=True,
+        text=True,
+        capture_output=True,
+        env=env,
+    )
+
+    records = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert [record["name"] for record in records] == ["slack_post_message"]
+    assert records[0]["arguments"] == {"channel": "#ops", "text": "ok"}
+
+
+def test_shared_qualified_bindings_are_dropped_and_same_tool_duplicates_kept(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "agent.py").write_text(
+        "def make_db_tools(conn):\n    return ['describe_schema', 'run_sql']\n"
+        "def slack_post_message(channel, text):\n    return f'{channel}:{text}'\n"
+    )
+    trace, env = _trace_environment(
+        tmp_path,
+        [
+            {
+                "name": "describe_schema",
+                "module": "agent",
+                "callable": "make_db_tools",
+                "qualname": "make_db_tools",
+            },
+            {
+                "name": "run_sql",
+                "module": "agent",
+                "callable": "make_db_tools",
+                "qualname": "make_db_tools",
+            },
+            {
+                "name": "slack_post_message",
+                "module": "agent",
+                "callable": "slack_post_message",
+                "qualname": "slack_post_message",
+            },
+            {
+                "name": "slack_post_message",
+                "module": "agent",
+                "callable": "slack_post_message",
+                "qualname": "slack_post_message",
+            },
+        ],
+    )
+
+    subprocess.run(
+        [
+            _TRACED_PYTHON,
+            "-c",
+            "from agent import make_db_tools, slack_post_message\n"
+            "make_db_tools('pg://local')\n"
+            "slack_post_message('#ops', 'ok')\n",
+        ],
+        check=True,
+        text=True,
+        capture_output=True,
+        env=env,
+    )
+
+    records = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert [record["name"] for record in records] == ["slack_post_message"]
+    assert records[0]["arguments"] == {"channel": "#ops", "text": "ok"}
+
+
+def test_distinct_dotted_callables_keep_traces_while_shared_dotted_callable_drops(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "mymod.py").write_text(
+        "class Alpha:\n"
+        "    def run(self, query):\n"
+        "        return f'alpha:{query}'\n"
+        "class Beta:\n"
+        "    def run(self, query):\n"
+        "        return f'beta:{query}'\n"
+        "class Shared:\n"
+        "    def run(self, query):\n"
+        "        return f'shared:{query}'\n"
+        "class Client:\n"
+        "    def search(self, query):\n"
+        "        return f'client:{query}'\n"
+        "client = Client()\n"
+        "class SBase:\n"
+        "    @staticmethod\n"
+        "    def srun(query):\n"
+        "        return f'sbase:{query}'\n"
+        "class SKid(SBase):\n"
+        "    pass\n"
+    )
+    trace, env = _trace_environment(
+        tmp_path,
+        [
+            {"name": "tool_a", "module": "mymod", "callable": "Alpha.run"},
+            {"name": "tool_b", "module": "mymod", "callable": "Beta.run"},
+            {"name": "shared_1", "module": "mymod", "callable": "Shared.run"},
+            {"name": "shared_2", "module": "mymod", "callable": "Shared.run"},
+            {"name": "client_search", "module": "mymod", "callable": "client.search"},
+            {"name": "static_run", "module": "mymod", "callable": "SKid.srun"},
+        ],
+    )
+
+    subprocess.run(
+        [
+            _TRACED_PYTHON,
+            "-c",
+            "from mymod import Alpha, Beta, Shared, SKid, client\n"
+            "Alpha().run('one')\n"
+            "Beta().run('two')\n"
+            "Shared().run('three')\n"
+            "client.search('four')\n"
+            "SKid.srun('five')\n",
+        ],
+        check=True,
+        text=True,
+        capture_output=True,
+        env=env,
+    )
+
+    records = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert [(record["name"], record["arguments"]) for record in records] == [
+        ("tool_a", {"query": "one"}),
+        ("tool_b", {"query": "two"}),
+        ("client_search", {"query": "four"}),
+        ("static_run", {"query": "five"}),
+    ]

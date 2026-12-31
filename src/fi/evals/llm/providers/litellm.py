@@ -1,8 +1,10 @@
 import os
+import threading
 from typing import Any, Dict, List, Optional, Type
 import litellm
 from pydantic import BaseModel
 from ..base_llm_provider import LLMProvider
+from ..usage import extract_response_usage
 import openai
 
 
@@ -27,6 +29,8 @@ class LiteLLMProvider(LLMProvider):
         """
         self.credentials = credentials or {}
         self.schema_support_cache: Dict[str, bool] = {}
+        self._thread_local = threading.local()
+        self.last_usage: Optional[Dict[str, Any]] = None
         if not os.getenv("LITELLM_LOG") and not os.getenv("LITELLM_VERBOSE"):
             litellm.suppress_debug_info = True
             if hasattr(litellm, "set_verbose"):
@@ -43,6 +47,16 @@ class LiteLLMProvider(LLMProvider):
                 self.schema_support_cache[model] = False
         return self.schema_support_cache[model]
 
+    def clear_last_usage(self) -> None:
+        self._thread_local.last_usage = None
+        self.last_usage = None
+
+    def get_last_usage(self) -> Optional[Dict[str, Any]]:
+        usage = getattr(self._thread_local, "last_usage", None)
+        if isinstance(usage, dict):
+            return dict(usage)
+        return dict(self.last_usage) if isinstance(self.last_usage, dict) else None
+
     def get_completion(
         self,
         model: str,
@@ -50,6 +64,7 @@ class LiteLLMProvider(LLMProvider):
         response_format: Optional[Type[BaseModel] | Dict[str, str]] = None,
         **kwargs: Any,
     ):
+        self.clear_last_usage()
         completion_args = {**self.credentials, **kwargs}
 
         if response_format and self._supports_schema(model):
@@ -64,6 +79,9 @@ class LiteLLMProvider(LLMProvider):
             content = response.choices[0].message.content
             if content is None:
                 raise ValueError("Received null content from the LLM API.")
+            usage = extract_response_usage(response, model=model)
+            self._thread_local.last_usage = usage
+            self.last_usage = usage
             return content
 
         except openai.APIError as openai_error:

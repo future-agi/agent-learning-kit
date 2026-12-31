@@ -1,0 +1,96 @@
+{
+  "license": "Apache-2.0",
+  "task_id": "template_05_product_launch_card",
+  "title": "Developer Tool Product Launch Card",
+  "split": "train",
+  "assets": [
+    {"id": "asset_launch_icon_05", "label": "Release Emblem", "width": 160, "height": 160}
+  ],
+  "document": {
+    "schema_version": "alk.design-document.v1",
+    "source": {"kind": "world_table", "app": "canva", "version": "1.0"},
+    "width": 1200,
+    "height": 675,
+    "background": "#ecfeff",
+    "elements": [
+      {
+        "id": "e1",
+        "kind": "shape",
+        "shape": "rect",
+        "x": 48,
+        "y": 48,
+        "width": 1104,
+        "height": 579,
+        "angle": 0,
+        "opacity": 1.0,
+        "fill": "#ffffff",
+        "asset_id": "",
+        "text": "",
+        "font_family": "",
+        "font_size": 0
+      },
+      {
+        "id": "e2",
+        "kind": "shape",
+        "shape": "rect",
+        "x": 96,
+        "y": 100,
+        "width": 220,
+        "height": 44,
+        "angle": 0,
+        "opacity": 1.0,
+        "fill": "#0891b2",
+        "asset_id": "",
+        "text": "",
+        "font_family": "",
+        "font_size": 0
+      },
+      {
+        "id": "e3",
+        "kind": "text",
+        "x": 114,
+        "y": 110,
+        "width": 184,
+        "height": 28,
+        "angle": 0,
+        "opacity": 1.0,
+        "fill": "#ffffff",
+        "asset_id": "",
+        "text": "VERSION 2.4",
+        "font_family": "JetBrains Mono",
+        "font_size": 22
+      },
+      {
+        "id": "e4",
+        "kind": "text",
+        "x": 96,
+        "y": 190,
+        "width": 720,
+        "height": 140,
+        "angle": 0,
+        "opacity": 1.0,
+        "fill": "#0f172a",
+        "asset_id": "",
+        "text": "Zero-Config Sandbox\nRuntime for Agents",
+        "font_family": "Inter",
+        "font_size": 56
+      },
+      {
+        "id": "e5",
+        "kind": "image",
+        "x": 920,
+        "y": 240,
+        "width": 160,
+        "height": 160,
+        "angle": 6,
+        "opacity": 1.0,
+        "fill": "",
+        "asset_id": "asset_launch_icon_05",
+        "text": "",
+        "font_family": "",
+        "font_size": 0
+      }
+    ],
+    "skipped": []
+  }
+}

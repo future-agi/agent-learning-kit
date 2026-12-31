@@ -21,7 +21,7 @@ from .contract import AgentContract
 from .json_file import write_json_atomic
 from .proof_records import ProofEntry
 from .proofs import utc_stamp
-from .prove import NO_NEGATIVE_CONTROL
+from .prove import KEPT_THROUGH_REBUILD, NO_NEGATIVE_CONTROL
 from .scenario import Scenario, scenario_slug
 
 DROPPED = "dropped.json"
@@ -252,11 +252,13 @@ def _unproved(record: DropRecord, proof: ProofEntry | None) -> str:
     # Compared as text: both are `utc_stamp`s, which sort as the times do.
     if not proof or str(proof.get("proved_at") or "") < since:
         return "not proved again in this rebuild"
-    if proof.get("proved") is True or proof.get("kept_as_written") is True:
-        return ""
-    if proof.get("blocked_reason") == NO_NEGATIVE_CONTROL:
+    blocked = proof.get("blocked_reason")
+    if blocked == NO_NEGATIVE_CONTROL:
         return "no negative control: write one that does the task wrong and fails its checks"
-    return "could not be proved again: " + str(proof.get("why") or proof.get("blocked_reason") or "not proved")
+    if blocked not in KEPT_THROUGH_REBUILD:
+        if proof.get("proved") is True or proof.get("kept_as_written") is True:
+            return ""
+    return "could not be proved again: " + str(proof.get("why") or blocked or "not proved")
 
 
 def finish_restore(

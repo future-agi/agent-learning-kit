@@ -34,11 +34,26 @@ not require this value, even when Agent Command Center routes the Claude loop to
 
 Write a module with a class exposing `name`, `default_model`, `can_drive(model)` and
 `create(spec) -> HarnessSession`, where the session yields the neutral replies and ends every
-exchange with a `StageDone`. Register it in `__init__.py` (or call `register` from anywhere).
-Nothing else in the harness changes: every stage, gate, and artifact works as-is. That is the
-slot a Bedrock, Azure, or Gemini-CLI backend drops into.
+exchange with a `StageDone`. Register it in `__init__.py` (call `register` in-process) or publish
+it as an installable Python package entry point in the `fi.alk.harness.backends` group:
+
+```toml
+[project.entry-points."fi.alk.harness.backends"]
+my-backend = "my_package.backend:MyBackend"
+```
+
+The entry point may target a `HarnessBackend` class, a zero-argument factory returning one, or a
+ready `HarnessBackend` instance. Entry-point names must be lowercase slugs matching
+`^[a-z0-9][a-z0-9._-]*$` and cannot duplicate another entry point or collide with a built-in
+backend or alias; conflicts and incomplete implementations fail loudly at discovery/resolution
+time. Nothing else in the harness changes: every stage, gate, and artifact works as-is.
 
 Backends load lazily, so one backend's SDK is never imported because a different one ran.
+
+### Trust boundary
+
+Entry points execute installed Python code in-process when `resolve()` loads the selected
+backend. Only install trusted backend distributions in the Python environment running the harness.
 
 ## What the Gemini backend supplies itself
 

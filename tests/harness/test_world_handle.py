@@ -13,6 +13,7 @@ from __future__ import annotations
 import random
 from typing import Any
 
+import httpx
 import pytest
 
 from fi.alk.bench._docker import docker_available
@@ -638,6 +639,32 @@ def test_read_only_still_reads() -> None:
     view = world.read_only()
     assert view.state() == {"orders": [{"id": 1}]}
     assert view.query('SELECT * FROM "orders"') == [{"id": 1}]
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+def test_read_only_request_restores_store_after_a_write(monkeypatch, method) -> None:
+    store = FakeStore({"views": []})
+    world = HostedWorld(
+        store,
+        world_index=0,
+        rng=random.Random(7),
+        baseline_row_counts={"views": 0},
+        endpoints={"api": "http://service.test"},
+    )
+
+    def handle_request(_transport, request):
+        assert request.method == method
+        if request.url.path == "/record":
+            store.add("views", {"id": 1})
+        return httpx.Response(200)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle_request)
+    before = store.freeze()
+    view = world.read_only()
+    with pytest.raises(WorldReadOnly, match="observation changed the world"):
+        view.request("api", method, "/record")
+    assert store.freeze() == before
+    assert view.request("api", method, "/health")["status"] == 200
 
 
 def test_read_only_observation_reverts_and_rejects_state_changes(monkeypatch) -> None:

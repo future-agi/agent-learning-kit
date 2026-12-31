@@ -23,7 +23,7 @@ describe('FO-08 evaluation versus optional telemetry', () => {
     test('optional tracing failure is observable and still performs real evaluation', async () => {
         const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
         (otel.trace.getSpan as jest.Mock).mockImplementation(() => { throw new Error('PRIVATE_SENTINEL'); });
-        const result = await evaluator.evaluate('fixture', { output: 'x' }, { traceEval: true, customEvalName: 'fixture' });
+        const result = await evaluator.evaluate('fixture', { output: 'x' }, { traceEval: true, customEvalName: 'fixture', isAsync: false });
         expect(request).toHaveBeenCalledTimes(1);
         expect(result.eval_results[0]?.output).toBe(1);
         expect((result as any).warnings).toContain('TRACING_UNAVAILABLE');
@@ -47,7 +47,7 @@ describe('FO-08 evaluation versus optional telemetry', () => {
     });
     test('backend failure remains distinct from input validation failure', async () => {
         request.mockRejectedValue(new Error('PRIVATE_SENTINEL'));
-        const result = await evaluator.evaluate('fixture', { output: 'x' });
+        const result = await evaluator.evaluate('fixture', { output: 'x' }, { isAsync: false });
         expect(result.eval_results[0]?.output).toBeNull();
         expect(result.eval_results[0]?.reason).toBe('EVALUATION_REQUEST_FAILED');
         expect(JSON.stringify(result)).not.toContain('PRIVATE_SENTINEL');
@@ -61,19 +61,19 @@ describe('FO-08 evaluation versus optional telemetry', () => {
     });
     test('empty backend batch is explicit failure', async () => {
         request.mockResolvedValue({ eval_results: [] });
-        const result = await evaluator.evaluate('fixture', { output: 'x' });
+        const result = await evaluator.evaluate('fixture', { output: 'x' }, { isAsync: false });
         expect(result.eval_results).toHaveLength(1);
         expect(result.eval_results[0]?.output).toBeNull();
     });
     test('every requested template is evaluated rather than only the first', async () => {
-        const result = await evaluator.evaluate(['fixture', 'second'], { output: 'x' });
+        const result = await evaluator.evaluate(['fixture', 'second'], { output: 'x' }, { isAsync: false });
         expect(request).toHaveBeenCalledTimes(2);
         expect(result.eval_results).toHaveLength(2);
         expect(request.mock.calls.map(call => call[0].json.eval_name)).toEqual(['fixture', 'second']);
     });
     test('R2-E01 aggregate ERROR uses a fixed diagnostic while payload fields remain payloads', async () => {
         request.mockResolvedValue({ status: 'error', reason: 'PRIVATE_DIAGNOSTIC', eval_results: [{ output: 'PAYLOAD', data: ['PAYLOAD'], error_localizer: { text: 'PAYLOAD' }, failure: true, reason: 'PRIVATE_DIAGNOSTIC', runtime: 0 }] });
-        const result = await evaluator.evaluate(['fixture', 'second'], { output: 'x' });
+        const result = await evaluator.evaluate(['fixture', 'second'], { output: 'x' }, { isAsync: false });
         expect((result as any).status).toBe('incomplete');
         expect((result as any).reasonCode).toBe('EVALUATION_INCOMPLETE');
         expect(JSON.stringify(result)).not.toContain('PRIVATE_DIAGNOSTIC');
@@ -83,12 +83,12 @@ describe('FO-08 evaluation versus optional telemetry', () => {
     });
     test('R2-E02 boxed backend status cannot claim completion', async () => {
         request.mockResolvedValue({ status: new String('completed'), eval_results: [{ output: 1, runtime: 0 }] });
-        expect((await evaluator.evaluate('fixture', { output: 'x' }) as any).status).toBe('incomplete');
+        expect((await evaluator.evaluate('fixture', { output: 'x' }, { isAsync: false }) as any).status).toBe('incomplete');
     });
     test('R2-E04 typed scores and flags must be primitive and finite', async () => {
         for (const row of [{ output: '1', output_type: 'score' }, { output: new Number(1), output_type: 'score' }, { output: 1, passed: new Boolean(true) }, { output: 1, output_type: new String('score') }]) {
             request.mockResolvedValue({ eval_results: [{ ...row, runtime: 0 }] });
-            expect((await evaluator.evaluate('fixture', { output: 'x' }) as any).status).toBe('incomplete');
+            expect((await evaluator.evaluate('fixture', { output: 'x' }, { isAsync: false }) as any).status).toBe('incomplete');
         }
     });
     test('R2-E03 configuration acknowledgement is not an evaluation result', async () => {
@@ -97,7 +97,7 @@ describe('FO-08 evaluation versus optional telemetry', () => {
         await expect(evaluator.evaluate('fixture', { output: 'x' }, { platform: 'langfuse', customEvalName: 'fixture' })).rejects.toThrow('PLATFORM_RESULT_INVALID');
     });
     test('genuine evaluation PASS control', async () => {
-        expect((await evaluator.evaluate('fixture', { output: 'x' })).eval_results[0]?.output).toBe(1);
+        expect((await evaluator.evaluate('fixture', { output: 'x' }, { isAsync: false })).eval_results[0]?.output).toBe(1);
         expect(request).toHaveBeenCalledTimes(1);
     });
 });

@@ -31,7 +31,7 @@ import pytest
 
 from fi.alk.harness.contract import AgentContract, Dependency, Reached
 from fi.alk.harness.actors import Actor, ActorList, save_actors
-from fi.alk.harness.catalogue import load_catalogue
+from fi.alk.harness.catalogue import BUILDER_OMITTED_SUB_GOAL_FIELDS, load_catalogue
 from fi.alk.harness.environment import SubGoal
 from fi.alk.harness.scenario_tools import scenario_tools
 from fi.alk.harness.tools import contract_tools
@@ -52,9 +52,20 @@ def schemas(server) -> dict[str, dict]:
 
     if isinstance(server, ToolServer):
         server = _sdk_server(server)
-    handler = server["instance"].request_handlers[mcp.ListToolsRequest]
-    listed = asyncio.run(handler(mcp.ListToolsRequest(method="tools/list"))).root.tools
-    return {one.name: one.inputSchema for one in listed}
+    inst = server["instance"]
+    get_handler = getattr(inst, "get_request_handler", None)
+    if get_handler is not None:
+        result = asyncio.run(get_handler("tools/list").handler(None, None))
+        listed = getattr(result, "root", result).tools
+    else:
+        handler = inst.request_handlers[mcp.ListToolsRequest]
+        listed = asyncio.run(
+            handler(mcp.ListToolsRequest(method="tools/list"))
+        ).root.tools
+    return {
+        one.name: getattr(one, "inputSchema", None) or getattr(one, "input_schema")
+        for one in listed
+    }
 
 
 @pytest.fixture()
@@ -146,7 +157,7 @@ def sub_goal_schema(server) -> dict:
     return schemas(server)["add_sub_goal"]["properties"]
 
 
-@pytest.mark.parametrize("build_server", ["provision", "world"])
+@pytest.mark.parametrize("build_server", ["provision", "world", "scenario"])
 def test_add_sub_goal_agrees_with_the_sub_goal_model(
     build_server: str, tmp_path
 ) -> None:
@@ -157,13 +168,17 @@ def test_add_sub_goal_agrees_with_the_sub_goal_model(
     model has to decide and why code cannot. Typed as a boolean, the reason has nowhere to go.
     """
     contract = AgentContract(agent="a")
-    server = (
-        provision_tools(contract, tmp_path)[0]
-        if build_server == "provision"
-        else world_tools(contract, tmp_path)[0]
-    )
+    if build_server == "provision":
+        server = provision_tools(contract, tmp_path)[0]
+    elif build_server == "world":
+        server = world_tools(contract, tmp_path)[0]
+    else:
+        server = scenario_tools(contract, tmp_path, tmp_path, wanted=1)[0]
     offered = sub_goal_schema(server)
     for name, annotation in SubGoal.model_fields.items():
+        if name in BUILDER_OMITTED_SUB_GOAL_FIELDS:
+            assert name not in offered, f"{build_server}: add_sub_goal must omit SubGoal.{name}"
+            continue
         assert name in offered, f"{build_server}: cannot write SubGoal.{name}"
         expected = JSON_TYPE.get(annotation.annotation)
         if expected:

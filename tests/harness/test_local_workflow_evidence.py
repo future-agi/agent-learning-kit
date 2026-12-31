@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -191,3 +193,81 @@ def test_resumed_local_simulation_requires_observed_tools(
         assert result["tracks"] == [{"path": "recording.wav"}]
     if missing:
         assert "evidence_missing" in result["problems"][0]
+
+
+def test_voice_suite_without_environment_runs_one_scenario_at_a_time(tmp_path, monkeypatch):
+    from fi.alk.harness.run import simulation
+    from fi.alk.harness.run.grade import Result
+
+    events = []
+
+    async def run_one(scenario, *_args, **_kwargs):
+        events.append(("start", scenario.name))
+        await asyncio.sleep(0)
+        events.append(("end", scenario.name))
+        return Result(scenario=scenario.name)
+
+    monkeypatch.setattr(simulation, "_run_one", run_one)
+    scenarios = [Scenario(name=name, instruction=f"Ask about {name}") for name in ("one", "two")]
+    summary = asyncio.run(
+        simulation.simulate(
+            scenarios, AgentContract(agent="example", modality="voice"), tmp_path,
+            model="test", concurrency=2,
+        )
+    )
+    assert summary["concurrency"] == 1
+    assert events == [("start", "one"), ("end", "one"), ("start", "two"), ("end", "two")]
+
+
+def test_voice_trace_grades_only_the_lookup_refused_by_the_world(tmp_path, monkeypatch):
+    from fi.alk.harness.catalogue import Catalogue, SubGoal, save_catalogue
+    from fi.alk.harness.run import call, evidence, live, simulation, tools
+    from fi.alk.harness.world.runtime import Call
+
+    goal = SubGoal(
+        name="looked_up",
+        check=(
+            "def check(world, calls):\n"
+            "    return None if answered(calls, 'lookup_order') == [calls[1]] else 'wrong lookup'"
+        ),
+    )
+    save_catalogue(Catalogue(sub_goals=[goal], suite_evals=[]), tmp_path)
+    scenario = Scenario(name="lookup", instruction="Check the order", sub_goals=[goal.name])
+    contract = AgentContract(agent="example", modality="voice")
+    world = SimpleNamespace(calls=[], observe=lambda: SimpleNamespace(state={}))
+    monkeypatch.setattr(tools, "missing_prerequisites", lambda *_: [])
+    webhook = SimpleNamespace(stop=lambda: None)
+    monkeypatch.setattr(
+        live, "wire", lambda *a, **kw: (world, scenario.instruction, webhook, None, "", False)
+    )
+
+    def place(*args, **kwargs):
+        world.calls.append(
+            Call(
+                name="lookup_order",
+                arguments={"order_id": "X9"},
+                ok=False,
+                refused=True,
+                refusal_code="world_rule",
+            )
+        )
+        records = [
+            {
+                "name": "lookup_order",
+                "arguments": {"order_id": order_id},
+                "output": output,
+                "is_error": True,
+            }
+            for order_id, output in [("Y2", "error"), ("X9", "order not found"), ("X9", "error")]
+        ]
+        (tmp_path / "agent-tool-calls.jsonl").write_text("\n".join(map(json.dumps, records)))
+        return 0
+
+    monkeypatch.setattr(call, "place_the_call", place)
+    monkeypatch.setattr(evidence, "newest_report", lambda *a, **kw: {"transcript": "agent: Not found"})
+    with patch.dict(os.environ, HARNESS_VOICE_INFRA_RETRIES="0"):
+        result = asyncio.run(
+            simulation._spoken_to(scenario, contract, world, tmp_path, tmp_path, roles={"judge": "test"})
+        )
+    assert result.calls == 3
+    assert result.passed, result.state_failures

@@ -618,6 +618,7 @@ def _world_desktop_environment(
             process_name="desktop",
             stage="desktop",
             domain=FailureDomain.INFRASTRUCTURE,
+            world_index=world_index,
         )
         uid = user.pw_uid if user is not None else None
         gid = user.pw_gid if user is not None else None
@@ -644,6 +645,24 @@ def _world_desktop_environment(
             desktop_first_page = canonical_site_url(cfg.first_page, host_aliases)
         elif routes:
             desktop_first_page = f"http://{next(iter(routes))}/"
+        design_w = int(getattr(cfg.desktop, "design_width", 1080) or 1080)
+        design_h = int(getattr(cfg.desktop, "design_height", 1080) or 1080)
+        ctx_doc = getattr(context, "document_spec", None)
+        if not isinstance(ctx_doc, Mapping):
+            ctx_task = getattr(context, "surface_task", None)
+            ctx_doc = (
+                ctx_task.get("document")
+                if isinstance(ctx_task, Mapping)
+                else getattr(ctx_task, "document", None)
+            )
+        if isinstance(ctx_doc, Mapping):
+            dw = ctx_doc.get("width")
+            dh = ctx_doc.get("height")
+            if isinstance(dw, int) and not isinstance(dw, bool) and dw > 0:
+                design_w = dw
+            if isinstance(dh, int) and not isinstance(dh, bool) and dh > 0:
+                design_h = dh
+
         desktop = DesktopSession(
             world_dir,
             width=cfg.desktop.width,
@@ -655,6 +674,9 @@ def _world_desktop_environment(
             start_browser=needs_desktop_browser,
             first_page=desktop_first_page,
             spki_pin=site_tls.spki_pin,
+            app=cfg.desktop.app,
+            design_width=design_w,
+            design_height=design_h,
             egress_proxy=proxy,
             uid=uid,
             gid=gid,
@@ -737,7 +759,8 @@ def kit_browser_factory(
         raise _browser_unknown(
             "this image has no browser (alk-chromium) for a browser environment"
         )
-    user = _resolve_process_user(
+    # Fail fast at factory creation when the hosted snapshot is missing the base agent user.
+    _resolve_process_user(
         ProcessUser.SVC_AGENT,
         resolver=context.user_resolver,
         require=context.require_declared_user,
@@ -745,12 +768,21 @@ def kit_browser_factory(
         stage="browser",
         domain=FailureDomain.INFRASTRUCTURE,
     )
-    uid = user.pw_uid if user is not None else None
-    gid = user.pw_gid if user is not None else None
     cfg = getattr(context, "surface_config", None)
     use_custom_runner = context.runner is not default_process_runner
 
     def make(world_index: int, log: Any) -> Any:
+        world_user = _resolve_process_user(
+            ProcessUser.SVC_AGENT,
+            resolver=context.user_resolver,
+            require=context.require_declared_user,
+            process_name="browser",
+            stage="browser",
+            domain=FailureDomain.INFRASTRUCTURE,
+            world_index=world_index,
+        )
+        uid = world_user.pw_uid if world_user is not None else None
+        gid = world_user.pw_gid if world_user is not None else None
         state = context.work_directory / "browser-state" / f"w{world_index}.json"
         state.parent.mkdir(parents=True, exist_ok=True)
 

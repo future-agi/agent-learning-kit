@@ -10,7 +10,7 @@ description = "Unified Future AGI SDK for agent learning workflows."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
-license-files = ["LICENSE", "NOTICE"]
+license-files = ["LICENSE", "NOTICE", "LICENSES/*"]
 authors = [{ name = "Future AGI", email = "hello@futureagi.io" }]
 keywords = [
   "ai-agents",
@@ -36,6 +36,7 @@ classifiers = [
 dependencies = [
   "claude-agent-sdk>=0.2.140,<0.3",
   "cryptography>=43",
+  "defusedxml>=0.7.1",
   "fi-instrumentation-otel>=0.1.16",
   "gepa>=0.0.17",
   # 2.8 imports newer otel semconv than the livekit-agents pin allows
@@ -108,8 +109,28 @@ a2a = [
 nli = ["transformers>=5.2.0,<6", "torch>=2.10.0,<3"]
 # Trainer plug-ins (fi.alk.trainer_adapters), pinned to the versions the adapters were written against.
 trainer-trl = ["trl==1.19.0; python_version >= '3.11'", "datasets>=3"]
+trainer-sft = ["trl==1.19.0; python_version >= '3.11'", "datasets>=3"]
 trainer-verl = ["verl==0.9.0; python_version >= '3.11'"]
 trainer-tinker = ["tinker-cookbook==0.8.0; python_version >= '3.11'"]
+# Optional domain/corpus environment extras (separable so rdkit/ortools stay opt-in).
+bench-chem = ["rdkit==2026.3.6"]
+# Seal-time OR solver extra (never installed in Dockerfile.hosted or port-envs).
+# AirOps MIP reference sealing additionally installs `highspy` on the seal VM (`pip install highspy`).
+bench-or = ["ortools==9.15.6755"]
+corpora = ["pyarrow>=21,<27", "numpy>=1.26.4", "pillow>=12"]
+cua-render = ["pillow>=12", "defusedxml>=0.7.1"]
+# Aggregate installed in the hosted runtime image (deliberately excludes seal-only bench-or).
+port-envs = [
+  "rdkit==2026.3.6",
+  "pyarrow>=21,<27",
+  "numpy>=1.26.4",
+  "pillow>=12",
+  "defusedxml>=0.7.1",
+  "pytest>=8.1",
+  "ipykernel>=6",
+  "jupyter_client>=8",
+  "nbformat>=5",
+]
 embeddings = ["sentence-transformers>=5.2.3,<6"]
 # What `harness-ui/server.py` needs to serve the harness over HTTP. Declared rather than left to
 # whatever happens to be in the environment: uv sync removes anything undeclared, so an ad hoc
@@ -128,6 +149,15 @@ harness-stores = [
 harness-browser = [
   "aiohttp>=3.10",
 ]
+scan-static = [
+  "dockerfile-parse>=2.0.0,<3",
+  "tree-sitter>=0.23,<1",
+  "tree-sitter-javascript>=0.23,<1",
+  "tree-sitter-typescript>=0.23,<1",
+]
+scan-llm = [
+  "anthropic>=0.75.0,<3",
+]
 # What a design job parses uploaded documents with, in a sandboxed child process: both pure Python.
 # DOCX is read with the standard library, which avoids python-docx's compiled lxml.
 documents = [
@@ -143,7 +173,8 @@ hosted-tracing = [
 feedback = ["chromadb>=0.4.0"]
 environment-inputs = ["pypdf>=7.0.1,<8"]
 notebook = [
-  "ipykernel>=6",                        # kernel for examples/agent_learning_sdk_demo.ipynb
+  "ipykernel>=6",                        # kernel for examples/agent_learning_sdk_demo.ipynb and notebook_cells runner
+  "jupyter_client>=8",
   "nbformat>=5",
 ]
 trinity = [
@@ -187,6 +218,11 @@ packages = ["src/fi"]
 "examples/run_manifest.json" = "fi/alk/_bundled_examples/run_manifest.json"
 "examples/optimization_manifest.json" = "fi/alk/_bundled_examples/optimization_manifest.json"
 "examples/redteam_manifest.json" = "fi/alk/_bundled_examples/redteam_manifest.json"
+"examples/bench_suites/coding_starter.json" = "fi/alk/bench/_bundled_suites/coding_starter.json"
+"examples/bench_suites/coding_command_starter.json" = "fi/alk/bench/_bundled_suites/coding_command_starter.json"
+"examples/bench_suites/voice_starter.json" = "fi/alk/bench/_bundled_suites/voice_starter.json"
+"examples/bench_suites/pull_starter.json" = "fi/alk/bench/_bundled_suites/pull_starter.json"
+"hosted-snapshot/catalog.json" = "fi/alk/harness/_bundled_hosted_snapshot_catalog.json"
 
 [tool.hatch.build.targets.sdist]
 only-include = [
@@ -194,6 +230,7 @@ only-include = [
   "tests",
   "examples",
   "docs",
+  "hosted-snapshot",
   "README.md",
   "LICENSE",
   "NOTICE",
@@ -220,6 +257,9 @@ dev = [
   # uninstall the server out from under a working checkout.
   "fastapi>=0.115,<1",
   "uvicorn>=0.30,<1",
+  # tests/test_harness.py reads a PDF the way a design job does (the documents extra), so a
+  # checkout that runs the suite needs the reader. Repeated here, as the two above are.
+  "pypdf>=7.0.1,<8",
 ]
 
 [tool.pytest.ini_options]
@@ -235,6 +275,7 @@ markers = [
   "live_a2a: real A2A peer lane (AGENT_LEARNING_LIVE_A2A=1)",
   "live_credentialed: rungs that need real provider credentials (AGENT_LEARNING_LIVE_CREDENTIALED=1 AND creds present)",
   "integration: exercises the real simulation engine end-to-end (credential-free; slower than unit tests)",
+  "live_bench: live GCP VM benchmark / Harbor / domain-oracle integration checks",
 ]
 
 [tool.bandit]

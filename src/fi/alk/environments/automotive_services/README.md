@@ -360,8 +360,8 @@ Checks read their target from the scenario's fixed values. Evidence-aware checks
 
 Sealed on PostgreSQL 16 twice from the same source, with identical digests:
 
-- environment `sha256:f7c965e4e525991ccae638804f044ada6dcf78ffcc16e27648a00a4da4baf7a7`
-- suite `sha256:09d0218e1b23bef3d69ef16651296dcb02b2d7b31f1f0f185b0dc7b8292572d6`
+- environment `sha256:cf240240bb77a9663ad410ebbc87181756bf841ada1167fa1ea09e73d21f6890`
+- suite `sha256:b6fd6cd6130ef5343d7f5f04937d5c2e8ea0d61ecf764c0fb87817093243c11f`
 
 ## Known gaps
 

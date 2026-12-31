@@ -44,6 +44,7 @@ from .process_runtime import (
     ProcessRuntimeError,
     _as_declared_user,
     default_user_resolver,
+    world_process_username,
     world_scratch_dir,
 )
 from .world.handler_child import decode, encode
@@ -341,22 +342,29 @@ def start_handler_child(
     harness's interpreter and nothing of its environment. Under per-user isolation a handler user that does not resolve
     is refused."""
     resolved = None
+    source_group_gid: int | None = None
     if isolation_mode() is IsolationMode.PER_USER:
-        resolved = default_user_resolver(HANDLER_USER.value)
-        if resolved is None:
-            # The image guarantees the user; without it there is no safe place to run handlers.
+        base_user = default_user_resolver(HANDLER_USER.value)
+        if base_user is None:
+            # The image guarantees the base user; without it pooled worlds have no shared
+            # supplementary group for reading the source tree.
             raise CallAborted(
                 f"handler_user_unavailable: {HANDLER_USER.value} does not resolve in this sandbox",
                 code="call_failed",
             )
+        resolved = (
+            default_user_resolver(world_process_username(HANDLER_USER, world_index))
+            or base_user
+        )
+        source_group_gid = base_user.pw_gid
     # No bundle process can be named `_handlers`, so this never meets a process's own directory.
     scratch = world_scratch_dir(work_directory, world_index, "_handlers")
     scratch.mkdir(parents=True, exist_ok=True)
     if resolved is not None:
         os.chown(scratch, resolved.pw_uid, resolved.pw_gid)
         scratch.chmod(0o700)
-        if source is not None:
-            _open_source_to(source, resolved.pw_gid)
+        if source is not None and source_group_gid is not None:
+            _open_source_to(source, source_group_gid)
     # What the agent's code prints stays out of the harness's own log. The file sits beside the
     # scratch directory, where only the harness writes: inside it the agent could plant a link.
     log = os.open(

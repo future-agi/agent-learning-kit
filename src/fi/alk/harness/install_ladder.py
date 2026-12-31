@@ -38,6 +38,7 @@ from .bundle_author_v2 import (
     _PNPM_INSTALL,
     _YARN1_INSTALL,
     _YARN_BERRY_INSTALL,
+    _UV_SYNC_LOCKED_PATTERNS,
     _uv_sync_retry_command,
 )
 from .bundle_v2 import SourceProcess
@@ -106,7 +107,6 @@ _UV_SYNC_UNLOCKED_PATTERNS = (
     "the resolution failed for other Python versions",
     "includes Python versions that are not supported by your dependencies",
 )
-_UV_SYNC_LOCKED_PATTERNS = ("needs to be updated",)
 _UV_SYNC_FALLBACK_ECHO = 'echo "uv sync: universal Python resolution failed; retrying for the selected interpreter only" >&2'
 
 _TRANSIENT_NETWORK_MARKERS = (

@@ -328,7 +328,7 @@ class _CompiledScenario:
     sub_goals: tuple[_CompiledSubGoal, ...]
     setup: Callable[[Any], object]
     ready: Callable[[Any], object]
-    requires_tool_evidence: bool = True
+    needs_tool_action: bool = True
     # Who this person is and what they came for, as the platform's own persona record. Read off the
     # same document and sent at pre-allocation, so a call can be read on the platform without the
     # scenario file beside it. Presentation only: nothing in the scheduler looks at it.
@@ -351,6 +351,15 @@ class _CompiledScenario:
     surface_task: SurfaceTask | None = None
     # Hardcoded calendar dates already in the past as of the run date (empty when none).
     stale_dates: tuple[StaleDateWarning, ...] = ()
+    # Starts and pre-run threads are sent unmoved; only voice also sends the fixture.
+    starts_with: dict[str, Any] | None = None
+    pre_run: list[dict[str, Any]] | None = None
+    voice_fixture: dict[str, Any] | None = None
+
+    @property
+    def requires_tool_evidence(self) -> bool:
+        """Whether the scenario as authored needs captured tools."""
+        return self.needs_tool_action and not self.starts_with
 
 
 def _read_text(path: Path, *, label: str) -> str:
@@ -700,7 +709,7 @@ def load_one(
     # sub-goal also needs a tool action to hold.
     coverage = body.get("coverage")
     overlay = str(coverage.get("overlay") or "") if isinstance(coverage, dict) else ""
-    requires_tool_evidence = bool(
+    needs_tool_action = bool(
         set(solution_tools) & (declared_tools or set())
     ) and any(
         _needs_a_tool_action(
@@ -708,9 +717,6 @@ def load_one(
         )
         for goal in sub_goals
     )
-    if body.get("starts_with"):
-        # An event-started run that leaves the world untouched is graded as such, never errored for no evidence.
-        requires_tool_evidence = False
 
     raw_surface_task = body.get("surface_task")
     surface_task: SurfaceTask | None = None
@@ -726,7 +732,7 @@ def load_one(
         scenario_key=scenario_key,
         scenario_id=scenario_id,
         sub_goals=tuple(sub_goals),
-        requires_tool_evidence=requires_tool_evidence,
+        needs_tool_action=needs_tool_action,
         setup=setup,
         ready=ready,
         presented=_presented(
@@ -751,6 +757,9 @@ def load_one(
             reference_date=reference_date,
             world_has_clock=world_has_clock,
         ),
+        starts_with=body.get("starts_with"),
+        pre_run=body.get("pre_run"),
+        voice_fixture=body.get("fixture"),
     )
 
 
@@ -903,6 +912,28 @@ def authored_agent_document(
                 if isinstance(part, dict) and isinstance(part.get("path"), str)
             ],
         )
+        if built_from and (contract.get("instrumentation") or "none") == "none":
+            from .agent_type_check import code_the_agent_reaches_wide
+            from .tools import _instrumentation_reader, saved_instrumentation
+
+            reader, _ = _instrumentation_reader(source, validated.runtime, built_from)
+            is_compose = bool(
+                getattr(validated.runtime, "compose_file", None)
+                or getattr(validated.runtime, "compose_service", None)
+            )
+            if reader != "node":
+                reached, walk_cut = code_the_agent_reaches_wide(source, built_from)
+                rederived = saved_instrumentation(
+                    source, validated.runtime, built_from, reached=reached
+                )
+                if rederived != "none":
+                    contract["instrumentation"] = rederived
+                elif walk_cut and not is_compose:
+                    logger.warning(
+                        "wider instrumentation walk for %s stopped at a limit with no instrumentation found",
+                        built_from,
+                    )
+                    note = {**note, "instrumentation_walk_cut": True}
         bindings = tool_bindings(validated, source)
         if bindings:
             binding_part = document_part(bindings)

@@ -8,6 +8,7 @@ import mmap
 import os
 from pathlib import Path, PurePosixPath
 from typing import Literal, Sequence
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -154,8 +155,71 @@ def inspect_public_file(
     return digest, size
 
 
+_NPM_SCOPED_REGISTRY_RE = re.compile(r"^@[a-z0-9][a-z0-9._~-]{0,213}:registry$")
+_NPM_AUTH_SETTING_RE = re.compile(
+    r"(?i)(?:^|[:/\s])(?:_auth|_authtoken|_password|username|password"
+    r"|email|certfile|keyfile|always-auth)\s*="
+)
+_NPM_TOKEN_RE = re.compile(r"\bnpm_[A-Za-z0-9]{20,}\b")
+_PUBLIC_NPM_REGISTRY_HOSTS = frozenset(
+    {
+        "registry.npmjs.org",
+        "registry.yarnpkg.com",
+        "npm.pkg.github.com",
+    }
+)
+_PUBLIC_PYTHON_INDEX_PATHS: dict[str, re.Pattern[str]] = {
+    "pypi.org": re.compile(r"^/simple/?$"),
+    "download.pytorch.org": re.compile(
+        r"^/whl/(?:cpu|cu[0-9]{2,4}|rocm[0-9.]{1,8})/?$"
+    ),
+}
+
+
+def is_clean_https_index_url(
+    value: str, *, kind: Literal["any", "npm", "python"] = "any"
+) -> bool:
+    """Return True only for the fixed public HTTPS registry/index allowlist.
+
+    Allowed npm registries: registry.npmjs.org, registry.yarnpkg.com,
+    npm.pkg.github.com (root path only).
+    Allowed Python indexes: pypi.org/simple and download.pytorch.org/whl/....
+    """
+    raw = value.strip()
+    if (
+        not raw
+        or len(raw) > 512
+        or not raw.isascii()
+        or any(ch in "$[]\\?#" or ch.isspace() for ch in raw)
+    ):
+        return False
+    try:
+        parsed = urlparse(raw)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        return False
+    if port not in (None, 443):
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.params or parsed.query or parsed.fragment or ";" in parsed.path:
+        return False
+    netloc = parsed.netloc.lower()
+    if netloc.endswith(":443"):
+        netloc = netloc[:-4]
+    host = netloc.removesuffix(".")
+    path = parsed.path
+    if kind in ("any", "npm") and host in _PUBLIC_NPM_REGISTRY_HOSTS:
+        return path in ("", "/")
+    if kind in ("any", "python") and host in _PUBLIC_PYTHON_INDEX_PATHS:
+        return bool(_PUBLIC_PYTHON_INDEX_PATHS[host].fullmatch(path))
+    return False
+
+
 def is_public_npm_config(path: Path) -> bool:
-    """Recognize a bounded public release-policy subset, never npm authentication."""
+    """Recognize a bounded non-secret .npmrc subset, never npm authentication."""
     if path.name.lower() != ".npmrc" or path.is_symlink():
         return False
     with path.open("rb") as stream:
@@ -166,13 +230,26 @@ def is_public_npm_config(path: Path) -> bool:
         text = data.decode("utf-8")
     except UnicodeError:
         return False
+    if any(ch in "\u0085\u2028\u2029" for ch in text):
+        return False
     if any(ord(char) < 32 and char not in "\t\r\n" for char in text):
         return False
     seen_age = False
-    for line in text.splitlines():
+    for line in re.split(r"[\r\n]+", text):
         line = line.strip()
-        if not line or line.startswith(("#", ";")):
+        if not line:
             continue
+        if _NPM_TOKEN_RE.search(line):
+            return False
+        if line.startswith(("#", ";")):
+            comment_body = line.lstrip("#; \t")
+            if "=" in comment_body or _NPM_AUTH_SETTING_RE.search(comment_body):
+                return False
+            continue
+        if not line.isascii():
+            return False
+        if _NPM_AUTH_SETTING_RE.search(line):
+            return False
         key, separator, value = line.partition("=")
         key, value = key.strip(), value.strip()
         if not separator:
@@ -185,6 +262,12 @@ def is_public_npm_config(path: Path) -> bool:
             if len(value) > 214 or not re.fullmatch(
                 r"(?:@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*\*?", value
             ):
+                return False
+        elif key in ("legacy-peer-deps", "engine-strict"):
+            if value not in ("true", "false"):
+                return False
+        elif key == "registry" or _NPM_SCOPED_REGISTRY_RE.fullmatch(key):
+            if not is_clean_https_index_url(value, kind="npm"):
                 return False
         else:
             return False

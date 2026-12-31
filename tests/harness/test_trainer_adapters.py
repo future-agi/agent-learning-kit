@@ -251,7 +251,8 @@ def test_trl_environment_runs_an_episode_and_returns_its_reward() -> None:
 
 
 def test_trl_tools_have_a_schema_transformers_can_read() -> None:
-    from transformers.utils import get_json_schema
+    transformers_utils = pytest.importorskip("transformers.utils")
+    get_json_schema = transformers_utils.get_json_schema
 
     env = _trl_env(Service())
     schema = get_json_schema(type(env).refund)
@@ -527,7 +528,7 @@ def _verl_loop(verl, service: Service):
 
 def test_verl_loop_trains_only_on_sampled_tokens_and_registers(verl) -> None:
     out = _verl_loop(verl, Service(reward=1.0))
-    assert set(verl.registered) == {"futureagi", "fi_grpo"}
+    assert set(verl.registered) == {"futureagi", "futureagi_path_b", "fi_grpo"}
     assert out.prompt_ids == [1, 2, 3]
     assert out.response_ids == [11, 12, 7, 7, 13]
     assert out.response_mask == [1, 1, 0, 0, 1]
@@ -879,10 +880,14 @@ def test_verl_worker_registration_config_and_fail_fast_non_fi_grpo(verl) -> None
         {
             "name": "futureagi",
             "_target_": "fi.alk.trainer_adapters.verl.FutureAgiAgentLoop",
-        }
+        },
+        {
+            "name": "futureagi_path_b",
+            "_target_": "fi.alk.trainer_adapters.verl.FutureAgiPathBAgentLoop",
+        },
     ]
     verl.register_verl()
-    assert set(verl.registered) == {"futureagi", "fi_grpo"}
+    assert set(verl.registered) == {"futureagi", "futureagi_path_b", "fi_grpo"}
 
     for bad_cfg in (
         None,
@@ -1715,4 +1720,258 @@ def test_trl_trainer_kwargs_and_stock_trainer_fail_closed() -> None:
     stock_trainer = SimpleNamespace()
     with pytest.raises(TrainerError, match="_alk_batch_inputs"):
         rollout([[{"role": "user", "content": ""}]], stock_trainer)
+
+
+# --- weighted reward adapters (U55-U58) ------------------------------------------------
+
+
+def _install_verl_stub(monkeypatch):
+    """Load `fi.alk.trainer_adapters.verl` with lightweight stubs even when `torch` is absent."""
+    if "torch" not in sys.modules:
+        try:
+            importlib.import_module("torch")
+        except ImportError:
+            _install(monkeypatch, "torch")
+    registered: dict[str, Any] = {}
+
+    class AgentLoopBase:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    class Parser:
+        async def extract_tool_calls(self, ids, tools=None):
+            if 11 in ids:
+                return "", [SimpleNamespace(name="refund", arguments='{"order_id": "ORD-1"}')]
+            return "", []
+
+    for pkg in (
+        "verl",
+        "verl.experimental",
+        "verl.experimental.agent_loop",
+        "verl.trainer",
+        "verl.trainer.ppo",
+    ):
+        _install(monkeypatch, pkg)
+    _install(
+        monkeypatch,
+        "verl.experimental.agent_loop.agent_loop",
+        AgentLoopBase=AgentLoopBase,
+        AgentLoopMetrics=lambda: {},
+        AgentLoopOutput=lambda **kw: SimpleNamespace(**kw),
+        register=lambda name: lambda cls: registered.setdefault(name, cls),
+    )
+    _install(
+        monkeypatch,
+        "verl.experimental.agent_loop.tool_parser",
+        ToolParser=SimpleNamespace(get_tool_parser=lambda fmt, tok: Parser()),
+    )
+    _install(
+        monkeypatch,
+        "verl.trainer.ppo.core_algos",
+        register_adv_est=lambda name: lambda fn: registered.setdefault(name, fn),
+    )
+    monkeypatch.delitem(sys.modules, "fi.alk.trainer_adapters.verl", raising=False)
+    module = importlib.import_module("fi.alk.trainer_adapters.verl")
+    module.registered = registered
+    return module
+
+
+def test_u55_tinker_group_builders_routes_weighted_reward_to_episodes_only(tinker, monkeypatch) -> None:
+    from fi.alk.trainer import WEIGHTED_REWARD_V1
+
+    seen_tasks_kwargs: list[dict[str, Any]] = []
+
+    async def fake_async_tasks(env, *, split="train", **kwargs):
+        seen_tasks_kwargs.append(dict(kwargs))
+        return ["h1", "h2"]
+
+    monkeypatch.setattr(tinker.sdk, "async_tasks", fake_async_tasks)
+    builders = asyncio.run(
+        tinker.group_builders(
+            ENV,
+            _Renderer(),
+            weighted_reward=WEIGHTED_REWARD_V1,
+            base_url="https://example.invalid",
+            api_key="k",
+            secret_key="s",
+        )
+    )
+    assert len(builders) == 2
+    assert "weighted_reward" not in seen_tasks_kwargs[0]
+    for b in builders:
+        assert b.env_options["sdk_options"]["weighted_reward"] == WEIGHTED_REWARD_V1
+
+
+def test_u56_trl_environment_factory_with_weighted_reward() -> None:
+    from trainer_fakes import ok
+
+    from fi.alk.trainer import WEIGHTED_REWARD_HEADER, WEIGHTED_REWARD_V1
+    from fi.alk.trainer_adapters import weighted_reward
+    from fi.alk.trainer_adapters.trl import environment_factory
+
+    class _WeightedService(Service):
+        def __init__(self) -> None:
+            super().__init__(reward=0.0)
+            self.seen_headers: list[tuple[str, dict[str, str]]] = []
+
+        def terminal(self) -> dict[str, Any]:
+            return ok(
+                metadata={
+                    "futureagi_grading": {
+                        "graded": True,
+                        "status": "failed",
+                        "weighted_reward": {
+                            "definition": WEIGHTED_REWARD_V1,
+                            "value": 0.4,
+                            "reason": "partial",
+                        },
+                    }
+                },
+                reward=0.0,
+                finished=True,
+            )
+
+        def stream(self, method, url, *, headers, json_body=None):
+            self.seen_headers.append((url, dict(headers)))
+            return super().stream(method, url, headers=headers, json_body=json_body)
+
+    svc = _WeightedService()
+    Env = environment_factory(
+        ENV,
+        reward_fn=weighted_reward,
+        weighted_reward=WEIGHTED_REWARD_V1,
+        transport=svc,
+        keepalive_seconds=None,
+        **KEYS,
+    )
+    env = Env()
+    env.reset(task="h1")
+    assert env.get_reward() == 0.4
+    cs_headers = [h for u, h in svc.seen_headers if u.endswith("/create_session")]
+    # Both the probe episode and the rollout episode carried the weighted header.
+    assert len(cs_headers) >= 2
+    assert all(h.get(WEIGHTED_REWARD_HEADER) == WEIGHTED_REWARD_V1 for h in cs_headers)
+
+
+def test_u57_adapters_raise_when_weighted_reward_block_missing(tinker, monkeypatch) -> None:
+    from fi.alk.trainer import WEIGHTED_REWARD_UNAVAILABLE_CODE
+    from fi.alk.trainer_adapters import weighted_reward
+    from fi.alk.trainer_adapters.trl import environment_factory
+
+    verl_mod = _install_verl_stub(monkeypatch)
+
+    # 1. TRL: error leaves get_reward()
+    Env = environment_factory(
+        ENV,
+        reward_fn=weighted_reward,
+        transport=Service(reward=1.0),
+        keepalive_seconds=None,
+        **KEYS,
+    )
+    env = Env()
+    env.reset(task="h1")
+    with pytest.raises(TrainerError) as trl_exc:
+        env.get_reward()
+    assert trl_exc.value.code == WEIGHTED_REWARD_UNAVAILABLE_CODE
+
+    # 2. veRL: error leaves run()
+    verl_mod.FutureAgiAgentLoop.reward_fn = staticmethod(weighted_reward)
+    with pytest.raises(TrainerError) as verl_exc:
+        _verl_loop(verl_mod, Service(reward=1.0))
+    assert verl_exc.value.code == WEIGHTED_REWARD_UNAVAILABLE_CODE
+
+    # 3. Tinker: error leaves step()
+    async def _run_tinker() -> None:
+        tenv = tinker.FutureAgiMessageEnv(
+            ENV,
+            _Renderer(),
+            {"task": "h1"},
+            gate=SessionGate.for_process(),
+            reward_fn=weighted_reward,
+            sdk_options={
+                "transport": AsyncService(Service(reward=1.0)),
+                "keepalive_seconds": None,
+                **KEYS,
+            },
+        )
+        await tenv.initial_observation()
+        await tenv.step({"role": "assistant", "content": "done"})
+
+    with pytest.raises(TrainerError) as tinker_exc:
+        asyncio.run(_run_tinker())
+    assert tinker_exc.value.code == WEIGHTED_REWARD_UNAVAILABLE_CODE
+
+
+def test_u58_verl_weighted_loop_subclass(monkeypatch) -> None:
+    from trainer_fakes import ok
+
+    from fi.alk.trainer import WEIGHTED_REWARD_HEADER, WEIGHTED_REWARD_V1
+    from fi.alk.trainer_adapters import weighted_reward
+
+    verl_mod = _install_verl_stub(monkeypatch)
+
+    class _WeightedService(Service):
+        def __init__(self) -> None:
+            super().__init__(reward=0.0)
+            self.stream_headers: list[tuple[str, dict[str, str]]] = []
+
+        def terminal(self) -> dict[str, Any]:
+            return ok(
+                metadata={
+                    "futureagi_grading": {
+                        "graded": True,
+                        "status": "failed",
+                        "weighted_reward": {
+                            "definition": WEIGHTED_REWARD_V1,
+                            "value": 0.4,
+                            "reason": "partial",
+                        },
+                    }
+                },
+                reward=0.0,
+                finished=True,
+            )
+
+        def stream(self, method, url, *, headers, json_body=None):
+            self.stream_headers.append((url, dict(headers)))
+            return super().stream(method, url, headers=headers, json_body=json_body)
+
+    svc = _WeightedService()
+
+    class WeightedLoop(verl_mod.FutureAgiAgentLoop):
+        sdk_options = {
+            "weighted_reward": WEIGHTED_REWARD_V1,
+            "transport": AsyncService(svc),
+            "keepalive_seconds": None,
+            **KEYS,
+        }
+        reward_fn = staticmethod(weighted_reward)
+
+    turns = iter(
+        [
+            SimpleNamespace(token_ids=[11, 12], log_probs=[-0.1, -0.2]),
+            SimpleNamespace(token_ids=[13], log_probs=[-0.3]),
+        ]
+    )
+
+    async def generate(**_):
+        return next(turns)
+
+    async def apply_chat_template(messages, tools=None, remove_system_prompt=False):
+        return [7, 7] if remove_system_prompt else [1, 2, 3]
+
+    loop = WeightedLoop(
+        config=SimpleNamespace(algorithm=SimpleNamespace(adv_estimator="fi_grpo")),
+        rollout_config=SimpleNamespace(
+            response_length=64, multi_turn=SimpleNamespace(format="hermes")
+        ),
+        tokenizer=SimpleNamespace(eos_token_id=0),
+        server_manager=SimpleNamespace(generate=generate),
+        turn_separator=[],
+        apply_chat_template=apply_chat_template,
+    )
+    out = asyncio.run(loop.run({}, extra_info={"fi_environment": ENV, "fi_task": "h1"}))
+    assert out.reward_score == 0.4
+    cs_headers = [h for u, h in svc.stream_headers if u.endswith("/create_session")]
+    assert cs_headers[0][WEIGHTED_REWARD_HEADER] == WEIGHTED_REWARD_V1
 

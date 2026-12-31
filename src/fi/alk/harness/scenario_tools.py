@@ -29,7 +29,7 @@ import textwrap
 from collections import Counter
 from collections.abc import Mapping
 from html.parser import HTMLParser
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Sequence
 from urllib.parse import urlparse
 
@@ -1261,6 +1261,15 @@ def capacity_line(supports: int, written: int, asked: int) -> str:
     return f"this agent supports about {supports} distinct scenarios; wrote {written} of {asked}"
 
 
+def _merged_grid(held: dict[str, list[str]] | None, given: dict[str, list[str]]) -> dict[str, list[str]]:
+    """The held grid with the given levels added: merged, never replaced, since cases were counted against it."""
+    merged = {axis: list(levels) for axis, levels in (held or {}).items()}
+    for axis, levels in given.items():
+        seen = merged.setdefault(axis, [])
+        seen.extend(level for level in levels if level not in seen)
+    return merged
+
+
 def _dealt_axes(grid: dict[str, list[str]] | None) -> dict[str, list[str]]:
     """The axes a deal divides: every one but those rare by design, which each writer spreads across its own cases."""
     return {
@@ -1330,7 +1339,7 @@ def deal_brief(deal: str, share: Counter[tuple[str, ...]], axes: Sequence[str]) 
             *(
                 "  - "
                 + (
-                    ", ".join(f"{axis}={level}" for axis, level in zip(axes, cell))
+                    ", ".join(f"{axis}={level}" for axis, level in zip(axes, cell, strict=False))
                     or "any cell"
                 )
                 + f" x{n}"
@@ -2923,6 +2932,7 @@ def _a_read_that_declines(scenario: Scenario, proof: Any, world_root: Path) -> b
 _LIVE_SITE_ALLOWED_VERIFIERS = frozenset(
     {"dom", "url", "file", "download", "guard", "visual", "web_judge"}
 )
+_BROWSER_ONLY_SURFACE_VERIFIERS = frozenset({"dom", "url", "download", "network"})
 _SURFACE_INPUT_TARGET_TO_ROOT = {
     "workspace": "desktop",
     "downloads": "downloads",
@@ -3013,33 +3023,135 @@ def _world_mutation_calls(setup_code: str) -> list[str]:
     return found
 
 
-def _written_surface_files(setup_code: str) -> list[tuple[str, str]]:
-    """Return ``(workspace_root, path)`` pairs written via ``world.write_file`` in ``setup_code``."""
+def _written_surface_file_sizes(setup_code: str) -> list[tuple[str, str, int | None]]:
+    """Return ``(workspace_root, path, byte_len)`` for every ``world.write_file`` in ``setup_code``.
+
+    ``byte_len`` is the UTF-8 byte length when ``content`` is a literal string constant, or ``None``
+    when the content expression is dynamic or non-string.
+    """
     if not (setup_code or "").strip():
         return []
     try:
         tree = ast.parse(setup_code)
     except SyntaxError:
         return []
-    written: list[tuple[str, str]] = []
+    written: list[tuple[str, str, int | None]] = []
     for node in _file_calls(tree):
         if node.func.attr != "write_file":
             continue
         root_node = node.args[0] if len(node.args) >= 1 else None
         path_node = node.args[1] if len(node.args) >= 2 else None
+        content_node = node.args[2] if len(node.args) >= 3 else None
         for kw in node.keywords:
             if kw.arg == "workspace" and root_node is None:
                 root_node = kw.value
             elif kw.arg == "path" and path_node is None:
                 path_node = kw.value
+            elif kw.arg == "content" and content_node is None:
+                content_node = kw.value
         if (
             isinstance(root_node, ast.Constant)
             and isinstance(root_node.value, str)
             and isinstance(path_node, ast.Constant)
             and isinstance(path_node.value, str)
         ):
-            written.append((root_node.value, path_node.value))
+            byte_len = (
+                len(content_node.value.encode("utf-8"))
+                if isinstance(content_node, ast.Constant)
+                and isinstance(content_node.value, str)
+                else None
+            )
+            written.append((root_node.value, path_node.value, byte_len))
     return written
+
+
+def _written_surface_files(setup_code: str) -> list[tuple[str, str]]:
+    """Return ``(workspace_root, path)`` pairs written via ``world.write_file`` in ``setup_code``."""
+    return [(root, path) for root, path, _ in _written_surface_file_sizes(setup_code)]
+
+
+_SURFACE_FILE_ROOT_PREFIXES = ("desktop/", "downloads/", "workspace/")
+
+
+def _desktop_setup_file_matches(
+    spec_path: str, written_sizes: Sequence[tuple[str, str, int | None]]
+) -> list[tuple[str, int | None]]:
+    """Match a file verifier's ``spec_path`` against ``desktop`` setup writes using the grader's exact rule."""
+    if not spec_path:
+        return []
+    matches: list[tuple[str, int | None]] = []
+    for root, staged_path, byte_len in written_sizes:
+        if root != "desktop":
+            continue
+        staged_norm = PurePosixPath(staged_path).as_posix()
+        if spec_path in staged_norm:
+            matches.append((staged_norm, byte_len))
+    return matches
+
+
+def _no_mutation_cap_advisory(scenarios: Sequence[Scenario]) -> list[str]:
+    """Non-blocking advisory when a CUA suite exceeds the ``expects_no_mutation`` cap."""
+    from .scenario import no_mutation_cap_violation
+
+    if detail := no_mutation_cap_violation(scenarios):
+        return [f"surface_no_mutation_cap_exceeded: {detail}"]
+    return []
+
+
+def _no_mutation_cap_submit_error(
+    args: Mapping[str, Any],
+    kept: Sequence[Scenario],
+    *,
+    held: Scenario | None,
+    target_count: int = 0,
+) -> str | None:
+    """Reject a CUA submission/edit that pushes ``expects_no_mutation=True`` past the suite cap."""
+    from .scenario import max_no_mutation_scenarios
+
+    raw_task = args.get("surface_task")
+    if raw_task is None:
+        return None
+    expects_no_mutation = bool(
+        raw_task.get("expects_no_mutation", False)
+        if isinstance(raw_task, Mapping)
+        else getattr(raw_task, "expects_no_mutation", False)
+    )
+    if not expects_no_mutation:
+        return None
+    other_cua = [
+        s for s in kept if s is not held and getattr(s, "surface_task", None) is not None
+    ]
+    other_non_cua = sum(
+        1 for s in kept if s is not held and getattr(s, "surface_task", None) is None
+    )
+    projected_cua = len(other_cua) + 1
+    projected_no_mut = (
+        sum(
+            1
+            for s in other_cua
+            if bool(getattr(s.surface_task, "expects_no_mutation", False))
+        )
+        + 1
+    )
+    if target_count <= 0 and projected_cua < 2:
+        return None
+    cua_target = (
+        max(projected_cua, target_count - other_non_cua)
+        if target_count > 0
+        else projected_cua
+    )
+    allowed = max_no_mutation_scenarios(cua_target)
+    if projected_no_mut > allowed:
+        return (
+            f"surface_no_mutation_cap_exceeded: setting expects_no_mutation=true here would "
+            f"make {projected_no_mut}/{cua_target} CUA scenario(s) non-mutating "
+            f"(max allowed={allowed}; must be <50% and keep at least 1 mutating action scenario). "
+            "Do NOT work around zero_action_baseline failures on read-only/search tasks by "
+            "setting expects_no_mutation=true — instead make the task perform a real "
+            "state-changing action (e.g. creating/updating a record, submitting a form, saving a "
+            "file) or remove expects_no_mutation=true from an existing no-mutation scenario first."
+        )
+    return None
 
 
 _CUA_SURFACE_NEEDS = frozenset({"browser", "desktop"})
@@ -3087,6 +3199,20 @@ def _contract_has_cua_surface(contract: AgentContract | None) -> bool:
         if str(need).strip()
     }
     return bool(needs & _CUA_SURFACE_NEEDS)
+
+
+def _contract_has_browser_surface(contract: AgentContract | None) -> bool:
+    """Whether ``contract`` declares a browser surface or any surface site."""
+    if contract is None:
+        return False
+    needs = {
+        str(need).strip().lower()
+        for need in (getattr(contract, "environment_needs", None) or ())
+        if str(need).strip()
+    }
+    surface = getattr(contract, "surface", None)
+    sites = getattr(surface, "sites", None) if surface is not None else None
+    return "browser" in needs or bool(sites)
 
 
 def _reads_name_in_body(
@@ -3162,7 +3288,14 @@ def _check_reads_calls_param(source: str) -> bool:
     return False
 
 
-def _surface_calls_check_error(goal_name: str) -> str:
+def _surface_calls_check_error(goal_name: str, *, has_browser: bool = True) -> str:
+    if not has_browser:
+        return (
+            f"surface_check_reads_tool_calls: sub-goal {goal_name!r} reads `calls`, but "
+            "this agent acts in-process; its desktop actions are not tool calls. "
+            "Verify with surface_task db or file verifiers or a judged rubric "
+            "(desktop-only contracts have no browser; do not use url or dom)."
+        )
     return (
         f"surface_check_reads_tool_calls: sub-goal {goal_name!r} reads `calls`, but "
         "this agent acts in-process; its browser/desktop actions are not tool calls. "
@@ -3336,7 +3469,7 @@ def _surface_external_url_hosts(
 
     undeclared: set[str] = set()
     for match in _HTTP_URL_HOST_RE.finditer(f"{instruction_text}\n{initial_message}"):
-        host, is_loopback, is_local = _normalize_ip_or_host(match.group(1))
+        host, is_loopback, is_local = normalize_ip_or_host(match.group(1))
         if not host:
             continue
         if is_loopback or is_local or host.endswith(".test"):
@@ -3347,7 +3480,7 @@ def _surface_external_url_hosts(
     return sorted(undeclared)
 
 
-def _normalize_ip_or_host(raw: str) -> tuple[str, bool, bool]:
+def normalize_ip_or_host(raw: str) -> tuple[str, bool, bool]:
     """Return ``(canonical_host, is_loopback, is_local_tld)``."""
     cleaned = raw.strip().lower()
     if cleaned.startswith("[") and cleaned.endswith("]"):
@@ -3408,7 +3541,7 @@ def _surface_unserved_local_hosts(
 
     unserved: set[str] = set()
     for raw in raw_hosts:
-        host, is_loopback, is_local = _normalize_ip_or_host(raw)
+        host, is_loopback, is_local = normalize_ip_or_host(raw)
         if not host:
             continue
         if is_loopback:
@@ -3569,6 +3702,11 @@ def _surface_scenario_problems(
 
     from .egress_proxy import entry_admits
 
+    has_browser = "browser" in normalized_needs or bool(
+        declared_site_hosts | declared_live_hosts
+    )
+    is_desktop_only = "desktop" in normalized_needs and not has_browser
+
     if "browser" in normalized_needs:
         all_declared = declared_site_hosts | declared_live_hosts
         if all_declared and (
@@ -3590,6 +3728,11 @@ def _surface_scenario_problems(
         and any(entry_admits(entry, start_host) for entry in declared_live_hosts)
     )
     if is_live_host:
+        if st.expects_no_mutation:
+            problems.append(
+                "live_site_no_mutation_unsupported: expects_no_mutation is only supported on "
+                "simulated browser/desktop scenarios, not live-site scenarios"
+            )
         if mutations := _world_mutation_calls(scenario.setup_code):
             problems.append(
                 f"live_site_scenario_unverifiable: live-site setup_code cannot call "
@@ -3624,19 +3767,81 @@ def _surface_scenario_problems(
                 spec_name = str(spec.get("name") or kind or "spec")
                 problems.extend(_url_verifier_spec_problems(spec, spec_name))
     else:
-        if not scenario.solution:
-            problems.append(
-                "surface_solution_required: simulated browser/desktop scenarios must include a "
-                "non-empty solution (world/site handler calls from tools.json or "
-                "browser_*/desktop_* steps) so reference_rollout can prove the scenario"
-            )
+        if is_desktop_only:
+            bad_browser_kinds: set[str] = set()
+            for v in st.verifiers:
+                vk = str(v or "").strip().lower()
+                if vk in _BROWSER_ONLY_SURFACE_VERIFIERS:
+                    bad_browser_kinds.add(vk)
+            for spec in st.verifier_specs:
+                if isinstance(spec, Mapping):
+                    sk = str(spec.get("kind") or spec.get("type") or "").strip().lower()
+                    if sk in _BROWSER_ONLY_SURFACE_VERIFIERS:
+                        bad_browser_kinds.add(sk)
+            for ms in getattr(st, "milestones", ()) or ():
+                if isinstance(ms, Mapping):
+                    mk = str(ms.get("kind") or ms.get("type") or "").strip().lower()
+                    if mk in _BROWSER_ONLY_SURFACE_VERIFIERS:
+                        bad_browser_kinds.add(mk)
+            if bad_browser_kinds:
+                problems.append(
+                    "surface_desktop_only_browser_verifier: desktop-only contract has no "
+                    "browser or declared site, so surface_task cannot use browser-only "
+                    f"verifier(s) {sorted(bad_browser_kinds)}; use desktop-compatible "
+                    "verifiers (file, db, guard, or visual alongside deterministic file/db) "
+                    "instead"
+                )
+        expects_no_mutation = bool(st.expects_no_mutation)
+        written_sizes = _written_surface_file_sizes(scenario.setup_code)
+        if expects_no_mutation:
+            if scenario.solution:
+                problems.append(
+                    "surface_no_mutation_solution_forbidden: expects_no_mutation scenarios must "
+                    "declare an empty solution (`solution: []`)"
+                )
+            if any(v in {"visual", "web_judge"} for v in st.verifiers) or any(
+                isinstance(spec, Mapping)
+                and str(spec.get("kind") or spec.get("type") or "").strip().lower()
+                in {"visual", "web_judge"}
+                for spec in st.verifier_specs
+            ):
+                problems.append(
+                    "surface_no_mutation_visual_forbidden: expects_no_mutation scenarios cannot "
+                    "use visual or web_judge verifiers; use deterministic state-unchanged db or "
+                    "file verifier specs plus a judged sub_goal"
+                )
+            if catalogue is not None:
+                has_judged_goal = any(
+                    (goal := catalogue.named(name)) is not None
+                    and bool((goal.judged or "").strip())
+                    for name in (scenario.sub_goals or ())
+                )
+                if not has_judged_goal:
+                    problems.append(
+                        "surface_no_mutation_judged_goal_required: expects_no_mutation scenarios "
+                        "must reference at least one judged sub_goal in the catalogue"
+                    )
+        else:
+            if not scenario.solution:
+                problems.append(
+                    "surface_solution_required: simulated browser/desktop scenarios must include a "
+                    "non-empty solution (world/site handler calls from tools.json or "
+                    "browser_*/desktop_* steps) so reference_rollout can prove the scenario"
+                )
         specs = [spec for spec in st.verifier_specs if isinstance(spec, Mapping)]
         if not specs:
-            problems.append(
-                "surface_verifier_specs_required: simulated browser/desktop scenarios must "
-                "declare at least one concrete entry in surface_task.verifier_specs "
-                "(e.g., row-level db with table/where/expected, or dom/file/download/url assertion)"
-            )
+            if is_desktop_only:
+                problems.append(
+                    "surface_verifier_specs_required: simulated desktop scenarios must "
+                    "declare at least one concrete entry in surface_task.verifier_specs "
+                    "(e.g., row-level db with table/where/expected, or desktop file assertion)"
+                )
+            else:
+                problems.append(
+                    "surface_verifier_specs_required: simulated browser/desktop scenarios must "
+                    "declare at least one concrete entry in surface_task.verifier_specs "
+                    "(e.g., row-level db with table/where/expected, or dom/file/download/url assertion)"
+                )
         else:
             goal_specs = [
                 spec
@@ -3645,25 +3850,72 @@ def _surface_scenario_problems(
                 != "guard"
             ]
             if not goal_specs:
-                problems.append(
-                    "surface_verifier_specs_required: surface_task.verifier_specs must include "
-                    "at least one non-guard goal verifier spec (db, dom, file, download, "
-                    "network, url, or visual)"
+                if is_desktop_only:
+                    problems.append(
+                        "surface_verifier_specs_required: surface_task.verifier_specs must include "
+                        "at least one non-guard goal verifier spec (db, file, or visual)"
+                    )
+                else:
+                    problems.append(
+                        "surface_verifier_specs_required: surface_task.verifier_specs must include "
+                        "at least one non-guard goal verifier spec (db, dom, file, download, "
+                        "network, url, or visual)"
+                    )
+            elif (
+                not expects_no_mutation
+                and st.document is None
+                and all(
+                    str(spec.get("kind") or spec.get("type") or "").strip().lower()
+                    in {"visual", "web_judge"}
+                    for spec in goal_specs
                 )
+            ):
+                if is_desktop_only:
+                    problems.append(
+                        "surface_visual_only_not_certifiable: simulated action scenarios cannot rely "
+                        "solely on visual/web_judge verifier specs; include at least one "
+                        "deterministic db or file verifier spec"
+                    )
+                else:
+                    problems.append(
+                        "surface_visual_only_not_certifiable: simulated action scenarios cannot rely "
+                        "solely on visual/web_judge verifier specs; include at least one deterministic "
+                        "db, dom, file, download, network, or url verifier spec"
+                    )
             world_tables: set[str] | None = None
+            has_valid_no_mutation_spec = False
             for spec in specs:
                 kind = str(spec.get("kind") or spec.get("type") or "").strip().lower()
                 spec_name = str(spec.get("name") or spec.get("table") or kind or "spec")
                 if kind == "db":
                     if world_tables is None:
                         world_tables = _world_schema_tables(world_root, contract)
-                    problems.extend(
-                        _db_verifier_spec_problems(
-                            spec,
-                            spec_name,
-                            world_tables=world_tables,
-                        )
+                    db_probs = _db_verifier_spec_problems(
+                        spec,
+                        spec_name,
+                        world_tables=world_tables,
                     )
+                    problems.extend(db_probs)
+                    if expects_no_mutation:
+                        has_where = isinstance(spec.get("where"), Mapping) and bool(
+                            spec.get("where")
+                        )
+                        has_expected = isinstance(
+                            spec.get("expected"), Mapping
+                        ) and bool(spec.get("expected"))
+                        if (
+                            spec.get("min_changes") == 0
+                            and spec.get("forbid_other_changes") is True
+                            and has_where
+                            and has_expected
+                        ):
+                            has_valid_no_mutation_spec = True
+                        else:
+                            problems.append(
+                                f"surface_no_mutation_db_spec_incomplete: expects_no_mutation db "
+                                f"verifier spec {spec_name!r} must set min_changes=0, "
+                                "forbid_other_changes=true, and non-empty where and expected"
+                            )
                 elif kind == "dom":
                     if not any(
                         str(spec.get(field) or "").strip()
@@ -3676,14 +3928,67 @@ def _surface_scenario_problems(
                 elif kind == "url":
                     problems.extend(_url_verifier_spec_problems(spec, spec_name))
                 elif kind == "file":
-                    if not any(
-                        str(spec.get(field) or "").strip()
-                        for field in ("path", "filename")
-                    ):
+                    spec_path = str(spec.get("path") or spec.get("filename") or "")
+                    if not spec_path.strip():
                         problems.append(
                             f"surface_verifier_spec_incomplete: file verifier spec {spec_name!r} "
                             "must declare non-empty `path` or `filename`"
                         )
+                    elif spec_path.startswith(_SURFACE_FILE_ROOT_PREFIXES):
+                        suggested = spec_path.split("/", 1)[1]
+                        problems.append(
+                            f"surface_file_verifier_invalid_prefix: file verifier spec {spec_name!r} "
+                            f"uses root-prefixed path {spec_path!r}; use the workspace-relative path "
+                            f"(e.g. {suggested!r}, not {spec_path!r})"
+                        )
+                    else:
+                        try:
+                            min_bytes = int(spec.get("min_bytes", 0))
+                        except (TypeError, ValueError):
+                            min_bytes = 0
+                        matches = _desktop_setup_file_matches(spec_path, written_sizes)
+                        if expects_no_mutation:
+                            if not matches:
+                                problems.append(
+                                    f"surface_no_mutation_file_spec_invalid: expects_no_mutation "
+                                    f"file verifier spec {spec_name!r} path {spec_path!r} must "
+                                    "match a desktop file written in setup_code via "
+                                    "world.write_file('desktop', ...)"
+                                )
+                            elif min_bytes < 1:
+                                problems.append(
+                                    f"surface_no_mutation_file_spec_invalid: expects_no_mutation "
+                                    f"file verifier spec {spec_name!r} must declare min_bytes >= 1 "
+                                    "so deletion or truncation fails verification"
+                                )
+                            else:
+                                has_valid_no_mutation_spec = True
+                        elif matches:
+                            if any(byte_len is None for _, byte_len in matches):
+                                problems.append(
+                                    f"surface_file_verifier_vacuous_at_setup: file verifier spec "
+                                    f"{spec_name!r} matches setup-written desktop file whose size "
+                                    "cannot be verified statically (dynamic/non-string content); "
+                                    "verify a newly created output file instead"
+                                )
+                            elif any(
+                                min_bytes <= byte_len
+                                for _, byte_len in matches
+                                if byte_len is not None
+                            ):
+                                max_staged = max(
+                                    byte_len
+                                    for _, byte_len in matches
+                                    if byte_len is not None
+                                )
+                                problems.append(
+                                    f"surface_file_verifier_vacuous_at_setup: file verifier spec "
+                                    f"{spec_name!r} matches setup-written desktop file with "
+                                    f"min_bytes={min_bytes} <= staged {max_staged} bytes; file "
+                                    "verifiers check path + min_bytes only, so verify a newly "
+                                    "created output file or set min_bytes strictly above the "
+                                    "staged file's byte length"
+                                )
                 elif kind == "download":
                     if not any(
                         str(spec.get(field) or "").strip()
@@ -3708,6 +4013,13 @@ def _surface_scenario_problems(
                             f"surface_verifier_spec_incomplete: visual verifier spec {spec_name!r} "
                             "must declare non-empty `rubric` or `criteria`"
                         )
+            if expects_no_mutation and not has_valid_no_mutation_spec:
+                problems.append(
+                    "surface_no_mutation_verifier_required: expects_no_mutation scenarios must "
+                    "declare at least one deterministic state-unchanged db (min_changes=0, "
+                    "forbid_other_changes=true, where, expected) or desktop file (matching a "
+                    "setup_code desktop file with min_bytes>=1) verifier spec"
+                )
 
     if st.input_files:
         written = _written_surface_files(scenario.setup_code)
@@ -3736,12 +4048,11 @@ def _surface_scenario_problems(
             if goal is None or not goal.check.strip():
                 continue
             if _check_reads_calls_param(goal.check):
-                problems.append(_surface_calls_check_error(goal.name))
+                problems.append(
+                    _surface_calls_check_error(goal.name, has_browser=has_browser)
+                )
 
     if has_cua_surface:
-        has_browser = "browser" in normalized_needs or bool(
-            declared_site_hosts | declared_live_hosts
-        )
         if "desktop" in normalized_needs:
             from .desktop_apps import browser_app_mentions, missing_app_mentions
 
@@ -3770,7 +4081,7 @@ def _surface_scenario_problems(
                     problems.append(
                         "surface_browser_unavailable: desktop-only contract has no browser "
                         "or declared site, so scenario cannot instruct the agent to use "
-                        f"{', '.join(browser_mentions)}. Use xterm, mousepad, or pcmanfm instead."
+                        f"{', '.join(browser_mentions)}. Use xterm, mousepad, pcmanfm, or inkscape instead."
                     )
         if unseeded := _unseeded_surface_files(scenario, catalogue=catalogue):
             problems.append(
@@ -4393,8 +4704,9 @@ def accept_scenario(
         )
     if proof is not None and proof.conflicts:
         unproved += f"\nPOSSIBLE RULE CONFLICT: {proof.why()}"
-    if proof is not None and proof.advisories:
-        unproved += f"\nPOSSIBLE RULE CONFLICT: {proof.advice()}"
+    if proof is not None and (advice := proof.advice()):
+        label = "POSSIBLE RULE CONFLICT" if proof.advisories else "NOTE"
+        unproved += f"\n{label}: {advice}"
     if proof is not None and proof.outcome == "no_change" and proof.proved:
         unproved += "\nA refusal case: nothing should change, and each negative control's forbidden change fails its checks."
     if proof is None:
@@ -4841,6 +5153,8 @@ def scenario_tools(
     kept[:] = unique
     used.update(one.scenario_key for one in kept)
     as_loaded = {one.scenario_key: one.model_dump(mode="json") for one in kept}
+    # A suite that held cases when the session opened: a plain Add (no asked_for) to it is dealt with no grid.
+    reopened = bool(kept)
 
     def asked_count() -> int:
         return int(target["count"] or 0) if can_grow else wanted
@@ -5281,26 +5595,35 @@ def scenario_tools(
             and not _service_tools(contract)
             and _check_reads_calls_param(sub_goal.check)
         ):
-            problems.append(_surface_calls_check_error(sub_goal.name))
+            problems.append(
+                _surface_calls_check_error(
+                    sub_goal.name,
+                    has_browser=_contract_has_browser_surface(contract),
+                )
+            )
         if problems:
             return _err("Not added:\n  - " + "\n  - ".join(problems))
         sub_goal, cleared = without_delivery_overlay(sub_goal)
-        catalogue.sub_goals = [
-            one for one in catalogue.sub_goals if one.name != sub_goal.name
-        ]
-        catalogue.sub_goals.append(sub_goal)
-        save_catalogue(catalogue, destination)
-        if sub_goal.covers_rules:
-            clear_covered_untestable_rules(world_root, sub_goal.covers_rules)
-            if destination != world_root:
-                clear_covered_untestable_rules(destination, sub_goal.covers_rules)
-        # Bring scenarios already on disk that name this sub-goal into step with it.
-        restated = refresh_check(destination, sub_goal)
+        # Serialize catalogue and check-file writes with scenario admission so a
+        # concurrent submit_scenario cannot overwrite checks/<name>.py with a stale check.
+        async with admitting:
+            catalogue.sub_goals = [
+                one for one in catalogue.sub_goals if one.name != sub_goal.name
+            ]
+            catalogue.sub_goals.append(sub_goal)
+            save_catalogue(catalogue, destination)
+            if sub_goal.covers_rules:
+                clear_covered_untestable_rules(world_root, sub_goal.covers_rules)
+                if destination != world_root:
+                    clear_covered_untestable_rules(destination, sub_goal.covers_rules)
+            # Bring scenarios already on disk that name this sub-goal into step with it.
+            restated = refresh_check(destination, sub_goal)
+            catalogue_snapshot = Catalogue(sub_goals=list(catalogue.sub_goals))
         # A rewritten check can break scenarios proved against the old one.
         broken = await run_blocking_with_progress(
             _no_longer_hold,
             destination,
-            catalogue,
+            catalogue_snapshot,
             restated,
             world_root,
             max_duration_seconds=suite_budget_seconds(len(restated)),
@@ -5798,11 +6121,15 @@ def scenario_tools(
             if one["open"] and len(one["owned"]) < sum(one["cells"].values())
         )
 
+    def dealt_by_count() -> bool:
+        """A reopened suite with no grid and no levels asked for: what is added is dealt by count, any cell."""
+        return reopened and not target.get("axes") and not target.get("asked")
+
     def needs_a_round() -> bool:
-        """Whether what is left to write is more than one writer's share, with a grid to deal and no round out."""
+        """Whether more than one writer's share is left, with a grid or a count to deal and no round out."""
         return (
             not target.get("variations")
-            and bool(target.get("axes"))
+            and (bool(target.get("axes")) or dealt_by_count())
             and not target.get("no_rounds")
             and cap() - len(kept) > max(cases_per_writer(), deal_above())
             and not _round_out()
@@ -5874,12 +6201,12 @@ def scenario_tools(
         if taken[cell] < dealt["cells"].get(cell, 0):
             return ""
         free = [
-            ", ".join(f"{axis}={level}" for axis, level in zip(dealt["axes"], one))
+            ", ".join(f"{axis}={level}" for axis, level in zip(dealt["axes"], one, strict=False))
             for one, n in sorted(dealt["cells"].items())
             if taken[one] < n
         ]
         return (
-            f"{', '.join(f'{axis}={level}' for axis, level in zip(dealt['axes'], cell))} is not a cell of deal "
+            f"{', '.join(f'{axis}={level}' for axis, level in zip(dealt['axes'], cell, strict=False))} is not a cell of deal "
             f"{deal} with room left. Place it on one that is: "
             + ("; ".join(free) or "none is left")
         )
@@ -5941,8 +6268,8 @@ def scenario_tools(
             f"{cap() - len(kept)} cases are left to write, more than {max(cases_per_writer(), deal_above())}, so "
             "this suite is written in deals: call suite_progress to deal the round, then brief one "
             "scenario_writer per deal in one message, each passing deal=<its name> on every "
-            "submit_scenario. To write the whole suite in this session instead, call suite_progress with "
-            "deal=false. A writer handed no deal reports this and stops."
+            "submit_scenario. Only a session with no scenario_writer to brief writes the suite itself, after "
+            "suite_progress with deal=false. A writer handed no deal reports this and stops."
             if held is None and not deal and needs_a_round()
             else ""
         )
@@ -5953,6 +6280,10 @@ def scenario_tools(
         )
         if strayed:
             return _refuse(strayed)
+        if cap_err := _no_mutation_cap_submit_error(
+            args, kept, held=held, target_count=cap()
+        ):
+            return _refuse(cap_err, gate="surface_no_mutation_cap_exceeded")
         variations = bool(target.get("variations"))
         keys_before = {one.scenario_key for one in kept}
         crowded_level = (
@@ -6358,9 +6689,10 @@ def scenario_tools(
         "their own, and the interface and interaction levels come from the kind file you were "
         "given. Declare all eight even where one has a single level, so two suites for one agent "
         "can be compared.\n\n"
-        "`variations` is only for writing targeted variations of existing failing cases (such as "
-        "Epoch variation runs) in a growable suite session. Pass `variations=true` on each `aim_for` "
-        "call in a variation batch to relax grid-cell uniqueness and suite-share bounds on a narrow "
+        "`variations` is for writing targeted variations of existing failing cases (such as "
+        "Epoch variation runs) or concrete imported-evidence cases whose coverage cell is already "
+        "occupied, in a growable suite session. Pass `variations=true` on each `aim_for` "
+        "call in that batch to relax grid-cell uniqueness and suite-share bounds on a narrow "
         "grid while duplicate caller names, duplicate scenario keys, and verbatim duplicate "
         "prompts or openings remain blocked. Leaving it false or omitted restores ordinary gates.",
         schema(
@@ -6368,8 +6700,9 @@ def scenario_tools(
                 "count": int,
                 "variations": {
                     "type": "boolean",
-                    "description": "True only when writing targeted variations of existing failing "
-                    "cases in a growable session. Must be passed on each aim_for call in the batch; "
+                    "description": "True when writing targeted variations of existing failing "
+                    "cases or concrete imported-evidence cases on an occupied cell in a growable "
+                    "session. Must be passed on each aim_for call in the batch; "
                     "false or omitted restores ordinary grid-cell uniqueness and suite-share bounds. "
                     "Duplicate caller names, duplicate scenario keys, and verbatim duplicate prompts "
                     "or openings remain blocked.",
@@ -6473,6 +6806,20 @@ def scenario_tools(
                 "variations is not taken: this session has a fixed target and cannot switch to "
                 "targeted variations mode."
             )
+        why = " ".join(str(args.get("cannot_widen") or "").split())
+        grid = {
+            str(axis).strip(): [str(one).strip() for one in levels if str(one).strip()]
+            for axis, levels in (args.get("axes") or {}).items()
+            if str(axis).strip() and isinstance(levels, list)
+        }
+        if why:
+            # Decided before anything changes: the reason stands only where the declared grid is short of the count.
+            holds = suite_capacity(_merged_grid(target.get("axes"), grid))
+            if want_variations or not holds or (count if can_grow else wanted) <= holds:
+                return _err(
+                    f"cannot_widen is not taken: no declared grid holds fewer cases than {count}. Nothing "
+                    "changed; call aim_for again without it."
+                )
         target["count"] = count
         said = f"aiming for {count}. {len(kept)} written so far"
         people = str(args.get("people") or "").strip().lower()
@@ -6534,11 +6881,6 @@ def scenario_tools(
         vocabulary = [
             str(one).strip() for one in (args.get("keywords") or []) if str(one).strip()
         ]
-        grid = {
-            str(axis).strip(): [str(one).strip() for one in levels if str(one).strip()]
-            for axis, levels in (args.get("axes") or {}).items()
-            if str(axis).strip() and isinstance(levels, list)
-        }
         if grid:
             if "none" in grid.get("overlay_intensity", []):
                 grid["overlay_intensity"] = list(dict.fromkeys(
@@ -6549,14 +6891,7 @@ def scenario_tools(
             wrong = _grid_off_the_framework({**(target.get("axes") or {}), **grid})
             if wrong:
                 return _err(wrong)
-            # Merged, never replaced: scenarios have already been counted against this grid.
-            merged = {
-                axis: list(levels)
-                for axis, levels in (target.get("axes") or {}).items()
-            }
-            for axis, levels in grid.items():
-                seen = merged.setdefault(axis, [])
-                seen.extend(level for level in levels if level not in seen)
+            merged = _merged_grid(target.get("axes"), grid)
             target["axes"] = merged
             grid = merged
             said += (
@@ -6715,7 +7050,6 @@ def scenario_tools(
                 "bounds apply"
             )
         supports = suite_capacity(target.get("axes"))
-        why = " ".join(str(args.get("cannot_widen") or "").split())
         thin = not variations and bool(supports) and asked_count() > supports
         holds = (
             f"the plan's {_cells_in(target.get('axes'))} cells hold about {cases_per_cell()} distinct cases each, "
@@ -6855,7 +7189,8 @@ def scenario_tools(
             f"({deal_above()}) and no round is out, this deals the next round, and a new case submitted without a deal "
             "is refused until one is dealt; below it one session may write the suite, or deal a round with `deal`. "
             "Then brief one scenario_writer per deal in one message, each passing deal=<its name> on every "
-            "submit_scenario. `deal: false` writes the suite without rounds from then on: no "
+            "submit_scenario. `deal: false`, only where plan-suite says so (no scenario_writer to brief, or your "
+            "instructions say not to deal), writes the suite without rounds from then on: no "
             "round is dealt and no case is refused for lacking one, until `deal: true` deals again."
         ),
         schema({"names": bool, "deal": bool, "end_round": bool, "writers": int, "for_writers": str}, []),
@@ -6914,20 +7249,21 @@ def scenario_tools(
         if bool(args.get("end_round")) or dealing:
             for one in deals.values():
                 one["open"] = False
+        grid = target.get("axes") or {}
         if dealing:
-            if not target.get("axes"):
+            if not grid and not dealt_by_count():
                 return _err(
                     "Declare the grid with aim_for first: a deal is cells of it."
                 )
             for one in deals.values():
                 one["open"] = False
-            axes = list(_dealt_axes(target["axes"]))
+            axes = list(_dealt_axes(grid))
             left = cap() - len(kept)
             # The builder's number of writers, held only to the ceiling, shares out everything left; with none
             # named, each writer takes the default share.
             at_once = min(chosen, MOST_WORKERS_AT_ONCE) if chosen else MOST_WORKERS_AT_ONCE
             shares = deal_cells(
-                target["axes"],
+                grid,
                 kept,
                 left,
                 writers_at_once=at_once,
@@ -6944,7 +7280,7 @@ def scenario_tools(
                 name = f"d{len(deals) + 1}"
                 deals[name] = {"axes": axes, "cells": share, "owned": {}, "open": True}
                 briefs.append(deal_brief(name, share, axes))
-            summary = suite_summary(kept, target["axes"], fixed_caller=_fixed_authenticated_caller(contract))
+            summary = suite_summary(kept, grid, fixed_caller=_fixed_authenticated_caller(contract))
             where = write_round_file(destination, str(target.get("for_writers") or ""), summary, briefs)
             return _ok(
                 "\n".join(lines)
@@ -6965,7 +7301,7 @@ def scenario_tools(
             for name in out:
                 share = deals[name]["cells"] - Counter(deals[name]["owned"].values())
                 left.append(deal_brief(name, share, deals[name]["axes"]))
-            summary = suite_summary(kept, target["axes"], fixed_caller=_fixed_authenticated_caller(contract))
+            summary = suite_summary(kept, grid, fixed_caller=_fixed_authenticated_caller(contract))
             where = write_round_file(destination, str(target.get("for_writers") or ""), summary, left)
             lines.append(
                 f"\nA round is out and {len(out)} of its deals still have cases to write, a deal whose writer "
@@ -7230,7 +7566,8 @@ def scenario_tools(
             if as_loaded.get(one.scenario_key) != one.model_dump(mode="json")
         ]
         settled, invented = tidy_keywords(written, vocabulary_from(design), among=kept)
-        path = write_scenarios(kept, destination, catalogue)
+        async with admitting:
+            path = write_scenarios(kept, destination, catalogue)
         noted.extend(scenarios_left_as_saved(kept, destination).values())
         # Reported, never removed: a save can come partway through a build, and the catalogue is
         # shared with the other tools of the session, so a later scenario may still name these.
@@ -7257,6 +7594,40 @@ def scenario_tools(
                 noted = noted + remark()
             except Exception as unreadable:  # noqa: BLE001 - advisory only, never fatal
                 logger.warning("suite remark skipped: %s", unreadable)
+        no_mutation_cap_issues: list[str] = []
+        try:
+            cap_advisory = _no_mutation_cap_advisory(kept)
+        except Exception as unreadable:  # noqa: BLE001 - never fatal
+            logger.warning("suite remark skipped: %s", unreadable)
+            cap_advisory = []
+        if cap_advisory:
+            from .scenario import max_no_mutation_scenarios
+
+            effective_count = (
+                min(count, int(target["supports"]))
+                if target.get("supports")
+                else count
+            )
+            cua_kept = [
+                s for s in kept if getattr(s, "surface_task", None) is not None
+            ]
+            no_mut_kept = sum(
+                1
+                for s in cua_kept
+                if bool(getattr(s.surface_task, "expects_no_mutation", False))
+            )
+            if (
+                effective_count <= 0
+                or len(kept) >= effective_count
+                or no_mut_kept
+                > max_no_mutation_scenarios(max(len(cua_kept), effective_count))
+            ):
+                # Enforce via the existing checkpoint-refusal flow: writes the suite checkpoint
+                # first, refuses initial over-cap saves so the writer fixes the split, and never
+                # leaves zero scenarios on disk if turns run out.
+                no_mutation_cap_issues = cap_advisory
+            else:
+                noted = noted + cap_advisory
         suite_diversity = (
             suite_diversity_problems(kept)
             + keyword_problems(kept)
@@ -7265,9 +7636,16 @@ def scenario_tools(
         )
         if target.get("variations"):
             noted.extend(suite_diversity)
-            diversity = controls_off_their_case(written, kept, world_root)
+            diversity = (
+                controls_off_their_case(written, kept, world_root)
+                + no_mutation_cap_issues
+            )
         else:
-            diversity = controls_off_their_case(written, kept, world_root) + suite_diversity
+            diversity = (
+                controls_off_their_case(written, kept, world_root)
+                + suite_diversity
+                + no_mutation_cap_issues
+            )
         if settled:
             noted.append(
                 f"{settled} scenarios had a keyword rewritten: one spelling per word across the "
@@ -8779,7 +9157,11 @@ def surface_world_context(contract: AgentContract | None, world_root: Path) -> s
             "DESKTOP SANDBOX APPS (ONLY these applications are installed in this desktop "
             "sandbox — never instruct the agent to open any other app):"
         ]
-        for app in installed_apps(has_browser_site=has_browser_site):
+        desktop_app_name = str(getattr(surface, "app", "") or "")
+        for app in installed_apps(
+            has_browser_site=has_browser_site,
+            app=desktop_app_name or "inkscape",
+        ):
             app_lines.append(f"  - {app.label} (`{app.binary}`): {app.how}")
         app_lines.append(
             "  NOT INSTALLED: Firefox, Google Chrome, office suites, email clients, IDEs. "

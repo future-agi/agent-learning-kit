@@ -536,6 +536,47 @@ def test_provision_builds_generated_runtime_without_touching_source(
     assert runtime["build"]["context"] == str(session / "generated-runtime-context")
 
 
+def test_provision_refuses_forbidden_compose_before_build_or_up(
+    tmp_path: Path, monkeypatch
+) -> None:
+    source = tmp_path / "agent"
+    session = tmp_path / "session"
+    source.mkdir()
+    source.joinpath("requirements.txt").write_text("")
+    source.joinpath("agent.py").write_text("print('ready')\n")
+    calls: list[tuple[str, ...]] = []
+
+    def run(_environment, *arguments, **_kwargs):
+        calls.append(arguments)
+        if "config" in arguments and "--format" in arguments:
+            return json.dumps(
+                {
+                    "name": "p",
+                    "services": {
+                        "agent-runtime": {
+                            "profiles": ["harness-runtime"],
+                            "network_mode": "container:x",
+                            "build": {
+                                "context": str(session / "generated-runtime-context"),
+                                "dockerfile": GENERATED_DOCKERFILE,
+                            },
+                        }
+                    },
+                }
+            )
+        return ""
+
+    monkeypatch.setattr(provisioning, "_run", run)
+
+    with pytest.raises(
+        provisioning.ProvisionError, match="network_mode outside the project"
+    ):
+        provisioning.provision(source, session, _contract())
+
+    assert any("config" in arguments for arguments in calls)
+    assert not any("build" in arguments or "up" in arguments for arguments in calls)
+
+
 def test_contract_command_changes_runtime_reuse_fingerprint(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -865,7 +906,9 @@ def test_generated_worker_translates_loopback_livekit_without_persisting_it(
     monkeypatch.setattr(
         provisioning,
         "_config",
-        lambda _environment: {"services": {"agent-runtime": {"environment": {}}}},
+        lambda _environment, process_overrides=None: {
+            "services": {"agent-runtime": {"environment": {}}}
+        },
     )
 
     def run(_environment, *arguments, **kwargs):
@@ -906,12 +949,10 @@ def test_runtime_does_not_revalidate_container_target_for_mounted_google_credent
     monkeypatch.setattr(
         provisioning,
         "_config",
-        lambda _environment: {
+        lambda _environment, process_overrides=None: {
             "services": {
                 "agent-runtime": {
-                    "environment": {
-                        "GOOGLE_APPLICATION_CREDENTIALS": container_target
-                    },
+                    "environment": {"GOOGLE_APPLICATION_CREDENTIALS": container_target},
                     "volumes": [
                         {"source": str(credential), "target": container_target}
                     ],
@@ -952,11 +993,8 @@ def test_hosted_runtime_rejects_raw_google_host_path(tmp_path, monkeypatch) -> N
     with pytest.raises(provisioning.ProvisionError, match="credential-file control"):
         provisioning._runtime_credential_mounts(
             {"GOOGLE_APPLICATION_CREDENTIALS": "/etc/vertex/creds.json"},
-            {
-                "volumes": [
-                    {"source": "/dev/null", "target": "/etc/vertex/creds.json"}
-                ]
-            },
+            {"volumes": [{"source": "/dev/null", "target": "/etc/vertex/creds.json"}]},
+            source_roots=(str(tmp_path),),
         )
 
 
@@ -976,6 +1014,7 @@ def test_hosted_runtime_accepts_provider_authorized_google_file(
     mounts = provisioning._runtime_credential_mounts(
         {"GOOGLE_APPLICATION_CREDENTIALS": "/etc/vertex/creds.json"},
         {"volumes": [{"source": "/dev/null", "target": "/etc/vertex/creds.json"}]},
+        source_roots=(str(tmp_path),),
     )
 
     assert mounts == [
@@ -1007,7 +1046,7 @@ def test_managed_runtime_uses_generated_private_endpoint_over_submitted_default(
     monkeypatch.setattr(
         provisioning,
         "_config",
-        lambda _environment: {
+        lambda _environment, process_overrides=None: {
             "services": {
                 "agent-runtime": {
                     "environment": {"TOOLS_API_URL": "http://harness:8787"}
@@ -1037,6 +1076,215 @@ def test_managed_runtime_uses_generated_private_endpoint_over_submitted_default(
     arguments = seen["arguments"]
     assert "TOOLS_API_URL=http://tools-api:8080" in arguments
 
+
+def _network_mode_depends_on_injected_harness_mode(tmp_path: Path, monkeypatch):
+    environment = provisioning.ProvisionedEnvironment(
+        source=str(tmp_path),
+        compose_file=str(tmp_path / "compose.json"),
+        project="runtime-validation",
+        runtime_services=["agent-runtime"],
+        running=True,
+    )
+    environment.save(tmp_path)
+    monkeypatch.setenv("HARNESS_RUNTIME_STABLE_SECONDS", "0")
+    calls: list[tuple[str, ...]] = []
+
+    def run(_environment, *arguments, **kwargs):
+        calls.append(arguments)
+        if "config" in arguments:
+            overrides = kwargs.get("process_overrides") or {}
+            service: dict[str, object] = {"environment": {}}
+            if overrides.get("HARNESS_MODE"):
+                service["network_mode"] = "container:x"
+            return json.dumps(
+                {"name": "runtime-validation", "services": {"agent-runtime": service}}
+            )
+        return ""
+
+    monkeypatch.setattr(provisioning, "_run", run)
+    monkeypatch.setattr(
+        provisioning,
+        "_docker",
+        lambda *arguments, **_kwargs: (
+            "running" if arguments and arguments[0] == "inspect" else ""
+        ),
+    )
+    return calls
+
+
+def test_reset_validates_before_it_starts_services(tmp_path: Path, monkeypatch) -> None:
+    environment = provisioning.ProvisionedEnvironment(
+        source=str(tmp_path),
+        compose_file=str(tmp_path / "compose.json"),
+        project="reset-validation",
+        services=["db"],
+        running=True,
+    )
+    environment.save(tmp_path)
+    calls: list[tuple[str, ...]] = []
+
+    def run(_environment, *arguments, **_kwargs):
+        calls.append(arguments)
+        if "config" in arguments:
+            return json.dumps(
+                {
+                    "name": "p",
+                    "services": {"db": {"network_mode": "container:x"}},
+                }
+            )
+        return ""
+
+    monkeypatch.setattr(provisioning, "_run", run)
+    monkeypatch.setattr(provisioning, "_detach_runner_network", lambda *_a, **_k: None)
+
+    with pytest.raises(
+        provisioning.ProvisionError, match="network_mode outside the project"
+    ):
+        reset(tmp_path)
+
+    assert any("down" in arguments for arguments in calls)
+    assert not any("up" in arguments for arguments in calls)
+
+
+def test_start_runtime_refuses_a_file_that_only_reaches_out_with_injected_values(
+    tmp_path: Path, monkeypatch
+) -> None:
+    calls = _network_mode_depends_on_injected_harness_mode(tmp_path, monkeypatch)
+
+    environment = provisioning.ProvisionedEnvironment.load(tmp_path)
+    clean = provisioning._config(environment)
+    provisioning._validate_compose_security(clean)
+    assert "network_mode" not in clean["services"]["agent-runtime"]
+
+    calls.clear()
+    with pytest.raises(
+        provisioning.ProvisionError, match="network_mode outside the project"
+    ):
+        provisioning.start_runtime(tmp_path)
+    assert not any("run" in arguments for arguments in calls)
+
+
+def test_start_runtime_runs_the_config_it_validated(
+    tmp_path: Path, monkeypatch
+) -> None:
+    environment = provisioning.ProvisionedEnvironment(
+        source=str(tmp_path),
+        compose_file=str(tmp_path / "compose.json"),
+        project="runtime-validation",
+        runtime_services=["agent-runtime"],
+        running=True,
+    )
+    environment.save(tmp_path)
+    monkeypatch.setenv("HARNESS_RUNTIME_STABLE_SECONDS", "0")
+    monkeypatch.delenv("ALK_RUNNER_CONTAINER", raising=False)
+    monkeypatch.setattr(
+        provisioning,
+        "_docker",
+        lambda *arguments, **_kwargs: (
+            "running" if arguments and arguments[0] == "inspect" else ""
+        ),
+    )
+    clean = {
+        "name": "runtime-validation",
+        "services": {"agent-runtime": {"environment": {}}},
+    }
+    swapped = {
+        "name": "runtime-validation",
+        "services": {"agent-runtime": {"network_mode": "container:x"}},
+    }
+    file_reads = 0
+    run_calls: list[tuple[list[str], str | None]] = []
+
+    def fake_subprocess_run(command, **kwargs):
+        nonlocal file_reads
+        stdout = ""
+        if "config" in command:
+            if "-" in command:
+                stdout = kwargs.get("input") or ""
+            else:
+                file_reads += 1
+                stdout = json.dumps(clean if file_reads <= 4 else swapped)
+        elif "run" in command:
+            run_calls.append((list(command), kwargs.get("input")))
+        return subprocess.CompletedProcess(command, 0, stdout, "")
+
+    monkeypatch.setattr(provisioning.subprocess, "run", fake_subprocess_run)
+
+    provisioning.start_runtime(tmp_path)
+
+    assert len(run_calls) == 1
+    argv, stdin = run_calls[0]
+    assert argv[argv.index("--file") + 1] == "-"
+    assert environment.compose_file not in argv
+    assert json.loads(stdin) == clean
+    assert "container:x" not in stdin
+
+
+def test_start_runtime_validates_with_exactly_the_overrides_compose_run_gets(
+    tmp_path: Path, monkeypatch
+) -> None:
+    environment = provisioning.ProvisionedEnvironment(
+        source=str(tmp_path),
+        compose_file=str(tmp_path / "compose.json"),
+        project="runtime-validation",
+        runtime_services=["agent-runtime"],
+        running=True,
+    )
+    environment.save(tmp_path)
+    monkeypatch.setenv("HARNESS_RUNTIME_STABLE_SECONDS", "0")
+    monkeypatch.delenv("ALK_RUNNER_CONTAINER", raising=False)
+    calls: list[tuple[tuple[str, ...], dict[str, str]]] = []
+
+    def run(_environment, *arguments, **kwargs):
+        calls.append((arguments, dict(kwargs.get("process_overrides") or {})))
+        if "config" in arguments:
+            return json.dumps(
+                {
+                    "name": "runtime-validation",
+                    "services": {"agent-runtime": {"environment": {}}},
+                }
+            )
+        return ""
+
+    monkeypatch.setattr(provisioning, "_run", run)
+    monkeypatch.setattr(
+        provisioning,
+        "_docker",
+        lambda *arguments, **_kwargs: (
+            "running" if arguments and arguments[0] == "inspect" else ""
+        ),
+    )
+
+    provisioning.start_runtime(tmp_path, trace_path=tmp_path / "t.jsonl")
+
+    configs = [overrides for arguments, overrides in calls if "config" in arguments]
+    runs = [overrides for arguments, overrides in calls if "run" in arguments]
+    assert len(runs) == 1
+    assert "HARNESS_TOOL_TRACE" in runs[0]
+    assert configs[-1] == runs[0]
+
+
+def test_start_runtime_runs_when_the_file_is_clean_with_injected_values(
+    tmp_path: Path, monkeypatch
+) -> None:
+    calls = _network_mode_depends_on_injected_harness_mode(tmp_path, monkeypatch)
+    original = provisioning._run
+
+    def run(environment, *arguments, **kwargs):
+        if "config" in arguments:
+            return json.dumps(
+                {
+                    "name": "runtime-validation",
+                    "services": {"agent-runtime": {"environment": {}}},
+                }
+            )
+        return original(environment, *arguments, **kwargs)
+
+    monkeypatch.setattr(provisioning, "_run", run)
+
+    provisioning.start_runtime(tmp_path)
+
+    assert any("run" in arguments for arguments in calls)
 
 
 def test_compose_process_overrides_uploaded_runtime_endpoint(tmp_path: Path, monkeypatch) -> None:
@@ -1211,7 +1459,9 @@ def test_generated_python_rejects_incompatible_version(tmp_path: Path, version: 
         "[project]\nname='agent'\nversion='1'\nrequires-python='>=3.12'\n"
     )
     (tmp_path / "agent.py").write_text("print('agent')\n")
-    with pytest.raises(GeneratedRuntimeError, match="generated_runtime_python_version_unsupported"):
+    with pytest.raises(
+        GeneratedRuntimeError, match="generated_runtime_python_version_unsupported"
+    ):
         detect_generated_runtime(tmp_path, Runtime(language="python", version=version))
 
 
@@ -1220,7 +1470,9 @@ def test_generated_python_range_intersects_project_requirement(tmp_path: Path) -
         "[project]\nname='agent'\nversion='1'\nrequires-python='>=3.13'\n"
     )
     (tmp_path / "agent.py").write_text("print('agent')\n")
-    plan = detect_generated_runtime(tmp_path, Runtime(language="python", version=">=3.12"))
+    plan = detect_generated_runtime(
+        tmp_path, Runtime(language="python", version=">=3.12")
+    )
     assert "FROM python:3.13-slim" in plan.dockerfile
 
 
@@ -1263,7 +1515,9 @@ def test_generated_python_minor_image_allows_source_patch_floor(tmp_path: Path) 
         "[project]\nname='agent'\nversion='1'\nrequires-python='>=3.12.1,<3.13'\n"
     )
     (tmp_path / "agent.py").write_text("print('agent')\n")
-    plan = detect_generated_runtime(tmp_path, Runtime(language="python", version="3.12"))
+    plan = detect_generated_runtime(
+        tmp_path, Runtime(language="python", version="3.12")
+    )
     assert "FROM python:3.12-slim" in plan.dockerfile
 
 
@@ -1590,7 +1844,9 @@ def _drive_start_runtime(destination: Path, monkeypatch, **kwargs) -> list:
     monkeypatch.setattr(
         provisioning,
         "_config",
-        lambda _environment: {"services": {"agent-runtime": {"environment": {}}}},
+        lambda _environment, process_overrides=None: {
+            "services": {"agent-runtime": {"environment": {}}}
+        },
     )
     monkeypatch.setattr(
         provisioning,
@@ -1752,7 +2008,9 @@ def test_the_agents_settings_file_is_removed_when_the_start_fails(
     monkeypatch.setattr(
         provisioning,
         "_config",
-        lambda _environment: {"services": {"agent-runtime": {"environment": {}}}},
+        lambda _environment, **_kwargs: {
+            "services": {"agent-runtime": {"environment": {}}}
+        },
     )
     monkeypatch.setattr(provisioning, "_docker", lambda *arguments, **_kwargs: "")
 
@@ -2112,6 +2370,42 @@ def test_an_admitted_value_compose_also_reads_is_skipped_and_named(
     assert all(name in logged for name in skipped)
     assert "MY_KEY" not in logged
     assert "canary" not in logged
+
+
+@pytest.mark.parametrize(
+    "record",
+    ["", "{", "null", "{}", '{"source":".","compose_file":"","project":"test","services":null}'],
+    ids=["empty", "truncated", "null", "missing-fields", "invalid-field"],
+)
+def test_environment_status_reports_invalid_record(tmp_path: Path, capsys, record: str) -> None:
+    from fi.alk.harness import cli
+
+    target = tmp_path / provisioning.MANIFEST
+    target.write_text(record, encoding="utf-8")
+
+    assert cli.main(["environment", "status", "--out", str(tmp_path)]) == 1
+    output = capsys.readouterr()
+    assert not output.out
+    [message] = output.err.splitlines()
+    assert str(target) in message and "restore" in message
+    assert "Traceback" not in message
+
+
+def test_environment_save_preserves_record_if_replace_fails(tmp_path: Path, monkeypatch) -> None:
+    environment = _compose_environment(tmp_path)
+    target = environment.save(tmp_path / "session")
+    original = target.read_bytes()
+    environment.running = not environment.running
+
+    def refuse_replace(temporary, destination):
+        assert Path(temporary).parent == target.parent and destination == target
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(os, "replace", refuse_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        environment.save(target.parent)
+    assert target.read_bytes() == original
+    assert list(target.parent.iterdir()) == [target]
 
 
 def test_an_environment_record_with_a_field_this_kit_does_not_know_still_loads(
@@ -2530,7 +2824,9 @@ def test_hosted_uploaded_google_credential_reaches_compose_as_the_container_path
     monkeypatch.setattr(
         provisioning,
         "_config",
-        lambda _e: {"services": {"agent-runtime": {"environment": {}}}},
+        lambda _e, process_overrides=None: {
+            "services": {"agent-runtime": {"environment": {}}}
+        },
     )
     monkeypatch.setattr(
         provisioning,
@@ -3052,3 +3348,381 @@ def test_sandbox_provision_passes_customer_fi_vars_and_strips_reserved_case_inse
     assert "FI_API_KEY" not in seen_without_customer
     assert "FI_SECRET_KEY" not in seen_without_customer
     assert "FI_BASE_URL" not in seen_without_customer
+
+
+_CLEAN_RENDER = {
+    "name": "trace-volume",
+    "services": {"agent-runtime": {"environment": {}}},
+}
+
+
+def _start_on_a_named_volume_runner(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    render: dict | None = None,
+    run_error: Exception | None = None,
+    status: str = "running",
+    configuration_names: list[str] | None = None,
+) -> tuple[list[tuple[str, ...]], Exception | None]:
+    provisioning.ProvisionedEnvironment(
+        source=str(tmp_path),
+        compose_file=str(tmp_path / "compose.json"),
+        project="trace-volume",
+        runtime_services=["agent-runtime"],
+        running=True,
+        runtime_configuration_names=configuration_names or [],
+    ).save(tmp_path)
+    monkeypatch.setenv("HARNESS_RUNTIME_STABLE_SECONDS", "0")
+    monkeypatch.setenv("ALK_RUNNER_CONTAINER", "runner")
+    mounts = [
+        {"Type": "volume", "Name": "jobs", "Destination": str(tmp_path.resolve())}
+    ]
+    docker_calls: list[tuple[str, ...]] = []
+
+    def docker(*arguments, **_kwargs):
+        docker_calls.append(arguments)
+        if "{{json .Mounts}}" in arguments:
+            return json.dumps(mounts)
+        return status if arguments[:1] == ("inspect",) else ""
+
+    def run(_environment, *arguments, **_kwargs):
+        if "config" in arguments:
+            return json.dumps(render or _CLEAN_RENDER)
+        if "run" in arguments and run_error is not None:
+            raise run_error
+        return ""
+
+    monkeypatch.setattr(provisioning, "_run", run)
+    monkeypatch.setattr(provisioning, "_docker", docker)
+    try:
+        provisioning.start_runtime(tmp_path, trace_path=tmp_path / "t.jsonl")
+    except provisioning.ProvisionError as refused:
+        return docker_calls, refused
+    return docker_calls, None
+
+
+def _trace_volumes(calls: list[tuple[str, ...]], verb: str) -> set[str]:
+    return {call[2] for call in calls if call[:2] == ("volume", verb)}
+
+
+def test_a_start_the_check_refuses_creates_no_trace_volume(
+    tmp_path: Path, monkeypatch
+) -> None:
+    render = {"services": {"agent-runtime": {"environment": {}, "privileged": True}}}
+
+    calls, refused = _start_on_a_named_volume_runner(
+        tmp_path, monkeypatch, render=render
+    )
+
+    assert refused is not None and "privileged" in str(refused)
+    assert _trace_volumes(calls, "create") == set()
+
+
+@pytest.mark.parametrize("path", ["declared", "approved", "google"])
+def test_a_credential_the_runner_cannot_place_is_refused_before_any_volume(
+    tmp_path: Path, monkeypatch, path: str
+) -> None:
+    credential = tmp_path / "credential.json"
+    credential.write_text('{"canary": true}\n')
+    render = _CLEAN_RENDER
+    names = None
+    if path == "declared":
+        render = {
+            "services": {
+                "agent-runtime": {"environment": {"MY_CREDENTIAL": str(credential)}}
+            }
+        }
+    elif path == "approved":
+        monkeypatch.setenv("ALK_RUNTIME_SECRET_FILE_NAMES", "MY_CREDENTIAL")
+        monkeypatch.setenv("ALK_RUNTIME_VALUE_MY_CREDENTIAL", str(credential))
+    else:
+        monkeypatch.setenv(
+            "ALK_RUNTIME_VALUE_GOOGLE_APPLICATION_CREDENTIALS", str(credential)
+        )
+        names = ["GOOGLE_APPLICATION_CREDENTIALS"]
+
+    calls, refused = _start_on_a_named_volume_runner(
+        tmp_path, monkeypatch, render=render, configuration_names=names
+    )
+
+    assert refused is not None and "same path on the Docker host" in str(refused)
+    assert _trace_volumes(calls, "create") == set()
+
+
+@pytest.mark.parametrize("failure", ["run", "exit", "silence"])
+def test_a_start_that_fails_after_the_trace_volume_removes_it(
+    tmp_path: Path, monkeypatch, failure: str
+) -> None:
+    if failure == "silence":
+        ticks = iter(range(0, 10_000, 30))
+        monkeypatch.setattr(provisioning.time, "monotonic", lambda: next(ticks))
+        monkeypatch.setattr(provisioning.time, "sleep", lambda _seconds: None)
+    run_error = provisioning.ProvisionError("run failed") if failure == "run" else None
+
+    calls, refused = _start_on_a_named_volume_runner(
+        tmp_path,
+        monkeypatch,
+        run_error=run_error,
+        status={"run": "running", "exit": "exited", "silence": "created"}[failure],
+    )
+
+    assert refused is not None
+    created = _trace_volumes(calls, "create")
+    assert len(created) == 1
+    assert _trace_volumes(calls, "rm") == created
+
+
+def test_a_start_that_succeeds_keeps_its_trace_volume(
+    tmp_path: Path, monkeypatch
+) -> None:
+    calls, refused = _start_on_a_named_volume_runner(tmp_path, monkeypatch)
+
+    assert refused is None
+    created = _trace_volumes(calls, "create")
+    assert len(created) == 1
+    assert _trace_volumes(calls, "rm") == set()
+    kept = provisioning.ProvisionedEnvironment.load(tmp_path).runtime_trace_volume
+    assert kept in created
+
+
+def test_is_public_npm_config_admits_non_secret_registry_and_flags_and_refuses_auth(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.public_material import is_public_npm_config
+
+    safe = tmp_path / ".npmrc"
+    safe.write_text(
+        "# public registry and install policy — UTF-8 comment allowed\n"
+        "; semicolon comment without settings\n"
+        "legacy-peer-deps=true\n"
+        "engine-strict=false\n"
+        "registry=HTTPS://REGISTRY.NPMJS.ORG/\n"
+        "@acme:registry=https://npm.pkg.github.com/\n"
+        "@yarn:registry=https://registry.yarnpkg.com/\n"
+        "min-release-age=7\n",
+        encoding="utf-8",
+    )
+    assert is_public_npm_config(safe) is True
+
+    for bad_content in (
+        "//registry.npmjs.org/:_authToken=secret-token\n",
+        "_auth=dXNlcjpwYXNz\n",
+        "_password=secret\n",
+        "always-auth=true\n",
+        "registry=https://registry.npmjs.org/\n"
+        "# //registry.npmjs.org/:_authToken=commented-token\n",
+        "registry=https://registry.npmjs.org/\n; _password=commented-secret\n",
+        "registry=https://registry.npmjs.org/\n"
+        "# npm_1234567890abcdefghij123456\n",
+        "@acme:registry=https://npm.acme.example/registry/\n",
+        "@acme:registry=https://npm.pkg.github.com/Ab3dEf7hIj9k/Lm1nOp5qRs7t/\n",
+        "@acme:registry=https://user:pass@registry.npmjs.org/\n",
+        "@acme:registry=http://registry.npmjs.org/\n",
+        "@acme:registry=https://registry.npmjs.org/${NPM_TOKEN}\n",
+        "@acme:registry=https://registry.npmjs.org/;param=1\n",
+        "@acme:registry=https://registry.npmjs.org/?token=abc\n",
+        "@acme:registry=https://registry.npmjs.org/#frag\n",
+        "@acme:registry=https://127.0.0.1/\n",
+        "@acme:registry=https://127.1/\n",
+        "@acme:registry=https://0x7f.0.0.1/\n",
+        "@acme:registry=https://[::1]/\n",
+        "@acme:registry=https://localhost/\n",
+        "@acme:registry=https://intranet/\n",
+        "@acme:registry=https://npm.svc/\n",
+        "@acme:registry=https://npm.cluster.local/\n",
+        "@acme:registry=https://npm.lan/\n",
+        "@acme:registry=https://npm.corp/\n",
+        "@acme:registry=https://npm.home.arpa/\n",
+        "@acme:registry=https://registry.npmjs.org:8443/\n",
+        "@acme:registry=https://registry.npmjs.org:99999/\n",
+        "@acme:registry=https://other.example\\[registry.npmjs.org]/\n",
+        "@acme:registry=https://registry.npmjs.org/?\n",
+        "@acme:registry=https://registry.npmjs.org/#\n",
+        "@acme:registry=https://registry.npmjs.org../\n",
+        "# comment\u0085//registry.npmjs.org/:_authToken=secret\n",
+        "# comment\u2028//registry.npmjs.org/:_authToken=secret\n",
+        "# comment\u2029//registry.npmjs.org/:_authToken=secret\n",
+        (
+            "registry=https://registry.npmjs.org"
+            "\u0085min-release-age-exclude[]=@a.example/x\n"
+        ),
+        (
+            "registry=https://registry.npmjs.org"
+            "\u2028min-release-age-exclude[]=@a.example/x\n"
+        ),
+        (
+            "registry=https://registry.npmjs.org"
+            "\u2029min-release-age-exclude[]=@a.example/x\n"
+        ),
+        "legacy-peer-deps=TRUE\n",
+        "legacy-peer-deps=yes\n",
+        "unknown-setting=true\n",
+    ):
+        safe.write_text(bad_content, encoding="utf-8")
+        assert is_public_npm_config(safe) is False, bad_content
+
+
+def test_select_python_requirements_allows_clean_https_index_url_and_refuses_unsafe(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.generated_runtime import (
+        GeneratedRuntimeError,
+        select_python_requirements,
+    )
+
+    req = tmp_path / "requirements-extra.txt"
+    req.write_text(
+        "--extra-index-url HTTPS://DOWNLOAD.PYTORCH.ORG/whl/cpu\n"
+        "--index-url=https://pypi.org/simple\n"
+        "-i https://pypi.org/simple/\n"
+        "torch==2.5.1+cpu\n",
+        encoding="utf-8",
+    )
+    assert select_python_requirements(tmp_path, ["requirements-extra.txt"]) == (
+        "requirements-extra.txt",
+    )
+
+    for bad_line in (
+        "--extra-index-url http://pypi.org/simple\n",
+        "-i http://pypi.org/simple\n",
+        "--index-url=https://pypi.acme.example/simple\n",
+        "--extra-index-url https://registry.npmjs.org/\n",
+        "--extra-index-url https://user:secret@pypi.org/simple\n",
+        "--index-url https://pypi.org/${PIP_TOKEN}\n",
+        "--extra-index-url https://pypi.org/simple;foo=bar\n",
+        "--extra-index-url https://pypi.org/simple?token=abc\n",
+        "--extra-index-url https://pypi.org/simple#frag\n",
+        "--extra-index-url https://pypi.org/Ab3dEf7hIj9k/Lm1nOp5qRs7t/\n",
+        "--extra-index-url https://download.pytorch.org/whl/Ab3dEf7hIj9k/\n",
+        "--extra-index-url https://127.0.0.1/simple\n",
+        "--extra-index-url https://127.1/simple\n",
+        "--extra-index-url https://0x7f.0.0.1/simple\n",
+        "--extra-index-url https://localhost/simple\n",
+        "--extra-index-url https://pypi.svc/simple\n",
+        "--extra-index-url https://pypi.cluster.local/simple\n",
+        "--extra-index-url https://pypi.lan/simple\n",
+        "--extra-index-url https://pypi.corp/simple\n",
+        "--extra-index-url https://pypi.home.arpa/simple\n",
+        "--extra-index-url https://pypi.org:99999/simple\n",
+        "--extra-index-url https://files.pythonhosted.org/simple/\n",
+        "--extra-index-url https://other.example\\[pypi.org]/simple\n",
+        "--extra-index-url https://pypi.org/simple?\n",
+        "--extra-index-url https://pypi.org/simple#\n",
+        "--index-url https://py\\\npi.org/simple\n",
+        "requests #\\\n--index-url https://other.example/simple\n",
+        "pkg @ https://example.com/pkg-1.0.tar.gz\n",
+    ):
+        req.write_text(bad_line, encoding="utf-8")
+        with pytest.raises(GeneratedRuntimeError):
+            select_python_requirements(tmp_path, ["requirements-extra.txt"])
+
+
+def test_select_python_requirements_rejects_divergent_include_paths_and_separates_pip(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.generated_runtime import (
+        GeneratedRuntimeError,
+        python_requirements_root,
+        select_python_requirements,
+    )
+
+    # Valid single-line includes with conservative relative paths still pass.
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "x.txt").write_text("requests>=2.0\n", encoding="utf-8")
+    (tmp_path / "sub" / "constraints.txt").write_text(
+        "requests<3.0\n", encoding="utf-8"
+    )
+    req = tmp_path / "requirements-extra.txt"
+    req.write_bytes(
+        b"-r sub/x.txt\r\n"
+        b"-c sub/constraints.txt # inline comment\r\n"
+        b"--requirement=sub/x.txt\n"
+        b"--constraint sub/constraints.txt\n"
+    )
+    assert select_python_requirements(tmp_path, ["requirements-extra.txt"]) == (
+        "requirements-extra.txt",
+    )
+
+    # Plant local decoy files a permissive parser would walk instead of uv's target.
+    (tmp_path / "a#b.txt").write_text("requests>=2.0\n", encoding="utf-8")
+    (tmp_path / "https:" / "other.example").mkdir(parents=True)
+    (tmp_path / "https:" / "other.example" / "r.txt").write_text(
+        "requests>=2.0\n", encoding="utf-8"
+    )
+    (tmp_path / "${PYTHONUNBUFFERED}.txt").write_text(
+        "requests>=2.0\n", encoding="utf-8"
+    )
+    (tmp_path / "a.txt").write_text("requests>=2.0\n", encoding="utf-8")
+    (tmp_path / "a").write_text("requests>=2.0\n", encoding="utf-8")
+
+    for bad_include in (
+        # (a) backslash unquoting vs path normalization
+        "-r sub\\x.txt\n",
+        # (b) inline '#' comment truncation
+        "-r a#b.txt\n",
+        # (c) URL scheme with local double-slash decoy
+        "-r https://other.example/r.txt\n",
+        # (d) environment variable expansion with literal decoy
+        "-r ${PYTHONUNBUFFERED}.txt\n",
+        # (e) trailing backslash at EOF and line continuations on includes
+        "-r a.txt \\",
+        "-r a.txt \\\n",
+        "-r \\\na.txt\n",
+        "-r a\\\n.txt\n",
+        # (f) control-character whitespace/comment divergence
+        "-r a\x1f#b\n",
+        "-r a.txt\x1f\n",
+        "-r a.txt\r# comment\n",
+        "-r a.txt\x0b\n",
+        "-r a.txt\u00a0\n",
+        # bare carriage-return line breaks after inline comments
+        "# note\r--index-url https://other.example/simple\n",
+        "requests # note\rpkg @ https://other.example/p.whl\n",
+        "-r sub/x.txt # note\r-r other.txt\n",
+        # quotes, spaces, double-slash, and constraint variants
+        '-r "a.txt"\n',
+        "-c sub\\x.txt\n",
+        "--requirement=https://other.example/r.txt\n",
+        "--constraint=${PYTHONUNBUFFERED}.txt\n",
+        "-r sub//x.txt\n",
+    ):
+        req.write_bytes(bad_include.encode("utf-8"))
+        with pytest.raises(GeneratedRuntimeError):
+            select_python_requirements(tmp_path, ["requirements-extra.txt"])
+
+    # python_requirements_root uses the pip line reader (no separator on continuations).
+    repo = tmp_path / "repo"
+    sub = repo / "examples" / "app"
+    sub.mkdir(parents=True)
+    (sub / "requirements.txt").write_text("-e ..\\\n/..\n", encoding="utf-8")
+    assert python_requirements_root(repo, sub) == repo.resolve()
+def test_context_excludes_protects_python_scripts_and_skips_ignored_dirs(tmp_path):
+    from types import SimpleNamespace
+
+    from fi.alk.harness import generated_runtime
+
+    pkg = tmp_path / "app"
+    pkg.mkdir()
+    (pkg / "server.py").write_text("app = object()\n")
+    (tmp_path / "main.py").write_text("print('ok')\n")
+    venv_bin = tmp_path / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    (venv_bin / "python").write_text("#!/bin/sh\n")
+
+    assert (
+        generated_runtime._command_file_candidates(tmp_path, ".venv/bin/python") == []
+    )
+
+    for command, excluded in (
+        (["uvicorn", "app.server:app", "--port", "8080"], "app/server.py"),
+        (["python", "-m", "app.server"], "app/server.py"),
+        (["python", "/app/main.py"], "main.py"),
+        (["sh", "-c", "python main.py"], "main.py"),
+    ):
+        runtime = SimpleNamespace(context_excludes=[excluded])
+        with pytest.raises(
+            generated_runtime.GeneratedRuntimeError,
+            match="generated_runtime_context_exclude_required",
+        ):
+            generated_runtime._context_excludes(tmp_path, runtime, "", command)

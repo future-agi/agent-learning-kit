@@ -214,6 +214,65 @@ def test_autonomous_pipeline_cleans_environment_when_a_stage_raises(
     assert cleaned == [output.resolve()]
 
 
+@pytest.mark.parametrize("command", ["down", "auto"])
+def test_failed_compose_teardown_keeps_the_environment_running(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, command: str
+) -> None:
+    from subprocess import CompletedProcess
+
+    from fi.alk.harness import cli
+    from fi.alk.harness.provision import ProvisionedEnvironment
+
+    source = tmp_path / "source"
+    source.mkdir()
+    output = tmp_path / "session"
+    environment = ProvisionedEnvironment(
+        source=str(source),
+        compose_file=str(source / "compose.yml"),
+        project="test-teardown",
+        running=True,
+    )
+
+    def deny_down(argv, **_kwargs):
+        assert argv[:4] == ["docker", "compose", "--project-name", environment.project]
+        assert argv[4:] == ["down", "--volumes", "--remove-orphans"]
+        return CompletedProcess(argv, 1, stdout="", stderr="permission denied")
+
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    monkeypatch.setattr("fi.alk.harness.provision.subprocess.run", deny_down)
+    if command == "down":
+        environment.save(output)
+        assert cli.main(["environment", "down", "--out", str(output)]) != 0
+    else:
+        async def ok(_args):
+            return 0
+
+        async def build(_args):
+            from fi.alk.harness.contract import AgentContract
+
+            environment.save(output)
+            (output / "contract.json").write_text(
+                AgentContract(modality="voice").model_dump_json(), encoding="utf-8"
+            )
+            return 0
+
+        monkeypatch.setattr(cli, "_AUTO_EVENT_SINK", None)
+        monkeypatch.setattr(cli.spend, "journal_to", lambda _path: None)
+        monkeypatch.setattr(cli, "_understand", ok)
+        monkeypatch.setattr(cli, "_build", build)
+        monkeypatch.setattr(cli, "_scenarios", ok)
+        monkeypatch.setattr(cli, "_simulate", ok)
+        assert cli.main(["auto", "--path", str(source), "--out", str(output)]) == 1
+        events = EventOutbox(tmp_path, output.name).pending()
+        cleanup = [event for event in events if event.payload["stage"] == "cleaning_up"]
+        assert [event.type for event in cleanup] == [
+            "harness.stage.started", "harness.stage.failed"
+        ]
+        assert cleanup[-1].payload["code"] == "environment_cleanup_failed"
+
+    assert json.loads((output / "environment.json").read_text(encoding="utf-8"))["running"] is True
+
+
 def test_hosted_authoring_uses_original_stages_without_running_calls(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -947,6 +1006,51 @@ def test_environment_plan_rejects_a_validly_shaped_but_changed_decision(
 
     with pytest.raises(EnvironmentPlanError, match="digest_mismatch"):
         load_environment_plan(root, bundle=bundle)
+
+
+def test_environment_up_without_path_uses_only_the_recorded_source(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from fi.alk.harness import cli
+
+    cwd = tmp_path / "unrelated"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    output = tmp_path / "session"
+    output.mkdir()
+    source = tmp_path / "agent"
+    source.mkdir()
+    selected = []
+
+    def provision(source_path, _destination, _contract):
+        selected.append(source_path)
+        return SimpleNamespace(project="test", services=[], provision_seconds=0.0, overrides={})
+
+    monkeypatch.setattr("fi.alk.harness.provision.provision", provision)
+    argv = ["environment", "up", "--out", str(output)]
+    assert cli.main(argv) != 0
+    assert "--path" in capsys.readouterr().err
+    assert selected == []
+
+    (output / "session.json").write_text(json.dumps({"source": str(source)}), encoding="utf-8")
+    assert cli.main(argv) == 0
+    assert selected == [str(source)]
+
+
+@pytest.mark.parametrize(("running", "state"), [(True, "running"), (False, "stopped")])
+def test_environment_status_reports_recorded_state_and_last_provision_time(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], running: bool, state: str
+) -> None:
+    from fi.alk.harness import cli
+    from fi.alk.harness.provision import ProvisionedEnvironment
+
+    ProvisionedEnvironment(
+        source=".", compose_file="compose.yml", project="demo", running=running, provision_seconds=2.0
+    ).save(tmp_path)
+    assert asyncio.run(cli._environment(SimpleNamespace(action="status", out=tmp_path))) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert f"state: {state}" in lines
+    assert "last provisioned in: 2.000s" in lines
 
 
 def test_environment_up_from_bundle_ignores_a_later_source_change(

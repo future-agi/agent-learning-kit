@@ -38,9 +38,14 @@ def journal_to(path: str | os.PathLike[str] | None, *, complete: bool | None = N
     turn's spend is in it, and a build's ledger has no such key. ``True`` when the file was written.
     """
     global _path, _complete
+    from fi import agentcc
+
     with _lock:
         _path = Path(path) if path else None
         _complete = complete
+        # A process that keeps an authoring ledger authors: its calls use the scoped
+        # authoring key where the platform gave one (agentcc.authoring_api_key).
+        agentcc.keep_authoring_ledger(_path is not None)
         return _flush() if _path is not None else False
 
 

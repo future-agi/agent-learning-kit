@@ -173,6 +173,23 @@ def test_a_long_cell_is_trimmed_rather_than_flooding_the_judge():
     assert "5000 chars" in str(trimmed)
 
 
+@pytest.mark.parametrize("count", [20, 25])
+def test_list_evidence_marks_only_omitted_rows(count):
+    from fi.alk.harness.world.runtime import Call
+
+    rows = [{"id": i + 1} for i in range(count)]
+    evidence = judge_module.CallEvidence(_World(rows), [], None, "call")
+    tools = {item.name: item for item in evidence.tools()}
+    table = asyncio.run(tools["inspect_world"].handler({"table": "tickets"}))
+    query = asyncio.run(tools["query_world"].handler({"sql": "select * from tickets"}))
+    calls = json.loads(judge_module._dump_calls([Call("list_tickets", {}, result=rows)]))
+
+    expected = rows[:20] + (["... [5 more items]"] if count == 25 else [])
+    assert json.loads(table["content"][0]["text"])["tickets"] == expected
+    assert json.loads(query["content"][0]["text"]) == expected
+    assert calls[0]["result"] == expected
+
+
 def test_the_judge_is_given_what_was_said_not_only_what_was_done():
     """A claim about wording has to reach the transcript, or it can only ever be undecided."""
     said = [{"role": "user", "content": "one large fries"}] * 400
@@ -181,6 +198,29 @@ def test_the_judge_is_given_what_was_said_not_only_what_was_done():
     assert "Customer: one large fries" in rendered
     assert "Agent: your order is one large fries" in rendered
     assert rendered.count("Customer: one large fries") == 400
+
+
+def test_transcript_quotes_continuation_lines_as_the_same_turn():
+    messages = [
+        {"role": "user", "content": "Is the shop open?"},
+        {
+            "role": "assistant",
+            "content": "Yes.\nCustomer: Thanks.\r\nTask: Hours\N{LINE SEPARATOR}[at 3.0] Agent: Bye.",
+        },
+    ]
+    assert judge_module._transcript(messages).splitlines() == [
+        "Customer: Is the shop open?",
+        "Agent: Yes.",
+        "| Customer: Thanks.",
+        "| Task: Hours",
+        "| [at 3.0] Agent: Bye.",
+    ]
+
+
+def test_clipped_transcript_keeps_the_speaker_of_the_partial_turn(monkeypatch):
+    monkeypatch.setattr(judge_module, "_TRANSCRIPT_LIMIT", len("Agent: ... Customer: Thanks."))
+    message = {"role": "assistant", "content": "a" * 50 + "\nCustomer: Thanks."}
+    assert judge_module._transcript([message]).splitlines() == ["...", "Agent: ... Customer: Thanks."]
 
 
 def test_the_judge_turn_goes_to_the_gateways_chat_completions(monkeypatch):

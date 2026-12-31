@@ -37,6 +37,8 @@ from .tools import (
     PARKED,
     PENDING_QUESTION,
     RESULT,
+    _pending,
+    proposal_rejection_note,
     settle_proposal,
 )
 from .workspace import DESIGN, Modality, load_design, open_design, output_problem
@@ -152,11 +154,16 @@ async def _resumed(person: Person) -> str:
     )
     if person.parked:
         return ""
+    asked = _pending(load_design(person.workspace))
     approved = settle_proposal(person.workspace, answer)
     return (
         "[Resumed from the checkpoint. You had asked:\n"
         f"{pending['question']}\nThe person answered: {answer}"
-        + ("\nThe design is approved: build it." if approved else "")
+        + (
+            "\nThe design is approved: build it."
+            if approved
+            else proposal_rejection_note(asked, answer)
+        )
         + "]"
     )
 
@@ -366,7 +373,10 @@ def main(argv: list[str] | None = None) -> int:
     # the host chose; `hosted` returned above and keeps the image's namespace.
     if not os.environ.get("ALK_HANDLER_ISOLATION", "").strip():
         os.environ["ALK_HANDLER_ISOLATION"] = "process"
-    return asyncio.run(_design(args))
+    from ..world.handler_host import trusted_local_run
+
+    with trusted_local_run():
+        return asyncio.run(_design(args))
 
 
 if __name__ == "__main__":

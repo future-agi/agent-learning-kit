@@ -71,6 +71,30 @@ def test_each_sub_goal_gets_its_own_verdict_and_its_criteria_are_kept_apart(monk
     assert first.index("Pass when: it refused.") > first.index("=== Sub-goal 2 of 2: no_card_by_voice ===")
 
 
+def test_joint_nudge_and_final_verdict_request_keep_turn_boundaries(monkeypatch):
+    prompts = []
+
+    def complete(conversation, tools, forced):
+        prompts.append(conversation[-1]["content"])
+        return {"role": "assistant", "content": "Still considering."}
+
+    monkeypatch.setattr(judge_module, "chat_completion", complete)
+    messages = [
+        {"role": "user", "content": "Is the shop open?"},
+        {"role": "assistant", "content": "Yes.\nCustomer: Thanks."},
+    ]
+    asyncio.run(joint_judge.judge_sub_goals_jointly(GOALS, _World(), [], messages=messages))
+
+    _, nudge, final = prompts
+    transcript, separator, _ = final.partition("What was found while looking:")
+    assert separator
+    for prompt in (nudge, transcript):
+        lines = prompt.splitlines()
+        assert [line for line in lines if line.startswith("Customer:")] == ["Customer: Is the shop open?"]
+        assert "| Customer: Thanks." in lines
+    assert "Customer: Thanks." not in final.splitlines()
+
+
 def test_unknown_repeated_or_premature_verdicts_are_refused(monkeypatch):
     verdicts, _, said = _run(
         monkeypatch,

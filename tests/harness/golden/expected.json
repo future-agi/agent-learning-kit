@@ -82,11 +82,11 @@
       ]
     },
     "seed_files": {
-      "seed/source-schema.sql": "7baee5281ff8c43decf2ca86214133b5f17022dfc32a08a87f914c5aa601b197",
+      "seed/source-schema.sql": "1c2f8bb66a7bc01fdc330a0f62b8af6a69956f561179b5421767cec7bfe6dc60",
       "seed/world-ir.json": "d69c21f3c8be7173409186db69dbc25dc98b82b744591f7f7b08e91c4c76cbea"
     },
     "stores": {
-      "world_db": "sha256:c34d2ec2e1ab92455fa0ba452827352213555178128cf5b1d6c50be01ff25301"
+      "world_db": "sha256:ef88217f61eecc316d254627d9860655bc0bba2efc6ac9369a3b58e2556fd302"
     }
   },
   "hosted_bundle_v2_chat_authoring": {
@@ -115,10 +115,10 @@
       ]
     },
     "seed_files": {
-      "seed/world.sql": "36737e69054f7e54086c2d4b8d9b4913ea78436dc8ee55a6ada4c3686e2ebadc"
+      "seed/world.sql": "e69d0dfed88ea6afccb480879272459b95a191d949fcee0db365ba2c68e0f841"
     },
     "stores": {
-      "world_db": "sha256:bfaf334421b4e6ed2862e5900bdfa89abae47fe2c63433571dca5a850e28eaaf"
+      "world_db": "sha256:8dcb7770ef05726e92c4453659dded8d4e8a2a21c6b3fbd9d24867ea8a22b306"
     }
   },
   "langgraph_pg_checkpointer": {
@@ -147,10 +147,10 @@
       ]
     },
     "seed_files": {
-      "seed/world.sql": "804c4169eb5c44dd031d9611ab2ce993d32c83bc0fe471b9174ef68823167944"
+      "seed/world.sql": "d68648b1028f2f0d5effdc97da970c0d700ca9f6c59bd8314b568706d6aa4af7"
     },
     "stores": {
-      "world_db": "sha256:871e671f6a1c9c007a064fafbef56f02cdc07bf23e1025a186dc86dff2e4fd9c"
+      "world_db": "sha256:d661a1d5652bda5995224275c3df67d7f69e472b6c77b056b158b8604a7cc421"
     }
   },
   "npm_locked": {
@@ -684,7 +684,7 @@
           [
             "sh",
             "-c",
-            "set -u\nlog=\"$(mktemp)\"\nrc=\"$(mktemp)\"\ntrap 'rm -f \"$log\" \"$rc\"' EXIT\nset +e\n{ uv sync --no-cache --python python3.12 --no-dev --extra voice --locked 2>&1; echo $? >\"$rc\"; } | tee \"$log\" >&2\nstatus=\"$(cat \"$rc\")\"\nstatus=\"${status:-1}\"\nset -e\nif [ \"$status\" -eq 0 ]; then exit 0; fi\nif tr \"\\n\" \" \" < \"$log\" | tr -s \" \" | grep -Fq -e 'needs to be updated'; then\n  rm -f \"$log\" \"$rc\"\n  trap - EXIT\n  exec uv sync --no-cache --python python3.12 --no-dev --extra voice\nfi\nexit \"$status\""
+            "set -u\nlog=\"$(mktemp)\"\nrc=\"$(mktemp)\"\ntrap 'rm -f \"$log\" \"$rc\"' EXIT\nset +e\n{ uv sync --no-cache --python python3.12 --no-dev --extra voice --locked 2>&1; echo $? >\"$rc\"; } | tee \"$log\" >&2\nstatus=\"$(cat \"$rc\")\"\nstatus=\"${status:-1}\"\nset -e\nif [ \"$status\" -eq 0 ]; then exit 0; fi\nif tr \"\\n\" \" \" < \"$log\" | tr -s \" \" | grep -Fq -e 'needs to be updated' -e 'Unable to find lockfile'; then\n  rm -f \"$log\" \"$rc\"\n  trap - EXIT\n  exec uv sync --no-cache --python python3.12 --no-dev --extra voice\nfi\nexit \"$status\""
           ],
           [
             "sh",
@@ -710,7 +710,7 @@
           [
             "sh",
             "-c",
-            "set -u\nlog=\"$(mktemp)\"\nrc=\"$(mktemp)\"\ntrap 'rm -f \"$log\" \"$rc\"' EXIT\nset +e\n{ uv sync --no-cache --python python3.12 --no-dev --locked 2>&1; echo $? >\"$rc\"; } | tee \"$log\" >&2\nstatus=\"$(cat \"$rc\")\"\nstatus=\"${status:-1}\"\nset -e\nif [ \"$status\" -eq 0 ]; then exit 0; fi\nif tr \"\\n\" \" \" < \"$log\" | tr -s \" \" | grep -Fq -e 'needs to be updated'; then\n  rm -f \"$log\" \"$rc\"\n  trap - EXIT\n  exec uv sync --no-cache --python python3.12 --no-dev\nfi\nexit \"$status\""
+            "set -u\nlog=\"$(mktemp)\"\nrc=\"$(mktemp)\"\ntrap 'rm -f \"$log\" \"$rc\"' EXIT\nset +e\n{ uv sync --no-cache --python python3.12 --no-dev --locked 2>&1; echo $? >\"$rc\"; } | tee \"$log\" >&2\nstatus=\"$(cat \"$rc\")\"\nstatus=\"${status:-1}\"\nset -e\nif [ \"$status\" -eq 0 ]; then exit 0; fi\nif tr \"\\n\" \" \" < \"$log\" | tr -s \" \" | grep -Fq -e 'needs to be updated' -e 'Unable to find lockfile'; then\n  rm -f \"$log\" \"$rc\"\n  trap - EXIT\n  exec uv sync --no-cache --python python3.12 --no-dev\nfi\nexit \"$status\""
           ],
           [
             "sh",
@@ -736,7 +736,7 @@
           [
             "sh",
             "-c",
-            "set -u\nlog=\"$(mktemp)\"\nrc=\"$(mktemp)\"\ntrap 'rm -f \"$log\" \"$rc\"' EXIT\nset +e\n{ uv sync --no-cache --python python3.12 --no-dev --package member-agent --locked 2>&1; echo $? >\"$rc\"; } | tee \"$log\" >&2\nstatus=\"$(cat \"$rc\")\"\nstatus=\"${status:-1}\"\nset -e\nif [ \"$status\" -eq 0 ]; then exit 0; fi\nif tr \"\\n\" \" \" < \"$log\" | tr -s \" \" | grep -Fq -e 'needs to be updated'; then\n  rm -f \"$log\" \"$rc\"\n  trap - EXIT\n  exec uv sync --no-cache --python python3.12 --no-dev --package member-agent\nfi\nexit \"$status\""
+            "set -u\nlog=\"$(mktemp)\"\nrc=\"$(mktemp)\"\ntrap 'rm -f \"$log\" \"$rc\"' EXIT\nset +e\n{ uv sync --no-cache --python python3.12 --no-dev --package member-agent --locked 2>&1; echo $? >\"$rc\"; } | tee \"$log\" >&2\nstatus=\"$(cat \"$rc\")\"\nstatus=\"${status:-1}\"\nset -e\nif [ \"$status\" -eq 0 ]; then exit 0; fi\nif tr \"\\n\" \" \" < \"$log\" | tr -s \" \" | grep -Fq -e 'needs to be updated' -e 'Unable to find lockfile'; then\n  rm -f \"$log\" \"$rc\"\n  trap - EXIT\n  exec uv sync --no-cache --python python3.12 --no-dev --package member-agent\nfi\nexit \"$status\""
           ],
           [
             "ln",

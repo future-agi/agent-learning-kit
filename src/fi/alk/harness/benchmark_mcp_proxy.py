@@ -16,6 +16,7 @@ import json
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -86,6 +87,38 @@ def _rewrite_mcp_body(body: bytes, tool_map: dict[str, str]) -> bytes:
     return body
 
 
+def _allowed_forward_path(
+    method: str, raw_path: str, tool_map: dict[str, str]
+) -> str | None:
+    """Allow only declared MCP and single-segment tool routes to be forwarded."""
+    if not raw_path or "#" in raw_path or "\\" in raw_path or "\x00" in raw_path:
+        return None
+    path, sep, _query = raw_path.partition("?")
+    if sep:
+        return None
+    decoded = urllib.parse.unquote(path)
+    if ".." in decoded or "\\" in decoded or "\x00" in decoded:
+        return None
+    if path == "/mcp" and method in ("GET", "POST", "DELETE"):
+        return "/mcp"
+    if path == "/tools" and method == "GET":
+        return "/tools"
+    if method == "POST" and path.startswith("/tools/"):
+        raw_tool = path[len("/tools/") :]
+        decoded_tool = urllib.parse.unquote(raw_tool)
+        if (
+            not raw_tool
+            or "/" in raw_tool
+            or "/" in decoded_tool
+            or decoded_tool in (".", "..")
+        ):
+            return None
+        if raw_tool in tool_map:
+            return f"/tools/{tool_map[raw_tool]}"
+        return f"/tools/{raw_tool}"
+    return None
+
+
 def make_handler(
     target_file: Path,
     tool_map: dict[str, str],
@@ -123,13 +156,12 @@ def make_handler(
                 return
             body = self.rfile.read(length) if length > 0 else b""
 
-            forward_path = self.path
+            forward_path = _allowed_forward_path(method, self.path, tool_map)
+            if forward_path is None:
+                self._send_json(403, {"error": "path_not_allowed"})
+                return
             if method == "POST" and forward_path == "/mcp":
                 body = _rewrite_mcp_body(body, tool_map)
-            elif method == "POST" and forward_path.startswith("/tools/") and tool_map:
-                raw_tool = forward_path[len("/tools/") :]
-                if raw_tool in tool_map:
-                    forward_path = f"/tools/{tool_map[raw_tool]}"
 
             headers = {"Accept": self.headers.get("Accept") or "application/json"}
             if self.headers.get("Content-Type"):

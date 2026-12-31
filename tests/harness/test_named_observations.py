@@ -2,7 +2,6 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-from pathlib import Path
 import random
 import threading
 
@@ -140,19 +139,10 @@ def test_contract_rejects_unbounded_or_nonliteral_shapes(change):
 
 
 def test_actual_worker_keeps_catalogue_private_session_and_redaction(
-    application, monkeypatch, tmp_path
+    application, monkeypatch, tmp_path, scenario_launcher
 ):
-    from fi.alk.harness import process_runtime, hosted_scheduler
+    from fi.alk.harness import hosted_scheduler
 
-    original = process_runtime._allowlisted_ambient_env
-    monkeypatch.setattr(
-        process_runtime,
-        "_allowlisted_ambient_env",
-        lambda env: {
-            **original(env),
-            "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src"),
-        },
-    )
     monkeypatch.setattr(hosted_scheduler.tempfile, "gettempdir", lambda: str(tmp_path))
     world, calls = application
     source = """def ready(world):

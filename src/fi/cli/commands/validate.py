@@ -5,9 +5,16 @@ from pathlib import Path
 from typing import Optional
 
 import typer
+from rich.text import Text
 
 from fi.cli.config.loader import load_config, load_test_data, find_config_file
-from fi.cli.utils.console import console, print_error, print_success, print_warning
+from fi.cli.utils.console import (
+    console,
+    print_error,
+    print_success,
+    print_warning,
+    terminal_safe,
+)
 
 
 def validate(
@@ -45,7 +52,8 @@ def validate(
         print_error("No configuration file found.")
         raise typer.Exit(1)
 
-    console.print(f"[dim]Validating: {config_path}[/dim]\n")
+    shown_path = terminal_safe(config_path, multiline=False)
+    console.print(Text(f"Validating: {shown_path}\n", style="dim"))
 
     # 1. Load and validate config
     try:
@@ -154,12 +162,12 @@ def _print_validation_results(errors: list, warnings: list, strict: bool) -> Non
     if errors:
         console.print("[bold red]Errors:[/bold red]")
         for error in errors:
-            console.print(f"  [red]✗[/red] {error}")
+            console.print("  [red]✗[/red]", Text(terminal_safe(error)))
 
     if warnings:
         console.print("[bold yellow]Warnings:[/bold yellow]")
         for warning in warnings:
-            console.print(f"  [yellow]![/yellow] {warning}")
+            console.print("  [yellow]![/yellow]", Text(terminal_safe(warning)))
 
     console.print()
 

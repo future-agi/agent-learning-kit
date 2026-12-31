@@ -45,17 +45,19 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Protocol, Sequence
 
 from . import observability
+from .check_evidence import check_calls
 from .agent_skills import skill_usage
 from .egress_failure import (
     EGRESS_BLOCKED,
     append_egress_blocked_note,
     clear_runtime_proxy_blocked_hosts,
 )
-from .job import FailureDomain, HarnessStage, JobSkill
+from .job import FAILURE_CODE_DOMAIN, FailureCause, FailureDomain, HarnessStage, JobSkill
 from .checks import check_reads, reference_of, takes_reference
 from .joint_judge import OFF_SCRIPT, OFF_SCRIPT_CAUSED
 from .judge import INCONCLUSIVE, NOT_APPLICABLE, UNMEASURED, verdict_named
@@ -71,6 +73,15 @@ from .world_door import (
     worker_due,
 )
 from .judge import judge_sub_goal as _judge
+from .scenario_clock import CHECKS_HELD, TOKENS_HELD, anchor_of, checks_fix_dates
+from .scenario_clock import (
+    dated_scenario,
+    has_tokens,
+    run_offset,
+    sends_dates,
+    shift_world,
+)
+from .scenario_dates import clock_date, may_have_passed, passed_dates
 from .outbound import (
     HostedAttemptSupersededError,
     HostedChannelFailedError,
@@ -152,17 +163,12 @@ def _build_cua_t7_evidence(
                     continue
                 outcome = row.get("outcome")
                 is_committed = outcome == "committed" or (
-                    outcome is None
-                    and row.get("ok") is True
-                    and not row.get("refused")
+                    outcome is None and row.get("ok") is True and not row.get("refused")
                 )
                 if not is_committed:
                     continue
                 action_name = str(
-                    row.get("action")
-                    or row.get("name")
-                    or row.get("agent_tool")
-                    or ""
+                    row.get("action") or row.get("name") or row.get("agent_tool") or ""
                 ).strip()
                 if not action_name or action_name.startswith(("browser.", "desktop.")):
                     continue
@@ -417,6 +423,7 @@ JUDGE_MODE_ENV = "ALK_JUDGE_MODE"
 # Max concurrent scenario judge batches. Defaults to 1 (preserving serialized provider-backed
 # judge sessions while early world release overlaps judging with the next scenario's reset + call).
 JUDGE_MAX_CONCURRENCY_ENV = "ALK_JUDGE_MAX_CONCURRENCY"
+DEFAULT_JUDGE_MAX_CONCURRENCY_CAP = 8
 _UNSET: Any = object()
 
 
@@ -435,6 +442,28 @@ class Scenario(Protocol):
     def setup(self, world: World) -> object: ...
 
     def ready(self, world: ReadOnlyWorld) -> object: ...
+
+
+def _extract_hosted_reference_document(scenario: Any) -> Mapping[str, Any] | None:
+    """Extract server-side reference document from ``scenario.solution`` (Mapping or step Sequence)."""
+    sol = getattr(scenario, "solution", None)
+    if isinstance(sol, Mapping):
+        doc = sol.get("document")
+        return doc if isinstance(doc, Mapping) else None
+    if isinstance(sol, Sequence) and not isinstance(sol, (str, bytes)):
+        for step in sol:
+            if isinstance(step, Mapping):
+                doc = step.get("document")
+                if isinstance(doc, Mapping):
+                    return doc
+                args = step.get("arguments")
+            else:
+                args = getattr(step, "arguments", None)
+            if isinstance(args, Mapping):
+                doc = args.get("document")
+                if isinstance(doc, Mapping):
+                    return doc
+    return None
 
 
 async def apply_surface_task_setup(
@@ -470,6 +499,36 @@ async def apply_surface_task_setup(
         if isinstance(raw_task, SurfaceTask)
         else SurfaceTask.model_validate(raw_task)
     )
+    # P1-14: For Inkscape desktop worlds, forward per-task document canvas dimensions
+    # (e.g. 1280x720 for fixture_banner_03) so design.svg matches the task rather than 1080x1080.
+    if (
+        surface_desktop is not None
+        and getattr(surface_desktop, "app", "") == "inkscape"
+        and isinstance(task.document, Mapping)
+    ):
+        doc_w = task.document.get("width")
+        doc_h = task.document.get("height")
+        if (
+            isinstance(doc_w, int)
+            and not isinstance(doc_w, bool)
+            and doc_w > 0
+            and isinstance(doc_h, int)
+            and not isinstance(doc_h, bool)
+            and doc_h > 0
+        ):
+            prev_w = getattr(surface_desktop, "design_width", None)
+            prev_h = getattr(surface_desktop, "design_height", None)
+            surface_desktop.design_width = doc_w
+            surface_desktop.design_height = doc_h
+            if (prev_w, prev_h) != (doc_w, doc_h) and hasattr(
+                surface_desktop, "_launch_inkscape_app"
+            ):
+                await asyncio.to_thread(
+                    surface_desktop._launch_inkscape_app,
+                    width=doc_w,
+                    height=doc_h,
+                )
+
     target_browser = (
         surface_browser
         if surface_browser is not None
@@ -612,6 +671,8 @@ class CallOutcome:
     blocked_egress_notes: tuple[str, ...] = ()
     # (artifact_id_or_none, local_path) for uploaded/attempted media files safe to release after judging.
     uploaded_files: tuple[tuple[str | None, str], ...] = ()
+    # Closed FailureCause when a non-aborted outcome (e.g. a silent spoken call) maps to a failure receipt.
+    failure_cause: FailureCause | None = None
 
 
 class CallAborted(RuntimeError):
@@ -630,6 +691,7 @@ class CallAborted(RuntimeError):
         partial: CallOutcome | None = None,
         marker: str | None = None,
         code: str = "call_failed",
+        cause: FailureCause | None = None,
         blocked_hosts: tuple[str, ...] = (),
         blocked_egress_notes: tuple[str, ...] = (),
     ) -> None:
@@ -637,6 +699,7 @@ class CallAborted(RuntimeError):
         self.partial = partial
         self.marker = marker
         self.code = code
+        self.cause = cause
         self.blocked_hosts = tuple(blocked_hosts)
         self.blocked_egress_notes = tuple(blocked_egress_notes)
 
@@ -781,6 +844,7 @@ class CallSummary:
     policy_attempted_calls: int | None = None
     attempt_id: str | None = None
     mode: str | None = None
+    cli_harness: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -790,6 +854,7 @@ class ReceiptFailure:
     code: str
     message: str
     details: dict[str, Any] | None = None
+    cause: FailureCause | None = None
 
 
 @dataclass(frozen=True)
@@ -864,6 +929,11 @@ class ResultReceipt:
                     "stage": self.failure.stage,
                     "code": self.failure.code,
                     "message": self.failure.message,
+                    **(
+                        {"cause": self.failure.cause.value}
+                        if self.failure.cause is not None
+                        else {}
+                    ),
                 }
                 if self.failure is not None
                 else None
@@ -917,67 +987,33 @@ class OutboundPort(Protocol):
 # (domain infrastructure).
 
 WORKER_LIMITS_NOT_ENFORCED = "worker_limits_not_enforced"
+SCENARIO_DATES_PASSED = "scenario_dates_passed"
+# How long reading the world's clock before a call may take; past it the trial runs as usual, and its world is
+# discarded afterwards because the read's thread is left running on it (M13).
+CLOCK_READ_TIMEOUT_SECONDS = 10.0
+CLOCK_READ_ABANDONED = "the world's clock read overran its budget; its thread was left running on this world"
 
-_CODE_DOMAIN: dict[str, FailureDomain] = {
-    "setup_crashed": FailureDomain.SIMULATOR,
-    "setup_timeout": FailureDomain.SIMULATOR,
-    "ready_timeout": FailureDomain.SIMULATOR,
-    "check_timeout": FailureDomain.SIMULATOR,
-    "ready_not_ready": FailureDomain.SIMULATOR,
-    "ready_broken": FailureDomain.SIMULATOR,
-    "check_broken": FailureDomain.SIMULATOR,
-    "judge_undecided": FailureDomain.SIMULATOR,
-    "caller_off_script": FailureDomain.SIMULATOR,
-    "duplicate_commit": FailureDomain.AGENT,
-    "evidence_unmeasured": FailureDomain.SIMULATOR,
-    "evidence_missing": FailureDomain.SIMULATOR,
-    "actor_missing": FailureDomain.SIMULATOR,
-    # The scenario relies on worker limits the environment's sealed world door cannot hold; rebuilding it fixes that.
-    "worker_limits_not_enforced": FailureDomain.ENVIRONMENT,
-    "world_usage": FailureDomain.SIMULATOR,
-    "world_unavailable": FailureDomain.ENVIRONMENT,
-    "site_reset_failed": FailureDomain.ENVIRONMENT,
-    # Text rehearsal's own endings: the agent's setup or the scenario cannot be driven with text,
-    # so another attempt would end the same way (never retried: _NOT_RUN_AGAIN).
-    "text_rehearsal_no_reply": FailureDomain.ENVIRONMENT,
-    "text_rehearsal_unsupported_transport": FailureDomain.ENVIRONMENT,
-    "text_rehearsal_call_actors_unsupported": FailureDomain.ENVIRONMENT,
-    "state_too_large": FailureDomain.SIMULATOR,
-    "call_failed": FailureDomain.INFRASTRUCTURE,
-    # C3 §4.5 step 4: the engine's dispatch-ack ladder exhausting at +60s. Domain infrastructure,
-    # like `call_failed`, so it retries once on a fresh world (run-178's post-recovery deliveries
-    # give a retry genuine success probability); classified scenario-errored, never world
-    # retirement (C3 §7 decision 2).
-    "voice_dispatch_unacknowledged": FailureDomain.INFRASTRUCTURE,
-    "target_agent_failed": FailureDomain.AGENT,
-    "policy_bypassed": FailureDomain.AGENT,
-    "trainer_policy_unreachable": FailureDomain.TRAINER,
-    "target_agent_stalled": FailureDomain.AGENT,
-    "target_agent_tool_failed": FailureDomain.AGENT,
-    "egress_blocked": FailureDomain.AGENT,
-    "target_auth_failed": FailureDomain.AGENT,
-    "target_timeout": FailureDomain.AGENT,
-    "target_protocol_error": FailureDomain.AGENT,
-    "policy_protocol_error": FailureDomain.AGENT,
-    "simulator_stalled": FailureDomain.SIMULATOR,
-    "driver_crashed": FailureDomain.SIMULATOR,
-    # The person stopped the run: never retried, never scored, never infrastructure.
-    "user_canceled": FailureDomain.PLATFORM_SYNC,
-    "usage_exhausted": FailureDomain.PLATFORM_SYNC,
-    "usage_check_failed": FailureDomain.PLATFORM_SYNC,
-    "world_pool_exhausted": FailureDomain.INFRASTRUCTURE,
-}
+_CODE_DOMAIN: dict[str, FailureDomain] = FAILURE_CODE_DOMAIN
 _NOT_RUN_AGAIN = frozenset(
     {
         "text_rehearsal_no_reply",
         "text_rehearsal_unsupported_transport",
         "text_rehearsal_call_actors_unsupported",
+        "vapi_target_id_unavailable",
+        "target_billing_refused",
+        "target_auth_failed",
     }
 )
+_ABORT_RUN_FAILURE_CODES = frozenset({"target_billing_refused"})
 # `caller_off_script` reaches `_fault` only when no hard failure is left: the try runs once more on a
 # fresh world, and a second off-script try stays errored.
 _RETRYABLE_CODES = frozenset(
-    {"evidence_missing", "target_agent_stalled", "simulator_stalled", "caller_off_script"}
+    {
+        "evidence_missing",
+        "target_agent_stalled",
+        "simulator_stalled",
+        "caller_off_script",
+    }
 )
 
 # C3 §4.5 step 5: unknown codes must never KeyError inside the `CallAborted` handler (that would
@@ -1254,10 +1290,10 @@ async def _invoke(
     # executor was saturated; the world itself never touched anything).
     started_flag = threading.Event()
 
-    def _run() -> object:
+    def _run(phase_args: tuple[object, ...]) -> object:
         started_flag.set()
         try:
-            return fn(*args)
+            return fn(*phase_args)
         except (SystemExit, KeyboardInterrupt, GeneratorExit) as exc:
             if sys.is_finalizing():
                 raise
@@ -1266,7 +1302,6 @@ async def _invoke(
     async def _call() -> object:
         from .isolated_process import run_json_worker
         from .phase_worker import tuples
-        from .process_runtime import _allowlisted_ambient_env
         from .world.handle import HostedWorld, ReadOnlyWorld as HostedReadOnlyWorld
 
         from .world.observation import ObservationWorld
@@ -1288,7 +1323,13 @@ async def _invoke(
             http_client = (
                 world if isinstance(world, ObservationWorld) else world._http_client
             )
-            payload["private_http"] = http_client._private_http_state()
+            serve = None
+            if isinstance(world, ObservationWorld):
+                payload["private_http"] = http_client._private_http_state()
+            else:
+                from .world.workspace_channel import phase_service
+
+                serve = phase_service(world)
             if len(args) > 1:
                 payload["calls"] = [asdict(call) for call in args[1]]
             if len(args) > 2:
@@ -1296,26 +1337,26 @@ async def _invoke(
             result = await run_json_worker(
                 "fi.alk.harness.phase_worker",
                 payload,
-                environ=_allowlisted_ambient_env(dict(os.environ)),
+                environ={},
                 work_directory=Path(tempfile.gettempdir()) / "alk-phase-workers",
                 # Authored phases can print private login responses before redaction.
                 suppress_output=True,
-                # This process opens the workspace files for the worker, which cannot.
-                serve=(
-                    world._workspace_service()
-                    if isinstance(world, (HostedWorld, HostedReadOnlyWorld))
-                    else None
-                ),
+                serve=serve,
             )
             world.rng.setstate(tuples(result["rng"]))
             from .world.http_session import validate_events
 
-            events = validate_events(
-                result.get("http_events", []), http_client._endpoints
-            )
+            if isinstance(world, ObservationWorld):
+                raw_events = result.get("http_events", [])
+            else:
+                raw_events = http_client._drain_http_events()
+                if isinstance(result.get("value"), str):
+                    result["value"] = http_client._redact_http_text(result["value"])
+            events = validate_events(raw_events, http_client._endpoints)
+            if isinstance(world, ObservationWorld):
+                http_client._restore_private_http_state(result.get("private_http", {}))
             if http_events is not None:
                 http_events.extend(events)
-            http_client._restore_private_http_state(result.get("private_http", {}))
             for event in events:
                 logger.info(
                     "native_http phase=%s evidence=%s",
@@ -1323,6 +1364,15 @@ async def _invoke(
                     json.dumps(event, sort_keys=True),
                 )
             if "error" in result:
+                if result.get("evidence_unavailable"):
+                    # Never include a worker exception's text: it can contain private evidence.
+                    raise EvidenceUnavailable(
+                        f"{phase} could not read complete evidence"
+                    )
+                if result.get("world_error") == EvidenceUnavailable.__name__:
+                    raise EvidenceUnavailable(
+                        "the world's action log could not be read"
+                    )
                 error_types = {
                     error.__name__: error
                     for error in (
@@ -1350,23 +1400,28 @@ async def _invoke(
         # the event loop afterward, where real suspension/cancellation actually works — this is
         # the kept "awaitable" branch.
         loop = asyncio.get_running_loop()
-        result = await loop.run_in_executor(executor, _run)
-        if inspect.isawaitable(result):
-            from .world.handler_child import (
-                should_propagate_authored_exception,
-                track_interrupt,
-            )
+        with contextlib.ExitStack() as stack:
+            phase_args = args
+            if phase == "check" and len(args) > 1 and isinstance(args[1], Sequence):
+                calls = stack.enter_context(check_calls(args[1]))
+                phase_args = (args[0], calls, *args[2:])
+            result = await loop.run_in_executor(executor, _run, phase_args)
+            if inspect.isawaitable(result):
+                from .world.handler_child import (
+                    should_propagate_authored_exception,
+                    track_interrupt,
+                )
 
-            with track_interrupt() as interrupted:
-                try:
-                    result = await result
-                except (SystemExit, KeyboardInterrupt, GeneratorExit) as exc:
-                    if should_propagate_authored_exception(
-                        exc, interrupted=interrupted()
-                    ):
-                        raise
-                    raise _PhaseCrashed(phase, exc) from exc
-        return result
+                with track_interrupt() as interrupted:
+                    try:
+                        result = await result
+                    except (SystemExit, KeyboardInterrupt, GeneratorExit) as exc:
+                        if should_propagate_authored_exception(
+                            exc, interrupted=interrupted()
+                        ):
+                            raise
+                        raise _PhaseCrashed(phase, exc) from exc
+            return result
 
     loop = asyncio.get_running_loop()
     started = loop.time()
@@ -1387,7 +1442,9 @@ async def _invoke(
         # own accepted tradeoff; its world is discarded rather than reused (M13).
         raise _PhaseTimeout(phase) from exc
     except EvidenceUnavailable as exc:
-        raise _PhaseEvidenceUnavailable(phase, exc) from exc
+        if phase == "check":
+            raise _PhaseEvidenceUnavailable(phase, exc) from exc
+        raise _PhaseCrashed(phase, exc) from exc
     except WorldUnavailable as exc:
         raise _PhaseWorldGone(phase, exc) from exc
     except WorldStateTooLarge as exc:
@@ -1472,7 +1529,8 @@ async def _run_phase(
     except _PhaseWorldGone as exc:
         return _PhaseResult(None, _failure("world_unavailable", str(exc.cause)))
     except _PhaseMisuse as exc:
-        return _PhaseResult(None, _failure("world_usage", str(exc.cause)))
+        code = getattr(exc.cause, "code", None) or "world_usage"
+        return _PhaseResult(None, _failure(str(code), str(exc.cause)))
     except _PhaseStateTooLarge as exc:
         return _PhaseResult(None, _failure("state_too_large", str(exc.cause)))
     except _PhaseCrashed as exc:
@@ -1518,11 +1576,13 @@ class NoWorldsAvailable(RuntimeError):
         message: str,
         *,
         reason: str = "exhausted",
+        cause: FailureCause | None = None,
         code: str | None = None,
         domain: FailureDomain | None = None,
     ) -> None:
         super().__init__(message)
         self.reason = reason
+        self.cause = cause
         self.code = code
         self.domain = domain
 
@@ -1615,10 +1675,24 @@ class WorldPool:
         # shielded for the same reason as `_teardown_task`.
         self._provider_cleanup_task: asyncio.Task[list[str]] | None = None
 
+    def invariant_failures(self, scenario_key: str) -> list[str]:
+        """Invariant names recorded for this scenario on the sealed runtime."""
+        from .bundle_v2 import SCENARIO_INVARIANT_FAILURES
+
+        metadata = getattr(self._bundle, "metadata", None)
+        if not isinstance(metadata, Mapping):
+            return []
+        failures = metadata.get(SCENARIO_INVARIANT_FAILURES)
+        if not isinstance(failures, Mapping):
+            return []
+        return list(failures.get(scenario_key) or ())
+
     def call_file(self, world_index: int) -> Path:
         return simulation_call_file(self._work_directory, world_index)
 
-    def policy_calls(self, episode: str, attempt: int | str | None = None) -> int | None:
+    def policy_calls(
+        self, episode: str, attempt: int | str | None = None
+    ) -> int | None:
         """RL path B: the model calls the trainer's relay forwarded for `episode`; None when the run has none."""
         counter = getattr(self._provisioner, "policy_calls", None)
         if counter is None:
@@ -1643,6 +1717,19 @@ class WorldPool:
             except TypeError:
                 pass
         return counter(episode)
+
+    def open_policy_relay(
+        self,
+        call_file: Path,
+        limits: Any = None,
+        *,
+        translate_responses: bool = True,
+    ) -> Any:
+        """RL path B: open a per-trial PolicyRelay via the provisioner (key stays in provider/relay)."""
+        opener = getattr(self._provisioner, "open_policy_relay", None)
+        if opener is None:
+            raise RuntimeError("provisioner does not support open_policy_relay")
+        return opener(call_file, limits, translate_responses=translate_responses)
 
     def can_snapshot_world_database(self, runtime: EnvironmentRuntime) -> bool:
         """Whether the provisioner's Postgres engine for ``runtime`` is job-shared and survives resets."""
@@ -1877,11 +1964,18 @@ class WorldPool:
                                 only_code, only_domain = only
                                 if only_domain in _SECTION_2F_NEVER_RETRIED:
                                     code, domain = only_code, only_domain
+                        causes = {
+                            getattr(self._runtimes[index], "unhealthy_cause", None)
+                            if index not in self._down_codes
+                            else None
+                            for index in self._down
+                        }
                         raise NoWorldsAvailable(
                             f"{len(self._down)}/{len(self._runtimes)} worlds unhealthy, "
                             f"none available outside {sorted(exclude)}",
                             code=code,
                             domain=domain,
+                            cause=causes.pop() if len(causes) == 1 else None,
                         )
                     if not wait:
                         raise NoWorldsAvailable(
@@ -2273,7 +2367,7 @@ class WorldPool:
 
     async def _destroy_provider_targets(self) -> list[str]:
         # Optional on the provisioner, like `stop_process`: not part of `WorldProvisioner`.
-        destroy = getattr(self._provisioner, "destroy_provider_targets")
+        destroy = self._provisioner.destroy_provider_targets
         async with self._state_lock:
             task = self._reconcile_task
         if task is not None:
@@ -2491,10 +2585,9 @@ def _unjudged(sub_goals: Sequence[SubGoal]) -> tuple[SubGoalResult, ...]:
     )
 
 
-_LEAK_HEADROOM = (
-    10  # R1: spine §1's hosted `scenario_count` admission range is 1..10 -- the most
-)
-# phase threads that can ever be simultaneously abandoned (leaked) in one job.
+# Bounded headroom for abandoned (leaked) phase threads in one job; kept
+# proportional to pool parallelism rather than scaling linearly with scenario count.
+_LEAK_HEADROOM = 16
 
 
 def _abort_from_no_worlds(exc: NoWorldsAvailable) -> ReceiptFailure:
@@ -2506,8 +2599,18 @@ def _abort_from_no_worlds(exc: NoWorldsAvailable) -> ReceiptFailure:
             stage=HarnessStage.RUNNING.value,
             code=exc.code,
             message=_truncate(str(exc)),
+            cause=exc.cause,
         )
-    return _failure("world_pool_exhausted", str(exc))
+    if exc.cause is FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED:
+        return ReceiptFailure(
+            domain=FailureDomain.ENVIRONMENT.value,
+            stage=HarnessStage.RUNNING.value,
+            code="spawn_failed",
+            message=_truncate(str(exc)),
+            cause=exc.cause,
+        )
+    failure = _failure("world_pool_exhausted", str(exc))
+    return replace(failure, cause=exc.cause)
 
 
 @dataclass
@@ -2566,7 +2669,11 @@ def _takes_keyword(fn: Any, keyword: str) -> bool:
 def _resolve_rl_attempt(rl_attempt: int | None) -> int | None:
     if rl_attempt is None:
         return None
-    if isinstance(rl_attempt, bool) or not isinstance(rl_attempt, int) or rl_attempt < 1:
+    if (
+        isinstance(rl_attempt, bool)
+        or not isinstance(rl_attempt, int)
+        or rl_attempt < 1
+    ):
         raise ValueError(f"rl_attempt must be a positive integer, got {rl_attempt!r}")
     return rl_attempt
 
@@ -2602,6 +2709,8 @@ class HostedScheduler:
         simulated_sites: Sequence[Mapping[str, Any]] | None = None,
         rl_attempt: int | None = None,
         judge_max_concurrency: int | None = None,
+        pinned_clock: bool = True,
+        today: Callable[[], date] | None = None,
     ) -> None:
         self._rl_attempt = _resolve_rl_attempt(rl_attempt)
         self._pool = pool
@@ -2612,6 +2721,16 @@ class HostedScheduler:
             if simulated_sites is not None
             else list(getattr(pool, "simulated_sites", ()))
         )
+        # The bundle was composed from sealed releases (a prebuilt environment and its suite): its world runs at the
+        # clock it was sealed with, so the dates its scenarios fix stay consistent and are never held as passed.
+        # True unless the caller says otherwise, so a caller that does not wire it never holds a prebuilt world.
+        self._pinned_clock = pinned_clock
+        # Worlds whose clock read overran and left its thread running on them: discarded once their trial ends.
+        self._abandoned_reads: set[int] = set()
+        # The run's date, injected so a test never depends on the wall clock.
+        self._today = today or (lambda: datetime.now(timezone.utc).date())
+        # The date the run's dates are moved to, read once with its first trial so every scenario agrees.
+        self._run_day: date | None = None
         # Each declared worker's name as its framework spells it in spans, {worker id: name}.
         self._worker_names = dict(worker_names or {})
         # Each declared worker the app serves as its own process, {worker id: process name}: past its deadline the
@@ -2770,28 +2889,41 @@ class HostedScheduler:
                 task.cancel()
                 raise CallCancelled()
 
+    def _default_judge_max_concurrency(self) -> int:
+        parallelism = getattr(self._pool, "effective_size", 1)
+        if (
+            not isinstance(parallelism, int)
+            or isinstance(parallelism, bool)
+            or parallelism < 1
+        ):
+            return 1
+        return max(1, min(parallelism, DEFAULT_JUDGE_MAX_CONCURRENCY_CAP))
+
     def _resolve_judge_max_concurrency(self) -> int:
         if self._judge_max_concurrency_override is not None:
             return self._judge_max_concurrency_override
+        default_concurrency = self._default_judge_max_concurrency()
         raw = os.environ.get(JUDGE_MAX_CONCURRENCY_ENV, "").strip()
         if raw:
             try:
                 parsed = int(raw)
             except ValueError:
                 logger.warning(
-                    "invalid %s=%r; falling back to default judge concurrency (1)",
+                    "invalid %s=%r; falling back to default judge concurrency (%d)",
                     JUDGE_MAX_CONCURRENCY_ENV,
                     raw,
+                    default_concurrency,
                 )
             else:
                 if parsed >= 1:
                     return parsed
                 logger.warning(
-                    "non-positive %s=%r; falling back to default judge concurrency (1)",
+                    "non-positive %s=%r; falling back to default judge concurrency (%d)",
                     JUDGE_MAX_CONCURRENCY_ENV,
                     raw,
+                    default_concurrency,
                 )
-        return 1
+        return default_concurrency
 
     async def _judge_jointly(
         self,
@@ -2843,18 +2975,15 @@ class HostedScheduler:
         # thread at once (world-handle-interface.md: "its thread leaks, bounded by scenario
         # count").
         self._executor = ThreadPoolExecutor(
-            # `_LEAK_HEADROOM` alone assumes spine §1's `scenario_count` admission cap (<=10) —
-            # widen for whatever `scenarios` actually holds, or an over-cap job's overflow
-            # scenarios find the executor saturated and report `driver_crashed` for a phase that
-            # was queued, not run.
-            max_workers=max(
-                self._pool.effective_size + _LEAK_HEADROOM, len(scenarios) + 1
-            ),
+            # Size from pool parallelism plus bounded leak headroom so large suites
+            # (e.g. thousands of scenarios) never allocate a thread per scenario.
+            max_workers=self._pool.effective_size + _LEAK_HEADROOM,
             thread_name_prefix="hosted-scenario",
         )
         try:
             # Per-run semaphore so concurrent or sequential `run()` calls never share loop-bound state.
-            judge_semaphore = asyncio.Semaphore(self._resolve_judge_max_concurrency())
+            judge_concurrency = self._resolve_judge_max_concurrency()
+            judge_semaphore = asyncio.Semaphore(judge_concurrency)
 
             async def worker(index: int, scenario: Scenario) -> None:
                 # `self._pool.fenced` is the same stop-path as `abort_holder`/`cancel_requested`
@@ -2909,7 +3038,25 @@ class HostedScheduler:
                         call=context.call,
                     )
 
-            tasks = [asyncio.create_task(worker(i, s)) for i, s in enumerate(scenarios)]
+            scenario_iter = iter(enumerate(scenarios))
+            # Allow world slots + off-slot judging + one waiting-to-judge handoff to overlap
+            # without allocating one asyncio.Task per scenario for large suites.
+            worker_count = min(
+                len(scenarios),
+                max(1, self._pool.effective_size) + judge_concurrency + 1,
+            )
+
+            async def consumer() -> None:
+                for index, scenario in scenario_iter:
+                    if (
+                        abort_holder[0] is not None
+                        or self._pool.fenced is not None
+                        or self._cancel_requested()
+                    ):
+                        return
+                    await worker(index, scenario)
+
+            tasks = [asyncio.create_task(consumer()) for _ in range(worker_count)]
             watcher = asyncio.create_task(self._watch_for_stop())
             try:
                 if tasks:
@@ -2989,9 +3136,7 @@ class HostedScheduler:
             except Exception:  # noqa: BLE001
                 pass
 
-    def _release_uploaded(
-        self, files: Iterable[tuple[str | None, str | Path]]
-    ) -> None:
+    def _release_uploaded(self, files: Iterable[tuple[str | None, str | Path]]) -> None:
         """Hosted only: remove media the platform acked or permanently refused. Local sinks keep every file."""
         acknowledged = getattr(self._outbound, "acknowledged", None)
         if not callable(acknowledged):
@@ -3240,10 +3385,15 @@ class HostedScheduler:
                         "tool_calls": [],
                     },
                 )
+                if leased_world is not None:
+                    await self._pool.release(world_index)
+                    leased_world = None
                 await self._emit(self._outbound.receipt(receipt), what="receipt")
                 return receipt
 
             assert self._benchmark_release_path is not None
+            episode = getattr(scenario, "call_execution_id", None)
+            attempted_fn = getattr(self._pool, "policy_attempted_calls", None)
             current_attempt = attempt
             while True:
                 context.attempt = current_attempt
@@ -3260,23 +3410,105 @@ class HostedScheduler:
                     getattr(scenario, "source_scenario_key", None)
                     or scenario.scenario_key
                 )
-                dispatched = await asyncio.to_thread(
-                    dispatch_benchmark_world_trial,
-                    self._benchmark_release_path,
-                    benchmark_task_id,
-                    self._benchmark_agent_driver,
-                    suite_path=self._benchmark_suite_path,
-                    expected_suite_digest=self._benchmark_expected_suite_digest,
-                    user_simulator_driver=self._benchmark_user_simulator_driver,
-                    require_user_simulator_for_tau2=True,
-                    expose_http_tool_door=True,
-                    scenario_id=scenario.scenario_id,
-                    receipt_scenario_key=scenario.scenario_key,
-                    scenario_attempt=current_attempt,
-                    world_index=world_index,
-                    leased_runtime=leased_runtime,
+                # D4/D5: build attempt_id & write call file for benchmark-world Path B runs.
+                attempt_id: str | None = (
+                    f"{self._rl_attempt}.{current_attempt}"
+                    if self._rl_attempt is not None
+                    else None
                 )
+                policy_calls_before = (
+                    self._pool.policy_calls(episode)
+                    if (episode and self._pool is not None)
+                    else None
+                )
+                policy_attempted_before = (
+                    attempted_fn(episode)
+                    if (episode and attempted_fn is not None)
+                    else None
+                )
+                bench_call_file_path = (
+                    self._pool.call_file(world_index)
+                    if self._pool is not None
+                    else None
+                )
+                if episode and bench_call_file_path is not None:
+                    bench_call_file_path.parent.mkdir(parents=True, exist_ok=True)
+                call_file = (
+                    _write_call_file(
+                        bench_call_file_path,
+                        episode,
+                        attempt=attempt_id if attempt_id is not None else current_attempt,
+                    )
+                    if bench_call_file_path is not None
+                    else None
+                )
+                driver_for_attempt = self._benchmark_agent_driver
+                plan_max_turns: int | None = None
+                binder = getattr(self._benchmark_agent_driver, "for_attempt", None)
+                if callable(binder):
+                    driver_for_attempt = binder(
+                        scenario, attempt_id if attempt_id is not None else str(current_attempt)
+                    )
+                    driver_plan = getattr(self._benchmark_agent_driver, "plan", None)
+                    if driver_plan is not None and getattr(driver_plan, "max_calls", None) is not None:
+                        plan_max_turns = int(driver_plan.max_calls)
+                try:
+                    dispatched = await asyncio.to_thread(
+                        dispatch_benchmark_world_trial,
+                        self._benchmark_release_path,
+                        benchmark_task_id,
+                        driver_for_attempt,
+                        suite_path=self._benchmark_suite_path,
+                        expected_suite_digest=self._benchmark_expected_suite_digest,
+                        user_simulator_driver=self._benchmark_user_simulator_driver,
+                        require_user_simulator_for_tau2=True,
+                        max_turns=plan_max_turns,
+                        expose_http_tool_door=True,
+                        scenario_id=scenario.scenario_id,
+                        receipt_scenario_key=scenario.scenario_key,
+                        scenario_attempt=current_attempt,
+                        world_index=world_index,
+                        leased_runtime=leased_runtime,
+                    )
+                finally:
+                    _remove_call_file(call_file)
                 receipt = dispatched["receipt"]
+                # D5: pass receipt through _with_policy_calls using calls_after / attempted_after.
+                if (
+                    receipt.call is not None
+                    and receipt.call.policy_calls is not None
+                ):
+                    receipt = self._with_policy_calls(
+                        receipt,
+                        episode,
+                        0,
+                        attempted_before=0,
+                        attempt_id=attempt_id,
+                        calls_after=receipt.call.policy_calls,
+                        attempted_after=(
+                            receipt.call.policy_attempted_calls
+                            if receipt.call.policy_attempted_calls is not None
+                            else receipt.call.policy_calls
+                        ),
+                    )
+                else:
+                    policy_calls_after = (
+                        self._pool.policy_calls(episode) if episode else None
+                    )
+                    policy_attempted_after = (
+                        attempted_fn(episode)
+                        if (episode and attempted_fn is not None)
+                        else None
+                    )
+                    receipt = self._with_policy_calls(
+                        receipt,
+                        episode,
+                        policy_calls_before or 0,
+                        attempted_before=policy_attempted_before or 0,
+                        attempt_id=attempt_id,
+                        calls_after=policy_calls_after,
+                        attempted_after=policy_attempted_after,
+                    )
                 context.call = receipt.call
                 if (
                     dispatched.get("retryable")
@@ -3285,6 +3517,9 @@ class HostedScheduler:
                 ):
                     current_attempt += 1
                     continue
+                if leased_world is not None:
+                    await self._pool.release(world_index)
+                    leased_world = None
                 await self._emit(self._outbound.receipt(receipt), what="receipt")
                 return receipt
         finally:
@@ -3382,7 +3617,9 @@ class HostedScheduler:
             policy_calls_before = self._pool.policy_calls(episode) if episode else None
             attempted_fn = getattr(self._pool, "policy_attempted_calls", None)
             policy_attempted_before = (
-                attempted_fn(episode) if (episode and attempted_fn is not None) else None
+                attempted_fn(episode)
+                if (episode and attempted_fn is not None)
+                else None
             )
             attempt_id: str | None = (
                 f"{self._rl_attempt}.{attempt}"
@@ -3422,6 +3659,9 @@ class HostedScheduler:
                     )
             finally:
                 _remove_call_file(call_file)
+            # Taken before any await: this world is still this trial's alone.
+            read_abandoned = world_index in self._abandoned_reads
+            self._abandoned_reads.discard(world_index)
 
             if isinstance(outcome, _DeferredJudge):
                 deferred = outcome
@@ -3436,7 +3676,12 @@ class HostedScheduler:
                     )
                     # Release the world slot BEFORE async LLM judging so the next scenario's world
                     # reset and call overlap judging instead of idling behind judge latency.
-                    await self._pool.release(world_index)
+                    if read_abandoned:
+                        await self._pool.mark_unhealthy(
+                            world_index, cause=CLOCK_READ_ABANDONED
+                        )
+                    else:
+                        await self._pool.release(world_index)
                     world_resolved = True
                     if self._pool.fenced is not None:
                         return None
@@ -3452,6 +3697,7 @@ class HostedScheduler:
                         judged_pending=deferred.judged_pending,
                         checked=deferred.checked,
                         broken_failure=None,
+                        lacking_evidence=deferred.lacking_evidence,
                         note=deferred.note,
                         evidence=True,
                         surface_browser=None,
@@ -3459,7 +3705,7 @@ class HostedScheduler:
                         visual_recorder=None,
                         pre_dom_snap=None,
                         judge_semaphore=active_semaphore,
-                        judge_permit_held=True,
+                        judge_permit_held=deferred.release_judge_permit is not None,
                     )
                 finally:
                     try:
@@ -3500,9 +3746,14 @@ class HostedScheduler:
                 # R6: `mark_unhealthy()` itself emits `world_unhealthy` now (every demotion path
                 # goes through it) — no separate emit needed here.
                 if not world_resolved:
-                    if outcome.mark_unhealthy:
+                    if outcome.mark_unhealthy or read_abandoned:
                         await self._pool.mark_unhealthy(
-                            world_index, cause=outcome.failure.message
+                            world_index,
+                            cause=(
+                                outcome.failure.message
+                                if outcome.mark_unhealthy
+                                else CLOCK_READ_ABANDONED
+                            ),
                         )
                     else:
                         await self._pool.release(world_index)
@@ -3586,7 +3837,7 @@ class HostedScheduler:
             # world is fine) or a non-retryable fault from `_fault()`. For the latter, an
             # exception/overrun code means the world is half-applied and must be discarded rather
             # than handed to the next scenario; `ready_not_ready` is a clean verdict and keeps
-            # `release()`.
+            # `release()`. A world whose clock read was abandoned is discarded the same way.
             if not world_resolved:
                 if (
                     outcome.failure is not None
@@ -3594,6 +3845,10 @@ class HostedScheduler:
                 ):
                     await self._pool.mark_unhealthy(
                         world_index, cause=outcome.failure.message
+                    )
+                elif read_abandoned:
+                    await self._pool.mark_unhealthy(
+                        world_index, cause=CLOCK_READ_ABANDONED
                     )
                 else:
                     await self._pool.release(world_index)
@@ -3613,6 +3868,12 @@ class HostedScheduler:
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("visual artifact upload failed: %s", exc)
             await self._emit(self._outbound.receipt(outcome), what="receipt")
+            if (
+                outcome.failure is not None
+                and outcome.failure.code in _ABORT_RUN_FAILURE_CODES
+                and abort_holder[0] is None
+            ):
+                abort_holder[0] = outcome.failure
             return outcome
         finally:
             try:
@@ -3657,6 +3918,19 @@ class HostedScheduler:
             "world_index": world_index,
             "scenario_attempt": attempt,
         }
+        source_key = getattr(scenario, "source_scenario_key", None) or scenario.scenario_key
+        invariant_reader = getattr(self._pool, "invariant_failures", None)
+        if broken := (invariant_reader(source_key) if callable(invariant_reader) else ()):
+            return self._fault(
+                scenario,
+                world_index,
+                attempt,
+                _failure(
+                    "ready_not_ready",
+                    "Source data invariants failed: " + ", ".join(broken),
+                ),
+                sub_goals=_unjudged(scenario.sub_goals),
+            )
         reset_ms_reader = getattr(self._pool, "last_reset_ms", None)
         reset_ms = reset_ms_reader(world_index) if callable(reset_ms_reader) else None
         before_setup = getattr(self._call_runner, "before_setup", None)
@@ -3755,13 +4029,36 @@ class HostedScheduler:
                 sub_goals=_unjudged(scenario.sub_goals),
             )
 
+        # A stopped run never waits on the world's clock.
+        passed: list[str] = []
+        if not self._cancel_requested():
+            scenario, passed = await self._at_run_date(
+                scenario, world, read_only, world_index
+            )
         if self._cancel_requested():
-            # Stopped before this call started: nothing ran, nothing to seal.
+            # Stopped before this call started: nothing ran, nothing to seal. A stop wins over a date hold, so a
+            # stopped run reads as cancelled.
             return self._fault(
                 scenario,
                 world_index,
                 attempt,
                 _failure(USER_CANCELED, USER_CANCELED_MESSAGE),
+                sub_goals=_unjudged(scenario.sub_goals),
+                call=None,
+                retry=False,
+            )
+        if passed:
+            # Fixes a date the run's date has passed, so no agent can pass it: held, every check unmeasured, and no
+            # call is placed for it.
+            return self._fault(
+                scenario,
+                world_index,
+                attempt,
+                _failure(
+                    SCENARIO_DATES_PASSED,
+                    "inconclusive: scenario problem, not the agent's: "
+                    + "; ".join(passed),
+                ),
                 sub_goals=_unjudged(scenario.sub_goals),
                 call=None,
                 retry=False,
@@ -3843,6 +4140,7 @@ class HostedScheduler:
                         if minimal_persona:
                             scenario_persona = minimal_persona
 
+                    surface_task_for_rec = getattr(scenario, "surface_task", None)
                     visual_recorder = VisualRecorder(
                         visual_dir,
                         surface=surface_kind,
@@ -3853,6 +4151,9 @@ class HostedScheduler:
                         scenario_key=scenario.scenario_key,
                         task=scenario_task,
                         persona=scenario_persona,
+                        exact_change_check=bool(
+                            getattr(surface_task_for_rec, "document", None)
+                        ),
                     )
                     context.visual_recorder = visual_recorder
                     if surface_desktop is not None:
@@ -3974,11 +4275,14 @@ class HostedScheduler:
                 # Ack-exhaustion -> `voice_dispatch_unacknowledged` (infrastructure, retried once on a
                 # fresh world like `call_failed`); everything else stays the byte-unchanged
                 # `call_failed`.
+                failure = _failure(code, str(exc), details=details)
+                if exc.cause is not None:
+                    failure = replace(failure, cause=exc.cause)
                 return self._fault(
                     scenario,
                     world_index,
                     attempt,
-                    _failure(code, str(exc), details=details),
+                    failure,
                     sub_goals=_unjudged(scenario.sub_goals),
                     call=call,
                     retry=False if code in _NOT_RUN_AGAIN else None,
@@ -4077,14 +4381,20 @@ class HostedScheduler:
         calls = graded_calls(
             call_outcome.calls
         )  # m12: `folder.py::_RUNNABLE` expects a list, not a tuple.
+        requires_tool_evidence = getattr(scenario, "requires_tool_evidence", True)
+        if getattr(scenario, "starts_with", None) and not getattr(
+            self._call_runner, "sends_starts_with", False
+        ):
+            # Without the event this is an ordinary call: its sub-goals still need their tool evidence.
+            requires_tool_evidence = getattr(
+                scenario, "needs_tool_action", requires_tool_evidence
+            )
         if not calls and (
             call_outcome.tool_capture_failed
+            or call_outcome.failure_cause is not None
             or (
                 not call_outcome.evidence_collected
-                and (
-                    self._require_tool_workflow
-                    or getattr(scenario, "requires_tool_evidence", True)
-                )
+                and (self._require_tool_workflow or requires_tool_evidence)
             )
         ):
             # M10: unconditioned on `turns` — an empty list must never reach checks regardless of
@@ -4093,11 +4403,15 @@ class HostedScheduler:
             # harness itself wrote, or the agent's own where its tracer covers every declared
             # tool, was read in full (`evidence_collected`): then no call is a
             # result, and the scenario is graded. A scenario that needs no tool call still stops
-            # here when capture failed: a call nothing recorded can hold what its claim forbids.
+            # here when capture failed or a closed voice silence cause was classified.
             evidence_message = (
                 "tool capture failed for this scenario's call"
                 if call_outcome.tool_capture_failed
-                else "no tool calls were captured for this scenario's call"
+                else (
+                    "the voice agent never spoke during this scenario's call"
+                    if call_outcome.failure_cause is FailureCause.VOICE_AGENT_NEVER_SPOKE
+                    else "no tool calls were captured for this scenario's call"
+                )
             )
             evidence_details: dict[str, Any] | None = None
             if call_outcome.blocked_egress_notes:
@@ -4115,6 +4429,8 @@ class HostedScheduler:
                 evidence_message,
                 details=evidence_details,
             )
+            if call_outcome.failure_cause is not None:
+                failure = replace(failure, cause=call_outcome.failure_cause)
             return _Retry(
                 failure,
                 sub_goals=_unjudged(scenario.sub_goals),
@@ -4174,6 +4490,7 @@ class HostedScheduler:
         sub_goal_results: list[SubGoalResult] = []
         judged_pending: list[tuple[int, Any]] = []
         checked: dict[int, _Verdict] = {}
+        lacking_evidence: set[str] = set()
         check_handle = world.read_only()
         broken_failure: ReceiptFailure | None = None
         for goal in scenario.sub_goals:
@@ -4300,6 +4617,7 @@ class HostedScheduler:
             if outcome.unmeasured is not None and (
                 not goal.judged or getattr(goal, "both", False)
             ):
+                lacking_evidence.add(goal.name)
                 # The check read the world's action log and the log could not be read: no verdict on missing evidence.
                 sub_goal_results.append(
                     SubGoalResult(
@@ -4364,19 +4682,34 @@ class HostedScheduler:
                     reason=f"{UNMEASURED}the call left no words, actions or recording to judge it from",
                     judged=True,
                 )
-        has_task_sub_goal = any(
-            (getattr(goal, "subject", "task") or "task") == "task"
-            for goal in scenario.sub_goals
-        )
         if (
             judged_pending
             and evidence
             and broken_failure is None
-            and has_task_sub_goal
             and surface_browser is None
             and surface_desktop is None
             and visual_recorder is None
         ):
+            from .world.observation import ObservationWorld
+
+            # ObservationWorld holds no live database or scratch clone, so release the leased
+            # world immediately before acquiring the judge semaphore in `_settle_judged_and_decide`.
+            if isinstance(check_handle, ObservationWorld):
+                return _DeferredJudge(
+                    scenario=scenario,
+                    world_index=world_index,
+                    attempt=attempt,
+                    call_outcome=call_outcome,
+                    calls=calls,
+                    judge_world=check_handle,
+                    cleanup=None,
+                    release_judge_permit=None,
+                    sub_goal_results=sub_goal_results,
+                    judged_pending=judged_pending,
+                    checked=checked,
+                    lacking_evidence=frozenset(lacking_evidence),
+                    note=note,
+                )
             # Acquire the judge permit BEFORE creating a scratch clone so live scratch clones
             # stay strictly bounded by `judge_max_concurrency` (acyclic order: world_index ->
             # judge_semaphore -> clone -> release(world_index) -> judge -> drop -> release permit).
@@ -4395,15 +4728,24 @@ class HostedScheduler:
                         check_handle,
                         allow_postgres_clone=allow_pg_clone,
                     )
-                    if abandoned.is_set() and captured is not None and captured.cleanup is not None:
+                    if (
+                        abandoned.is_set()
+                        and captured is not None
+                        and captured.cleanup is not None
+                    ):
                         try:
                             captured.cleanup()
                         except Exception as exc:  # noqa: BLE001
-                            logger.warning("abandoned judge snapshot cleanup failed: %s", type(exc).__name__)
+                            logger.warning(
+                                "abandoned judge snapshot cleanup failed: %s",
+                                type(exc).__name__,
+                            )
                         return None
                     return captured
 
-                snapshot_task = asyncio.ensure_future(asyncio.to_thread(_capture_snapshot))
+                snapshot_task = asyncio.ensure_future(
+                    asyncio.to_thread(_capture_snapshot)
+                )
                 try:
                     snapshot = await asyncio.shield(snapshot_task)
                 except BaseException:
@@ -4430,6 +4772,7 @@ class HostedScheduler:
                         sub_goal_results=sub_goal_results,
                         judged_pending=judged_pending,
                         checked=checked,
+                        lacking_evidence=frozenset(lacking_evidence),
                         note=note,
                     )
                 return await self._settle_judged_and_decide(
@@ -4444,6 +4787,7 @@ class HostedScheduler:
                     judged_pending=judged_pending,
                     checked=checked,
                     broken_failure=broken_failure,
+                    lacking_evidence=frozenset(lacking_evidence),
                     note=note,
                     evidence=evidence,
                     surface_browser=surface_browser,
@@ -4469,6 +4813,7 @@ class HostedScheduler:
             judged_pending=judged_pending,
             checked=checked,
             broken_failure=broken_failure,
+            lacking_evidence=frozenset(lacking_evidence),
             note=note,
             evidence=evidence,
             surface_browser=surface_browser,
@@ -4492,6 +4837,7 @@ class HostedScheduler:
         judged_pending: list[tuple[int, Any]],
         checked: dict[int, _Verdict],
         broken_failure: ReceiptFailure | None,
+        lacking_evidence: frozenset[str] = frozenset(),
         note: str | None,
         evidence: bool,
         surface_browser: Any,
@@ -4508,7 +4854,7 @@ class HostedScheduler:
         # the contradiction caused; the rest still count against the agent.
         failed_checks: dict[str, bool] = {}
         failed_said: dict[str, str] = {}
-        for slot, (goal, result) in enumerate(zip(scenario.sub_goals, sub_goal_results)):
+        for slot, (goal, result) in enumerate(zip(scenario.sub_goals, sub_goal_results, strict=False)):
             if slot in checked:
                 if checked[slot].held:
                     continue
@@ -4520,7 +4866,7 @@ class HostedScheduler:
             failed_checks[goal.name] = takes_reference(goal.check)
             failed_said[goal.name] = said or ""
         if judged_pending and evidence:
-            # Bound concurrent judge batches (default 1, opt-in higher via ALK_JUDGE_MAX_CONCURRENCY)
+            # Bound concurrent judge batches (default scales with parallelism up to 8, override via ALK_JUDGE_MAX_CONCURRENCY)
             # while early world release overlaps judging with the next scenario's reset + call.
             async with contextlib.AsyncExitStack() as judge_stack:
                 if not judge_permit_held:
@@ -4613,7 +4959,7 @@ class HostedScheduler:
                 verdicts.update(
                     {
                         (subject, g.name): value
-                        for (subject, g, _), value in zip(alone, settled)
+                        for (subject, g, _), value in zip(alone, settled, strict=False)
                     }
                 )
             for slot, goal in judged_pending:
@@ -4718,11 +5064,11 @@ class HostedScheduler:
 
         sub_goal_results = [
             _about_an_actor(goal, result, call_outcome)
-            for goal, result in zip(scenario.sub_goals, sub_goal_results)
+            for goal, result in zip(scenario.sub_goals, sub_goal_results, strict=False)
         ]
         sub_goal_results = [
             replace(result, evidence=_evidence_of(goal, call_outcome))
-            for goal, result in zip(scenario.sub_goals, sub_goal_results)
+            for goal, result in zip(scenario.sub_goals, sub_goal_results, strict=False)
         ]
 
         # Enforce deterministic CUA safety/anti-spoof/canary guards and surface verifiers on
@@ -4793,31 +5139,81 @@ class HostedScheduler:
                 if isinstance(candidate, str) and candidate.strip():
                     scenario_task = candidate.strip()
                     break
-            surface_grade = await asyncio.to_thread(
-                grade_surface,
-                surface_task_obj,
-                browser=surface_browser,
-                desktop=surface_desktop,
-                world=check_handle,
-                world_diff=call_outcome.world_diff,
-                world_state=world_state,
-                claimed_done=claimed_done,
-                state_passed=state_passed,
-                timeline_steps=visual_recorder.entries()
-                if visual_recorder is not None
-                else [],
-                transcript=transcript_text,
-                pre_browser_snap=pre_dom_snap,
-                final_reply=last_reply,
-                actor_committed=actor_committed,
-                live_web=is_live_web,
-                visual_dir=(
-                    visual_recorder.output_dir if visual_recorder is not None else None
-                ),
-                provider_disconnect=provider_disconnect,
-                task_text=scenario_task or "",
-                scenario_key=scenario.scenario_key,
-            )
+            surface_artifacts = None
+            reference_document: Mapping[str, Any] | None = None
+            ephemeral_artifacts_dir: Path | None = None
+            doc_spec = getattr(surface_task_obj, "document", None)
+            try:
+                if isinstance(doc_spec, Mapping):
+                    from .surface_artifacts import capture_document
+
+                    if visual_recorder is not None and getattr(visual_recorder, "output_dir", None):
+                        artifacts_dir = visual_recorder.output_dir
+                    else:
+                        ephemeral_artifacts_dir = Path(
+                            tempfile.mkdtemp(prefix="alk-hosted-cua-artifacts-")
+                        )
+                        artifacts_dir = ephemeral_artifacts_dir
+                    surface_artifacts = await asyncio.to_thread(
+                        capture_document,
+                        doc_spec,
+                        world=world,
+                        browser=surface_browser,
+                        desktop=surface_desktop,
+                        output=artifacts_dir,
+                    )
+                    if visual_recorder is not None and surface_artifacts is not None:
+                        if isinstance(surface_artifacts.document, Mapping) and hasattr(
+                            visual_recorder, "set_document_layers"
+                        ):
+                            raw_elements = surface_artifacts.document.get("elements")
+                            visual_recorder.set_document_layers(
+                                raw_elements
+                                if isinstance(raw_elements, Sequence)
+                                and not isinstance(raw_elements, (str, bytes))
+                                else []
+                            )
+                        for art_file in surface_artifacts.files:
+                            if art_file.role == "render" and hasattr(
+                                visual_recorder, "record_final_render"
+                            ):
+                                render_path = surface_artifacts.root / art_file.path
+                                if render_path.is_file():
+                                    visual_recorder.record_final_render(render_path.read_bytes())
+                    reference_document = _extract_hosted_reference_document(scenario)
+
+                surface_grade = await asyncio.to_thread(
+                    grade_surface,
+                    surface_task_obj,
+                    browser=surface_browser,
+                    desktop=surface_desktop,
+                    world=check_handle,
+                    world_diff=call_outcome.world_diff,
+                    world_state=world_state,
+                    claimed_done=claimed_done,
+                    state_passed=state_passed,
+                    timeline_steps=visual_recorder.entries()
+                    if visual_recorder is not None
+                    else [],
+                    transcript=transcript_text,
+                    pre_browser_snap=pre_dom_snap,
+                    final_reply=last_reply,
+                    actor_committed=actor_committed,
+                    live_web=is_live_web,
+                    visual_dir=(
+                        visual_recorder.output_dir if visual_recorder is not None else None
+                    ),
+                    provider_disconnect=provider_disconnect,
+                    task_text=scenario_task or "",
+                    scenario_key=scenario.scenario_key,
+                    surface_artifacts=surface_artifacts,
+                    reference_document=reference_document,
+                )
+            finally:
+                if ephemeral_artifacts_dir is not None:
+                    import shutil
+
+                    shutil.rmtree(ephemeral_artifacts_dir, ignore_errors=True)
             cua_guards = surface_grade.guards
             surface_evaluations.extend(surface_grade.evaluations)
             sub_goal_results.extend(surface_grade.sub_goals)
@@ -4876,10 +5272,11 @@ class HostedScheduler:
                 goal.name
                 for goal in scenario.sub_goals
                 if _missing_evidence(goal, call_outcome)
-            ),
+            )
+            | lacking_evidence,
         )
         if not decision.graded:
-            ungraded_message = decision.failure_detail or ""
+            ungraded_message = decision.operator_detail or decision.failure_detail or ""
             ungraded_details: dict[str, Any] | None = None
             if call_outcome.blocked_egress_notes:
                 ungraded_message = append_egress_blocked_note(
@@ -4948,9 +5345,7 @@ class HostedScheduler:
         ):
             return outcome
         calls = (
-            self._pool.policy_calls(episode)
-            if calls_after is _UNSET
-            else calls_after
+            self._pool.policy_calls(episode) if calls_after is _UNSET else calls_after
         )
         if calls is None:
             return outcome
@@ -5003,6 +5398,145 @@ class HostedScheduler:
                 )
         return replace(outcome, call=updated_call)
 
+    async def _passed_dates(
+        self, scenario: Scenario, world: ReadOnlyWorld, world_index: int
+    ) -> list[str]:
+        """What the scenario's reference fixes that the run's date has passed, on a world that records its own clock
+        and was not composed from sealed releases (`pinned_clock`). Best effort: anything that goes wrong reading the
+        clock reads as no clock, so this never faults a trial. A read that overran its budget left its thread running
+        on the world, so the world is marked to be discarded once the trial ends (M13), never reused."""
+        if self._pinned_clock:
+            return []
+        try:
+            solution = getattr(scenario, "solution", None) or ()
+            run_date = self._today()
+            if not may_have_passed(solution, run_date=run_date):
+                # No fixed date is behind the run's date: nothing to check, so the world is not read.
+                return []
+            state = await self._clock_state(world, world_index)
+            world_now = clock_date(state.get("clock"))
+            return passed_dates(solution, run_date=run_date, world_now=world_now)
+        except Exception as exc:  # noqa: BLE001 - a world with no readable clock is checked for nothing
+            logger.info(
+                "scenario %s: world clock not read (%s); its dates are not checked",
+                scenario.scenario_key,
+                type(exc).__name__,
+            )
+            return []
+
+    async def _clock_state(self, world: ReadOnlyWorld, world_index: int) -> Any:
+        """The world's clock table, read within `CLOCK_READ_TIMEOUT_SECONDS`; raises when it cannot be read."""
+        started, finished = threading.Event(), threading.Event()
+
+        def read_clock() -> Any:
+            started.set()
+            try:
+                return world.state("clock")
+            finally:
+                finished.set()
+
+        loop = asyncio.get_running_loop()
+        try:
+            return await asyncio.wait_for(
+                loop.run_in_executor(self._executor, read_clock),
+                timeout=CLOCK_READ_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            # Only a read still running left a thread on the world: one never started was cancelled in the
+            # queue, and a timeout the read raised itself ended with it.
+            if started.is_set() and not finished.is_set():
+                self._abandoned_reads.add(world_index)
+            raise
+
+    async def _at_run_date(
+        self,
+        scenario: Scenario,
+        world: World,
+        read_only: ReadOnlyWorld,
+        world_index: int,
+    ) -> tuple[Scenario, list[str]]:
+        """The scenario to run, and what still holds it.
+
+        Under a runner that can tell its caller (`shift_dates`), an authored world whose
+        reference fixes a date the run has passed is moved by whole weeks to the run's date
+        (`scenario_clock`), noted for this trial alone (its execution key). Nothing moves
+        while no fixed date has passed. A move that cannot be made whole holds the trial as
+        before; one that failed after writing also discards the world. A `{date:...}` token
+        the run cannot render holds the trial."""
+        hook = getattr(self._call_runner, "shift_dates", None)
+        tokens = has_tokens(scenario)
+        if hook is None or (self._pinned_clock and not tokens):
+            passed = await self._passed_dates(scenario, read_only, world_index)
+            return scenario, passed or ([TOKENS_HELD] if tokens else [])
+        keys = (scenario.scenario_key,)
+        hook(keys, None, 0)
+        if self._run_day is None:
+            self._run_day = self._today()
+        solution = getattr(scenario, "solution", None) or ()
+        if not tokens and not may_have_passed(solution, run_date=self._run_day):
+            # No fixed date is behind the run's date: the world is not even read.
+            return scenario, []
+        try:
+            anchor = anchor_of(await self._clock_state(read_only, world_index))
+        except Exception as exc:  # noqa: BLE001 - an unreadable clock checks nothing
+            failed, anchor = type(exc).__name__, None
+            logger.info("%s: world clock not read (%s)", scenario.scenario_key, failed)
+        if anchor is None:
+            return scenario, [TOKENS_HELD] if tokens else []
+        rendered = dated_scenario(scenario, 0, anchor) if tokens else scenario
+        passed = passed_dates(
+            getattr(rendered, "solution", None) or (),
+            run_date=self._run_day,
+            world_now=None if self._pinned_clock else anchor,
+        )
+        if tokens and has_tokens(scenario, sealed_only=True):
+            # Sealed code cannot be rendered: it would use the token as written.
+            return rendered, [*passed, TOKENS_HELD]
+        if not passed:
+            if tokens:
+                hook(keys, anchor, 0)
+            return rendered, []
+        if checks_fix_dates(scenario):
+            return rendered, [*passed, CHECKS_HELD]
+        if sends_dates(
+            scenario,
+            sends_fixture=getattr(self._call_runner, "sends_fixture", True),
+            projects_voice_fixture=getattr(
+                self._call_runner, "projects_voice_fixture", False
+            )
+            is True,
+            sends_starts_with=getattr(self._call_runner, "sends_starts_with", True),
+            replays_pre_run=getattr(self._call_runner, "replays_pre_run", True),
+        ):
+            # It would tell the agent its old dates in a moved world: held as before.
+            return rendered, passed
+        days = run_offset(anchor, self._run_day, pinned=False)
+        dated = dated_scenario(scenario, days, anchor)
+        if dated is scenario:
+            # Not a dataclass or model: its reference cannot move with the world.
+            return rendered, passed
+        loop = asyncio.get_running_loop()
+        try:
+            moved = await asyncio.wait_for(
+                loop.run_in_executor(self._executor, shift_world, world, days),
+                timeout=SETUP_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:  # noqa: BLE001 - writes may have landed: discard
+            self._abandoned_reads.add(world_index)
+            return scenario, [
+                f"its dates could not be moved {days} days to the run date "
+                f"({type(exc).__name__}); re-author the case with dates after the "
+                "run date"
+            ]
+        if not moved:
+            return rendered, passed
+        hook(keys, anchor, days)
+        return dated, passed_dates(
+            getattr(dated, "solution", None) or (),
+            run_date=self._run_day,
+            world_now=anchor + timedelta(days=days),
+        )
+
     @staticmethod
     def _call_summary(outcome: CallOutcome | None) -> CallSummary | None:
         if outcome is None:
@@ -5033,7 +5567,11 @@ class HostedScheduler:
         retry: bool | None = None,
         reason: str | None = None,
     ) -> "ResultReceipt | _Retry":
-        should_retry = _is_retryable(failure.code) if retry is None else retry
+        should_retry = (
+            False
+            if failure.cause is FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+            else (_is_retryable(failure.code) if retry is None else retry)
+        )
         if should_retry:
             return _Retry(
                 failure,
@@ -5080,11 +5618,15 @@ def _schedule_orphan_snapshot_cleanup(snapshot_task: asyncio.Future[Any]) -> Non
             return
         cleanup = getattr(late, "cleanup", None)
         if callable(cleanup):
+
             def _run() -> None:
                 try:
                     cleanup()
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("late orphan judge snapshot cleanup failed: %s", type(exc).__name__)
+                    logger.warning(
+                        "late orphan judge snapshot cleanup failed: %s",
+                        type(exc).__name__,
+                    )
 
             threading.Thread(
                 target=_run,
@@ -5122,6 +5664,7 @@ class _DeferredJudge:
     sub_goal_results: list[SubGoalResult]
     judged_pending: list[tuple[int, Any]]
     checked: dict[int, _Verdict]
+    lacking_evidence: frozenset[str] = frozenset()
     note: str | None = None
     release_judge_permit: Callable[[], None] | None = None
 

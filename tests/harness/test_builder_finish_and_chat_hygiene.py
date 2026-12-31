@@ -198,3 +198,32 @@ def test_a_real_re_prove_leaves_the_fingerprint_alone_so_the_stop_fires(tmp_path
     assert "the build has now stopped" in _said(said)
     failure = json.loads((runtime.workspace / FAILURE_FILE).read_text(encoding="utf-8"))
     assert failure["code"] == "build_finish_blocked"
+
+
+def test_builder_instructions_list_unsupported_requests_and_forbid_unconfirmed_claims():
+    """The builder chat instructions must list unsupported requests (such as editing a hosted
+    agent's prompt) with where the user can make each change, and forbid confirming actions
+    that no tool actually performed."""
+    from fi.alk.harness.config import load_skill
+
+    instructions = load_skill("builder")
+    assert "## What this chat cannot do" in instructions
+    assert "hosted agent's prompt" in instructions
+    assert "Vapi" in instructions and "Retell AI" in instructions
+    assert "Build environment" in instructions
+    assert "Never confirm an action" in instructions
+    assert "stand-in for changing the agent" in instructions
+    assert "archived scenario" in instructions
+    assert "Environment variables" in instructions
+
+
+def test_add_rule_tool_description_forbids_changing_hosted_agent_prompt(tmp_path):
+    """add_rule only records a rule on the contract and must state that it never changes a hosted
+    agent's prompt, model, voice, or tools."""
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.world.tools import world_tools
+
+    contract = AgentContract(agent="hosted_voice", modality="voice", conversational=True, real_use_cases=["Order"])
+    server, _world = world_tools(contract, tmp_path)
+    add_rule_tool = next(one for one in server.tools if one.name == "add_rule")
+    assert "never changes a hosted agent's prompt" in add_rule_tool.description

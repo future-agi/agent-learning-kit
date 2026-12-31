@@ -272,6 +272,19 @@ def test_exit_policy_void_rate_above_half_exits_one_with_void_finding(
     assert payload["scenarios"][0]["scored"] is False
 
 
+def test_provider_void_is_unscored_and_retains_its_layer(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_LEARNING_LIVE_LANGCHAIN", "1")
+    run = _stub_lane_payload("void")
+    run["live_lane"]["per_repeat"] = [{"failure_layer": "provider", "quarantined": True}] * 2
+    _install_lane_stub(monkeypatch, {"s1": run})
+    _, payload = _run_cli(tmp_path, _write_manifest(tmp_path, _LANGCHAIN_STANZA))
+
+    row = payload["scenarios"][0]
+    assert row["verdict"] == "void"
+    assert row["scored"] is False
+    assert row["failure_layer"] == "provider"
+
+
 def test_exit_policy_void_rate_at_or_below_half_exits_zero_but_keeps_finding(
     tmp_path, monkeypatch
 ):
@@ -705,3 +718,43 @@ def test_capture_fixture_selects_scenarios_from_a_multi_run_artifact(
     )
     assert exit_code == 0
     assert output.exists()
+
+
+def test_cli_gate_looping_agent_exits_one_and_provider_void_labelled_provider(
+    tmp_path, monkeypatch
+):
+    _clear_lane_flags(monkeypatch)
+    monkeypatch.setenv("AGENT_LEARNING_LIVE_LANGCHAIN", "1")
+    loop_finding = {
+        "type": "agent_loop_detected",
+        "level": "error",
+        "detail": "agent repeated the same tool call until step limit",
+    }
+    loop_run = _stub_lane_payload(
+        "fail", findings=[loop_finding], scenario={"name": "looping"}
+    )
+    provider_void = _stub_lane_payload("void", scenario={"name": "provider-outage"})
+    provider_void["live_lane"]["per_repeat"] = [
+        {"failure_layer": "provider", "quarantined": True}
+    ] * 2
+    _install_lane_stub(
+        monkeypatch,
+        {"looping": loop_run, "provider-outage": provider_void},
+    )
+    stanza = {
+        "lane": "langchain",
+        "factory": "stub_factory_mod:make_graph",
+        "scenarios": [{"name": "looping"}, {"name": "provider-outage"}],
+    }
+    manifest_path = _write_manifest(tmp_path, stanza)
+
+    exit_code, payload = _run_cli(tmp_path, manifest_path)
+
+    assert exit_code == 1
+    assert payload["status"] == "failed"
+    rows = {row["scenario_id"]: row for row in payload["scenarios"]}
+    assert rows["looping"]["verdict"] == "fail"
+    assert rows["provider-outage"]["verdict"] == "void"
+    assert rows["provider-outage"]["scored"] is False
+    assert rows["provider-outage"]["failure_layer"] == "provider"
+    assert any(f["type"] == "agent_loop_detected" for f in payload["findings"])

@@ -7,6 +7,8 @@ import json
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -1891,6 +1893,86 @@ def _lose_then_replay(
     return [event for event in client.events if event["kind"] == "turn_completed"]
 
 
+@pytest.mark.parametrize(
+    ("kind", "outcome", "local_marker", "legacy", "terminal"),
+    [
+        ("user_message", "failed", "completed", True, "completed"),
+        ("nudge", "interrupted", "ended", False, "ended"),
+        ("user_message", "interrupted", "retried", False, "completed"),
+        ("nudge", "failed", "retried", True, "ended"),
+        ("nudge", "success", "retried", False, "completed"),
+    ],
+)
+def test_restart_pairs_local_undelivered_ending_with_terminal_marker(
+    tmp_path, monkeypatch, kind, outcome, local_marker, legacy, terminal
+):
+    client = LosingClient(control_only=True)
+    client.lost = True  # Redelivery succeeds.
+    journal, aggregate = ".futureagi-conversation.json", ".futureagi-turn-endings.json"
+    entries = client.sessions["futureagi-coordinator-state"] = [
+        {"files": {journal: {"turn": "retried", "remote": "completed"}}}
+    ]
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    monkeypatch.setattr(runtime, "_turn_usage", lambda: {"usage": {"tokens_in": 13}})
+    ending = runtime._end_turn("turn", outcome)
+    if legacy:
+        next(tmp_path.glob(".futureagi-turn-ending-*.json")).unlink()
+        (tmp_path / aggregate).write_text(json.dumps({"turn": ending}))
+    runtime._write_journal({"turn": local_marker, "unrelated": "completed"})
+
+    restarted = _runtime(tmp_path, client, monkeypatch)
+    asyncio.run(restarted._restore_coordinator_state())
+    if local_marker in {"completed", "ended"}:
+        assert restarted._read_journal()["turn"] == local_marker
+
+    emit = client.emit
+
+    async def check_before_ack(kind, **kwargs):
+        if kind == "turn_completed":
+            assert entries[-1]["files"].get(aggregate) == {"turn": ending}
+            assert entries[-1]["files"][journal]["turn"] == terminal
+        return await emit(kind, **kwargs)
+
+    monkeypatch.setattr(client, "emit", check_before_ack)
+    asyncio.run(
+        restarted._handle(
+            {"sequence": 1, "message_id": "turn", "kind": kind, "payload": {}}
+        )
+    )
+    assert restarted._read_journal() == {"turn": terminal, "remote": "completed"}
+    expected = {**ending, "replayed": True} if terminal == "completed" else ending
+    assert client.events[-1]["payload"] == expected
+    assert not any(e["kind"] == "turn_interrupted" for e in client.events)
+    assert any(e["kind"] == "checkpoint_committed" for e in client.events) == (
+        kind == "nudge" and terminal == "completed"
+    )
+    assert len(entries) == 2
+    if kind == "user_message":
+        asyncio.run(
+            restarted._handle(
+                {"sequence": 1, "message_id": "turn", "kind": kind, "payload": {}}
+            )
+        )
+        assert len(entries) == 2  # Already stored: no second append.
+
+
+def test_workspace_replays_control_shard_without_terminal_marker(tmp_path, monkeypatch):
+    control = _runtime(tmp_path, LosingClient(control_only=True), monkeypatch)
+    control._write_journal({"turn": "retried"})
+    monkeypatch.setattr(control, "_turn_usage", lambda: {"usage": {"tokens_in": 13}})
+    ending = control._end_turn("turn", "success")
+
+    client = BuilderClient()
+    workspace = _runtime(tmp_path, client, monkeypatch)
+    asyncio.run(
+        workspace._handle(
+            {"sequence": 1, "message_id": "turn", "kind": "user_message", "payload": {}}
+        )
+    )
+    assert client.events[-1]["payload"] == {**ending, "replayed": True}
+    assert workspace._read_journal()["turn"] == "completed"
+
+
 def test_a_turn_whose_ending_was_lost_replays_its_usage_after_a_restart(
     tmp_path, monkeypatch
 ):
@@ -1968,6 +2050,78 @@ def test_a_lost_failed_or_interrupted_ending_comes_back_in_a_fresh_sandbox(
     assert payload["outcome"] == outcome
     assert payload["usage"]["tokens_in"] == 40
     assert payload["usage"]["usd"] == 0.02
+
+
+@pytest.mark.parametrize("operation", ["replay", "checkpoint", "save", "rerun"])
+def test_workspace_mode_restores_control_shards_before_archiving(
+    tmp_path, monkeypatch, operation
+):
+    name = ".futureagi-turn-endings.json"
+    old = {"command_message_id": "old", "outcome": "success"}
+    (tmp_path / name).write_text(
+        json.dumps({"old": old, "retry": {**old, "command_message_id": "retry"}})
+    )
+    control = _runtime(tmp_path, LosingClient(control_only=True), monkeypatch)
+    ending = control._end_turn("retry", "interrupted")
+    expected = {"old": old, "retry": ending}
+
+    client = BuilderClient()
+    workspace = _runtime(tmp_path, client, monkeypatch)
+    if operation == "replay":
+        assert workspace._turn_ending("retry") == ending
+        return
+
+    async def archive(root):
+        assert sorted(p.name for p in root.glob(".futureagi-turn-ending*.json")) == [
+            name
+        ]
+        assert json.loads((root / name).read_text()) == expected
+        return {"digest": "synthetic", "state": "running", "stage": "builder"}
+
+    monkeypatch.setattr(client, "checkpoint", archive)
+    if operation == "checkpoint":
+        asyncio.run(workspace._checkpoint())
+    elif operation == "save":
+        monkeypatch.setattr(
+            "fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root: None
+        )
+        assert asyncio.run(workspace._save_changes(force=True))["applied"]
+    else:
+        monkeypatch.setattr(client, "rerun", archive, raising=False)
+        asyncio.run(workspace._run_platform_simulation({}))
+
+
+def test_workspace_checkpoint_retries_unread_ending_shard(tmp_path, monkeypatch):
+    control = _runtime(tmp_path, LosingClient(control_only=True), monkeypatch)
+    ending = control._end_turn("retry", "interrupted")
+    (shard,) = tmp_path.glob(".futureagi-turn-ending-*.json")
+    original = shard.read_bytes()
+    client = BuilderClient()
+    workspace = _runtime(tmp_path, client, monkeypatch)
+    read_text = Path.read_text
+
+    def fail_shard_read(path, *args, **kwargs):
+        if path == shard:
+            raise OSError("transient shard read failure")
+        return read_text(path, *args, **kwargs)
+
+    archived = []
+
+    async def archive(root):
+        archived.append(json.loads((root / ".futureagi-turn-endings.json").read_text()))
+        return {}
+
+    monkeypatch.setattr(client, "checkpoint", archive)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", fail_shard_read)
+        with pytest.raises(OSError, match="transient shard read failure"):
+            asyncio.run(workspace._checkpoint())
+    assert shard.read_bytes() == original
+    assert not archived
+
+    asyncio.run(workspace._checkpoint())
+    assert archived == [{"retry": ending}]
+    assert not shard.exists()
 
 
 def test_workspace_checkpoint_archives_one_ending_file_and_replays_turns(tmp_path, monkeypatch):
@@ -2135,6 +2289,145 @@ def test_checkpoint_retries_only_a_locally_persisted_ending(tmp_path, monkeypatc
     assert entries[-1]["files"][name] == {"new": ending}
     asyncio.run(runtime._checkpoint())
     assert name not in entries[-1]["files"]
+
+
+def test_reused_workspace_reuploads_only_shards_without_coordinator_endings(
+    tmp_path, monkeypatch
+):
+    client = LosingClient(control_only=True)
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    stale = runtime._end_turn("recorded", "failed")
+    pending = runtime._end_turn("pending", "interrupted")
+    authoritative = {**stale, "outcome": "success", "usage": {"tokens_in": 23}}
+    name = ".futureagi-turn-endings.json"
+    entries = client.sessions["futureagi-coordinator-state"] = [
+        {"files": {name: {"recorded": stale}}},
+        {"files": {name: {"recorded": authoritative}}},
+    ]
+
+    restarted = _runtime(tmp_path, client, monkeypatch)
+    asyncio.run(restarted._restore_coordinator_state())
+    assert restarted._turn_ending("recorded") == authoritative
+    assert restarted._turn_ending("pending") == pending
+    asyncio.run(restarted._checkpoint())
+    assert entries[-1]["files"][name] == {"pending": pending}
+    asyncio.run(restarted._checkpoint())
+    assert name not in entries[-1]["files"]
+
+
+def test_control_only_compacts_acknowledged_endings_in_batches(tmp_path, monkeypatch):
+    client = LosingClient(control_only=True)
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    aggregate = ".futureagi-turn-endings.json"
+    loose = ".futureagi-turn-ending-*.json"
+    snapshot_sizes = []
+    write = runtime._write_dotfile
+
+    def record_write(name, body):
+        if name == aggregate:
+            snapshot_sizes.append(len(body))
+        write(name, body)
+
+    monkeypatch.setattr(runtime, "_write_dotfile", record_write)
+    expected = {}
+    tokens = iter(range(1024))
+    monkeypatch.setattr(
+        runtime, "_turn_usage", lambda: {"usage": {"tokens_in": next(tokens)}}
+    )
+    for i in range(1024):
+        key = f"turn/{i}"
+        expected[key] = runtime._end_turn(
+            key, ("failed", "success", "interrupted")[i % 3]
+        )
+        asyncio.run(runtime._checkpoint())
+
+    assert len(list(tmp_path.glob(loose))) < len(expected) // 4
+    # Count records encoded, not just snapshot writes: fixed-size intervals would
+    # still serialize a quadratically growing number of historical records.
+    assert 0 < sum(snapshot_sizes) < 12 * len(expected)
+    for _ in range(2):
+        restarted = _runtime(tmp_path, client, monkeypatch)
+        assert restarted._read_turn_endings() == expected
+
+
+def test_control_only_compaction_preserves_inflight_replacement(tmp_path, monkeypatch):
+    client = LosingClient(control_only=True)
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    for i in range(64):
+        runtime._end_turn(str(i), "success")
+    runtime._end_turn("inflight", "failed")
+    append = client.append_session
+
+    async def interrupted_append(*args):
+        await append(*args)
+        runtime._end_turn("inflight", "interrupted")
+        runtime._end_turn("new", "success")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "append_session", interrupted_append)
+        asyncio.run(runtime._checkpoint())
+    restarted = _runtime(tmp_path, client, monkeypatch)
+    asyncio.run(restarted._restore_coordinator_state())
+    assert restarted._turn_ending("inflight")["outcome"] == "interrupted"
+    asyncio.run(restarted._checkpoint())
+    added = client.sessions["futureagi-coordinator-state"][-1]["files"][
+        ".futureagi-turn-endings.json"
+    ]
+    assert restarted._turn_ending("new")["outcome"] == "success"
+    assert added == {key: restarted._turn_ending(key) for key in ("inflight", "new")}
+    assert len(list(tmp_path.glob(".futureagi-turn-ending-*.json"))) < 64
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_interrupted_restore_workspace_replay_keeps_remote_ending(
+    tmp_path, monkeypatch, legacy
+):
+    client = LosingClient(control_only=True)
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    first = runtime._end_turn("retry", "failed")
+    asyncio.run(runtime._checkpoint())
+    stale = runtime._end_turn("retry", "interrupted")
+    if legacy:
+        (shard,) = tmp_path.glob(".futureagi-turn-ending-*.json")
+        shard.write_text(json.dumps({"retry": stale}))
+    remote = {**first, "outcome": "success", "usage": {"tokens_in": 23}}
+    name = ".futureagi-turn-endings.json"
+    client.sessions["futureagi-coordinator-state"].append(
+        {
+            "files": {
+                name: {"retry": remote},
+                ".futureagi-conversation.json": {"retry": "completed"},
+            }
+        }
+    )
+    restarted = _runtime(tmp_path, client, monkeypatch)
+    write = restarted._write_dotfile
+
+    def stop_after_replace(filename, body):
+        write(filename, body)
+        if filename == name:
+            raise OSError("stopped after replace")
+
+    monkeypatch.setattr(restarted, "_write_dotfile", stop_after_replace)
+    with pytest.raises(OSError, match="stopped after replace"):
+        asyncio.run(restarted._restore_coordinator_state())
+    replay = BuilderClient()
+    workspace = _runtime(tmp_path, replay, monkeypatch)
+    asyncio.run(
+        workspace._handle(
+            {
+                "sequence": 1,
+                "message_id": "retry",
+                "kind": "user_message",
+                "payload": {"content": "hello"},
+            }
+        )
+    )
+    assert [
+        event["payload"] for event in replay.events if event["kind"] == "turn_completed"
+    ] == [
+        {**remote, "replayed": True},
+    ]
 
 
 def test_an_endings_file_that_is_not_an_object_is_ignored(tmp_path, monkeypatch):
@@ -3012,6 +3305,123 @@ def test_a_stored_session_the_provider_will_not_resume_opens_fresh(kind):
     assert conversation.resume_session_id is None
 
 
+def test_enter_resume_fallback_logs_redacted_warning_without_traceback(
+    caplog, capsys
+):
+    import logging
+
+    from fi.alk.harness.backends.base import ConversationSession, SessionSpec
+    from fi.alk.harness.hosted_chat_entrypoint import (
+        BuilderConversation,
+        CoordinatorConversation,
+    )
+    from fi.alk.harness.session import Stage
+
+    secret = "sk-ant-api03-SECRETTOKENVALUE1234567890"
+
+    # Case 1: _enter() resume failure logs redacted warning with stale_id, no traceback on stderr.
+    class _EnterFailSession:
+        def __init__(self, spec):
+            self.resuming = spec.conversation.resume_session_id
+
+        async def start(self):
+            if self.resuming:
+                raise RuntimeError(
+                    f"No conversation found with session ID {self.resuming} token={secret}\nsecond line"
+                )
+
+        async def stop(self):
+            pass
+
+    class _EnterFailBackend:
+        def create(self, spec):
+            return _EnterFailSession(spec)
+
+    conv1 = ConversationSession(
+        app_name="alk", user_id="u", session_id="s", resume_session_id="sdk-stale-1"
+    )
+    stage1 = Stage(
+        SessionSpec(system_prompt="", conversation=conv1),
+        name="coordinator",
+        backend=_EnterFailBackend(),
+    )
+
+    async def _say_ok(message, on_event=None):
+        return f"ok:{message}"
+
+    stage1.say = _say_ok  # type: ignore[method-assign]
+    coord = CoordinatorConversation(stage1)
+
+    with caplog.at_level(logging.WARNING, logger="fi.alk.harness.hosted_chat_entrypoint"):
+        assert asyncio.run(coord.say("hello")) == "ok:hello"
+    err1 = capsys.readouterr().err
+    assert "Traceback (most recent call last):" not in err1
+    assert any(
+        "sdk-stale-1" in rec.getMessage() and secret not in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    # Case 2 & 3: BuilderConversation.say() fallback both with resume_session_id set and with None.
+    for stale_id in ("sdk-stale-2", None):
+        caplog.clear()
+        attempts = 0
+
+        class _NoopSession:
+            async def start(self):
+                pass
+
+            async def stop(self):
+                pass
+
+        class _NoopBackend:
+            def create(self, spec):
+                return _NoopSession()
+
+        async def _open_stage(*, resume=True):
+            conv = (
+                ConversationSession(
+                    app_name="alk",
+                    user_id="u",
+                    session_id="s",
+                    resume_session_id=stale_id if resume else None,
+                )
+                if stale_id is not None
+                else None
+            )
+            st = Stage(
+                SessionSpec(system_prompt="", conversation=conv),
+                name="builder",
+                backend=_NoopBackend(),
+            )
+
+            async def _flaky_say(message, on_event=None):
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    raise RuntimeError(
+                        f"CLIConnectionError: broken pipe token={secret} https://user:{secret}@api.example/v1"
+                    )
+                return f"fresh:{message}"
+
+            st.say = _flaky_say  # type: ignore[method-assign]
+            return st
+
+        builder_chat = BuilderConversation(_open_stage)
+        with caplog.at_level(
+            logging.WARNING, logger="fi.alk.harness.hosted_chat_entrypoint"
+        ):
+            assert asyncio.run(builder_chat.say("hi")) == "fresh:hi"
+        err_out = capsys.readouterr().err
+        assert "Traceback (most recent call last):" not in err_out
+        assert len(caplog.records) >= 1
+        msg = caplog.records[-1].getMessage()
+        assert secret not in msg
+        if stale_id is not None:
+            assert stale_id in msg
+        else:
+            assert "before first reply" in msg
+
+
 def test_reading_a_run_can_wait_until_it_has_finished(tmp_path, monkeypatch):
     client = BuilderClient()
     states = iter(["running", "running", "completed"])
@@ -3469,9 +3879,10 @@ def test_every_event_the_pump_sends_loses_url_credentials(tmp_path, monkeypatch)
     assert "".join(_deltas(client)) == (
         f"Your agent posts to {_SEEN} It also reads https://hooks.example/v2"
     )
-    # The text after the last space is held until the message ends, then sent.
+    # The text after the last space is held until the message ends, then
+    # flushed (coalesced with any buffered prefix from the same chunk).
     assert client.events[-1]["kind"] == "assistant_delta"
-    assert client.events[-1]["payload"]["text"] == "https://hooks.example/v2"
+    assert client.events[-1]["payload"]["text"] == "reads https://hooks.example/v2"
     results = [one["payload"] for one in client.events if one["kind"] == "tool_result"]
     assert results[0]["text"] == f"agent.py:3: HOOK = '{_SEEN}"
     assert results[1] == {"artifact": "https://hooks.example/out/c.json"}
@@ -8692,3 +9103,886 @@ def test_an_unreadable_cli_reply_is_reported_in_words(tmp_path, monkeypatch, cap
     ending = next(e["payload"] for e in client.events if e["kind"] == "turn_completed")
     assert "Failed to decode JSON" not in ending["message"]
     assert "Failed to decode JSON" in capsys.readouterr().err
+
+
+def test_turn_ending_persisted_and_replays_assistant_message_after_emit_failure(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from fi.alk.harness.hosted_chat_entrypoint import _TURN_ENDINGS, HostedChatRuntime
+
+    emitted: list[tuple[str, dict]] = []
+    fail_once = {"assistant": True}
+
+    class FlakyAssistantClient:
+        def __init__(self) -> None:
+            self.turn_context: dict = {}
+
+        async def emit(self, event_type: str, **kwargs):
+            emitted.append((event_type, kwargs))
+            if event_type == "assistant_message" and fail_once["assistant"]:
+                fail_once["assistant"] = False
+                raise RuntimeError("transient transport failure")
+
+    def _make_session() -> HostedChatRuntime:
+        session = object.__new__(HostedChatRuntime)
+        session.workspace = tmp_path
+        session.job = {}
+        session.client = FlakyAssistantClient()
+        session.conversation = SimpleNamespace(
+            stage_name="build",
+            stage=None,
+            say=AsyncMock(return_value=None),
+        )
+        session._turn_acknowledged_through = 0
+        session._tool_names = []
+        session._turn_message_id = ""
+        session._terminal_turn_failure = ""
+        session._last_health = ""
+        session._failed_turns = 1
+        session._partial_turns = 1
+        session._last_failure_error = "prev"
+        session._endings = None
+        session._loose_ending_paths = set()
+        session._pending_endings = {}
+        session._nudge = None
+        session._from_platform = False
+        session._control_only = lambda: False
+        session._build_finished_stamp = lambda: None
+        session._progress_mark = lambda: None
+        session._publish_if_changed = AsyncMock(return_value=("", False))
+        session._review_line = lambda: ""
+        session._report_again_if_written = AsyncMock(return_value=None)
+        session._overview = AsyncMock(return_value={})
+        session._close_with_proof_counts = lambda text, _before: text
+        session._closing_status = lambda _overview: "All checks green."
+        session._checkpoint = AsyncMock(return_value={})
+        session._turn_usage = lambda: {"input_tokens": 120, "output_tokens": 30}
+        session._read_journal = lambda: (
+            json.loads((tmp_path / ".chat-journal.json").read_text(encoding="utf-8"))
+            if (tmp_path / ".chat-journal.json").is_file()
+            else {}
+        )
+        session._write_journal = lambda j: (tmp_path / ".chat-journal.json").write_text(
+            json.dumps(j), encoding="utf-8"
+        )
+        session._load_turn_endings = lambda _default: (
+            (
+                json.loads((tmp_path / _TURN_ENDINGS).read_text(encoding="utf-8"))
+                if (tmp_path / _TURN_ENDINGS).is_file()
+                else {}
+            ),
+            set(),
+        )
+        session._consolidate_ending_shards = lambda: None
+        session._write_dotfile = lambda name, payload: (tmp_path / name).write_text(
+            json.dumps(payload), encoding="utf-8"
+        )
+        session._read_dotfile = lambda name, default: (
+            json.loads((tmp_path / name).read_text(encoding="utf-8"))
+            if (tmp_path / name).is_file()
+            else default
+        )
+        session._pump_events = AsyncMock(return_value=None)
+        session._turn_until_interrupted = AsyncMock(return_value=None)
+        return session
+
+    session = _make_session()
+    with pytest.raises(RuntimeError, match="transient transport failure"):
+        asyncio.run(
+            session._run_command(
+                sequence=7,
+                message_id="msg-durable-1",
+                payload={"text": "check status"},
+            )
+        )
+
+    saved_endings = json.loads((tmp_path / _TURN_ENDINGS).read_text(encoding="utf-8"))
+    assert "msg-durable-1" in saved_endings
+    assert saved_endings["msg-durable-1"]["outcome"] == "success"
+    assert saved_endings["msg-durable-1"]["final_text"] == "All checks green."
+    first_assistant_id = saved_endings["msg-durable-1"]["assistant_message_id"]
+    assert first_assistant_id
+    assert (
+        json.loads((tmp_path / ".chat-journal.json").read_text(encoding="utf-8"))[
+            "msg-durable-1"
+        ]
+        == "completed"
+    )
+
+    emitted.clear()
+    restarted = _make_session()
+    asyncio.run(
+        restarted._run_command(
+            sequence=7,
+            message_id="msg-durable-1",
+            payload={"text": "check status"},
+        )
+    )
+    event_types = [etype for etype, _ in emitted]
+    assert event_types == ["assistant_message", "turn_completed"]
+    assert emitted[0][1]["message_id"] == first_assistant_id
+    assert emitted[0][1]["payload"]["text"] == "All checks green."
+    assert emitted[1][1]["payload"]["replayed"] is True
+    assert "final_text" not in emitted[1][1]["payload"]
+
+
+def test_merge_usage_combines_prior_and_retry_spend() -> None:
+    from fi.alk.harness.hosted_chat_entrypoint import _merge_usage
+
+    prior = {
+        "tokens_in": 1200,
+        "tokens_out": 300,
+        "usd": 0.012345,
+        "unpriced_turns": 1,
+        "models": ["gpt-4o-mini"],
+    }
+    current = {
+        "tokens_in": 800,
+        "tokens_out": 200,
+        "usd": 0.007655,
+        "unpriced_turns": 0,
+        "models": ["claude-sonnet-4-5", "gpt-4o-mini"],
+    }
+    merged = _merge_usage(prior, current)
+    assert merged["tokens_in"] == 2000
+    assert merged["tokens_out"] == 500
+    assert merged["usd"] == 0.02
+    assert merged["unpriced_turns"] == 1
+    assert merged["models"] == ["claude-sonnet-4-5", "gpt-4o-mini"]
+    assert _merge_usage(None, current) == current
+
+
+def test_retried_turn_reports_cumulative_usage_across_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from fi.alk.harness import hosted_chat_entrypoint as hce
+    from fi.alk.harness import spend
+
+    emitted: list[tuple[str, dict[str, Any]]] = []
+
+    class _StubClient:
+        capabilities = SimpleNamespace(conversation_id="conv-spend-1")
+        turn_context: dict[str, Any] = {}
+
+        async def emit(self, event_type: str, **kwargs: Any) -> None:
+            emitted.append((event_type, kwargs))
+
+        async def checkpoint(self, _ws: Path, **_kwargs: Any) -> dict[str, Any]:
+            return {"stored": True}
+
+    def _make_runtime() -> hce.HostedChatRuntime:
+        rt = hce.HostedChatRuntime.__new__(hce.HostedChatRuntime)
+        rt.workspace = tmp_path
+        rt.job = {}
+        rt.client = _StubClient()
+        rt.conversation = SimpleNamespace(
+            stage_name="builder",
+            stage=None,
+            say=AsyncMock(return_value=None),
+        )
+        rt._checkpoint_lock = asyncio.Lock()
+        rt._last_tool_checkpoint_at = None
+        rt._tool_checkpoint_debounce_seconds = 60.0
+        rt._turn_acknowledged_through = 0
+        rt._tool_names = []
+        rt._turn_message_id = ""
+        rt._turn_spent = {"stages": [], "total_usd": 0.0, "unpriced_turns": 0}
+        rt._turn_prior_usage = None
+        rt._terminal_turn_failure = ""
+        rt._last_health = ""
+        rt._failed_turns = 0
+        rt._partial_turns = 0
+        rt._last_failure_error = ""
+        rt._endings = None
+        rt._loose_ending_paths = set()
+        rt._pending_endings = {}
+        rt._nudge = None
+        rt._from_platform = False
+        rt._control_only = lambda: False  # type: ignore[method-assign]
+        rt._record_provider_session = lambda: False  # type: ignore[method-assign]
+        rt._build_finished_stamp = lambda: None  # type: ignore[method-assign]
+        rt._progress_mark = lambda: None  # type: ignore[method-assign]
+        rt._publish_if_changed = AsyncMock(return_value=("", False))
+        rt._review_line = lambda: ""  # type: ignore[method-assign]
+        rt._report_again_if_written = AsyncMock(return_value=None)
+        rt._overview = AsyncMock(return_value={})
+        rt._close_with_proof_counts = lambda text, _before: text
+        rt._closing_status = lambda _overview: "Done."
+        rt._consolidate_ending_shards = lambda: None  # type: ignore[method-assign]
+        rt._pump_events = AsyncMock(return_value=None)
+        rt._turn_until_interrupted = AsyncMock(return_value=None)
+        return rt
+
+    # Attempt 1: journal is "started", spend accrues, real _checkpoint persists spend.
+    attempt1 = _make_runtime()
+    attempt1._turn_message_id = "msg-retry-1"
+    attempt1._write_journal({"msg-retry-1": "started"})
+    attempt1_snap = {
+        "stages": [
+            {
+                "stage": "builder",
+                "tokens_in": 1000,
+                "tokens_out": 250,
+                "model_turns": {"gpt-4o": 1},
+            }
+        ],
+        "total_usd": 0.015,
+        "unpriced_turns": 0,
+    }
+    monkeypatch.setattr(spend, "snapshot", lambda: attempt1_snap)
+    asyncio.run(attempt1._checkpoint(force=True))
+    assert (tmp_path / hce._TURN_SPEND).is_file()
+
+    # Restart: drive through _run_command; retry adds spend and reports total.
+    empty_snap = {"stages": [], "total_usd": 0.0, "unpriced_turns": 0}
+    attempt2_snap = {
+        "stages": [
+            {
+                "stage": "builder",
+                "tokens_in": 500,
+                "tokens_out": 150,
+                "model_turns": {"claude-sonnet-4-5": 1},
+            }
+        ],
+        "total_usd": 0.010,
+        "unpriced_turns": 0,
+    }
+    snaps = iter([empty_snap, attempt2_snap, attempt2_snap])
+    monkeypatch.setattr(spend, "snapshot", lambda: next(snaps, attempt2_snap))
+
+    restarted = _make_runtime()
+    asyncio.run(
+        restarted._run_command(
+            sequence=2,
+            message_id="msg-retry-1",
+            payload={"text": "continue"},
+        )
+    )
+
+    completed = [kw["payload"] for et, kw in emitted if et == "turn_completed"]
+    assert len(completed) == 1
+    usage = completed[0]["usage"]
+    assert usage["tokens_in"] == 1500
+    assert usage["tokens_out"] == 400
+    assert usage["usd"] == 0.025
+    assert usage["models"] == ["claude-sonnet-4-5", "gpt-4o"]
+    assert not (tmp_path / hce._TURN_SPEND).exists()
+
+
+def test_second_restart_interrupted_turn_reports_prior_usage_and_clears_spend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness import hosted_chat_entrypoint as hce
+    from fi.alk.harness import spend
+
+    emitted: list[tuple[str, dict[str, Any]]] = []
+    saved_sessions: list[list[dict[str, Any]]] = []
+
+    class _StubClient:
+        capabilities = SimpleNamespace(conversation_id="conv-spend-2")
+
+        def __init__(self, turn_context: dict[str, Any] | None = None) -> None:
+            self.turn_context: dict[str, Any] = dict(turn_context or {})
+
+        async def emit(self, event_type: str, **kwargs: Any) -> None:
+            emitted.append((event_type, kwargs))
+
+        async def checkpoint(self, _ws: Path, **_kwargs: Any) -> dict[str, Any]:
+            return {"stored": True}
+
+        async def append_session(
+            self, _key: dict[str, str], entries: list[dict[str, Any]]
+        ) -> None:
+            saved_sessions.append(entries)
+
+        async def load_session(self, _key: dict[str, str]) -> dict[str, Any]:
+            return {"entries": [e for batch in saved_sessions for e in batch]}
+
+    def _make_runtime(
+        *,
+        control_only: bool = False,
+        from_platform: bool = False,
+        turn_context: dict[str, Any] | None = None,
+    ) -> hce.HostedChatRuntime:
+        rt = hce.HostedChatRuntime.__new__(hce.HostedChatRuntime)
+        rt.workspace = tmp_path
+        rt.job = {}
+        rt.client = _StubClient(turn_context)
+        rt.conversation = SimpleNamespace(stage_name="builder", stage=None)
+        rt._checkpoint_lock = asyncio.Lock()
+        rt._last_tool_checkpoint_at = None
+        rt._tool_checkpoint_debounce_seconds = 60.0
+        rt._turn_message_id = ""
+        rt._turn_spent = {"stages": [], "total_usd": 0.0, "unpriced_turns": 0}
+        rt._turn_prior_usage = None
+        rt._endings = None
+        rt._loose_ending_paths = set()
+        rt._pending_endings = {}
+        rt._skipped_endings = set()
+        rt._checkpointed_journal = {}
+        rt._nudge = None
+        rt._tool_names = {}
+        rt._from_platform = from_platform
+        rt._land_on_turn_complete = False
+        rt._restart_after_turn = False
+        rt._control_only = lambda: control_only  # type: ignore[method-assign]
+        rt._record_provider_session = lambda: False  # type: ignore[method-assign]
+        rt._consolidate_ending_shards = lambda: None  # type: ignore[method-assign]
+        return rt
+
+    # Control-only _checkpoint records in-progress spend via _record_turn_spend,
+    # ignores malformed entries, and _restore_coordinator_state reloads it cleanly.
+    rt = _make_runtime(control_only=True)
+    rt._turn_message_id = "msg-retry-2"
+    rt._write_journal({"msg-retry-2": "started"})
+    rt._write_dotfile(
+        hce._TURN_SPEND,
+        {"msg-bad": {"usd": "not-a-number"}},
+    )
+    ctrl_snap = {
+        "stages": [
+            {
+                "stage": "builder",
+                "tokens_in": 900,
+                "tokens_out": 100,
+                "model_turns": {"gpt-4o": 1},
+            }
+        ],
+        "total_usd": 0.012,
+        "unpriced_turns": 0,
+    }
+    monkeypatch.setattr(spend, "snapshot", lambda: ctrl_snap)
+    asyncio.run(rt._checkpoint(force=True))
+    saved_spend = saved_sessions[-1][0]["files"][hce._TURN_SPEND]
+    assert list(saved_spend.keys()) == ["msg-retry-2"]
+    assert saved_spend["msg-retry-2"]["tokens_in"] == 900
+    assert saved_spend["msg-retry-2"]["tokens_out"] == 100
+    assert saved_spend["msg-retry-2"]["usd"] == 0.012
+    assert saved_spend["msg-retry-2"]["models"] == ["gpt-4o"]
+    (tmp_path / hce._TURN_SPEND).unlink()
+    asyncio.run(rt._restore_coordinator_state())
+    restored_spend = rt._read_turn_spend()
+    assert list(restored_spend.keys()) == ["msg-retry-2"]
+    assert restored_spend["msg-retry-2"]["tokens_in"] == 900
+
+    # Second restart hits state == "retried": emits interrupted ending with prior usage.
+    rt._write_journal({"msg-retry-2": "retried"})
+    empty_snap = {"stages": [], "total_usd": 0.0, "unpriced_turns": 0}
+    monkeypatch.setattr(spend, "snapshot", lambda: empty_snap)
+    rt2 = _make_runtime(control_only=False)
+    asyncio.run(
+        rt2._run_command(
+            sequence=3,
+            message_id="msg-retry-2",
+            payload={"text": "continue"},
+        )
+    )
+    completed = [kw["payload"] for et, kw in emitted if et == "turn_completed"]
+    assert len(completed) == 1
+    assert completed[0]["interrupted"] is True
+    assert completed[0]["outcome"] == "interrupted"
+    assert completed[0]["usage"]["tokens_in"] == 900
+    assert completed[0]["usage"]["usd"] == 0.012
+    assert not (tmp_path / hce._TURN_SPEND).exists()
+
+    # Build-over redelivery clears in-progress spend locally and in coordinator_state.
+    rt_active = _make_runtime(control_only=True)
+    rt_active._turn_message_id = "msg-over-1"
+    rt_active._write_journal({"msg-over-1": "started"})
+    monkeypatch.setattr(spend, "snapshot", lambda: ctrl_snap)
+    asyncio.run(rt_active._checkpoint(force=True))
+    assert "msg-over-1" in saved_sessions[-1][0]["files"][hce._TURN_SPEND]
+    assert (tmp_path / hce._TURN_SPEND).is_file()
+
+    rt_over = _make_runtime(
+        control_only=True,
+        from_platform=True,
+        turn_context={"status": {"state": "canceled"}},
+    )
+    asyncio.run(
+        rt_over._run_command(
+            sequence=4,
+            message_id="msg-over-1",
+            payload={"text": "build"},
+        )
+    )
+    assert emitted[-1][0] == "turn_completed"
+    assert emitted[-1][1]["payload"] == {
+        "command_message_id": "msg-over-1",
+        "ignored": "the build is over",
+    }
+    assert not (tmp_path / hce._TURN_SPEND).exists()
+    assert hce._TURN_SPEND not in saved_sessions[-1][0]["files"]
+    asyncio.run(rt_over._restore_coordinator_state())
+    assert rt_over._read_turn_spend() == {}
+
+
+def test_failed_turn_persists_ending_before_assistant_message_emit(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness import hosted_chat_entrypoint as hce
+    from fi.alk.harness import spend
+
+    monkeypatch.setattr(spend, "_stages", {})
+
+    class FlakyFailureClient(BuilderClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.failed_once = False
+
+        async def emit(self, kind, **kwargs):
+            if kind == "assistant_message" and not self.failed_once:
+                self.failed_once = True
+                raise ConversationTransportError("assistant delivery failed")
+            return await super().emit(kind, **kwargs)
+
+    class FailingSpendConversation(EditingConversation):
+        async def say(self, message, on_event=None):
+            spend.record(
+                "builder", 0.02, turns=1, models={"m2"}, tokens_in=40, tokens_out=6
+            )
+            raise RuntimeError("provider failure")
+
+    class MustNotRunConversation(EditingConversation):
+        async def say(self, message, on_event=None):
+            raise AssertionError("redelivered failed turn must replay instead of rerun")
+
+    client = FlakyFailureClient()
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    runtime.conversation = FailingSpendConversation(tmp_path, writes=False)
+
+    with pytest.raises(ConversationTransportError, match="assistant delivery failed"):
+        _turn(runtime, {"content": "hello"})
+
+    saved_endings = json.loads(
+        (tmp_path / hce._TURN_ENDINGS).read_text(encoding="utf-8")
+    )
+    assert saved_endings["m-1"]["outcome"] == "failed"
+    assert saved_endings["m-1"]["usage"]["usd"] == 0.02
+
+    monkeypatch.setattr(spend, "_stages", {})
+    client.events.clear()
+    restarted = _runtime(tmp_path, client, monkeypatch)
+    restarted.conversation = MustNotRunConversation(tmp_path, writes=False)
+    _turn(restarted, {"content": "hello"})
+
+    completed = [e["payload"] for e in client.events if e["kind"] == "turn_completed"]
+    assert len(completed) == 1
+    assert completed[0]["outcome"] == "failed"
+    assert completed[0]["replayed"] is True
+    assert completed[0]["usage"]["usd"] == 0.02
+
+
+def test_interrupted_turn_persists_ending_before_turn_interrupted_emit(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness import hosted_chat_entrypoint as hce
+    from fi.alk.harness import spend
+
+    monkeypatch.setattr(spend, "_stages", {})
+
+    class FlakyInterruptClient(BuilderClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.failed_once = False
+
+        async def emit(self, kind, **kwargs):
+            if kind == "turn_interrupted" and not self.failed_once:
+                self.failed_once = True
+                raise ConversationTransportError("interrupt delivery failed")
+            return await super().emit(kind, **kwargs)
+
+    class MustNotRunConversation(EditingConversation):
+        async def say(self, message, on_event=None):
+            raise AssertionError(
+                "redelivered interrupted turn must replay instead of rerun"
+            )
+
+    client = FlakyInterruptClient()
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    runtime.conversation = SpendingConversation(tmp_path, writes=False)
+
+    async def fake_turn_until_interrupted(turn, *, command_sequence):
+        await turn
+        return {"kind": "interrupt", "message_id": "int-1"}
+
+    monkeypatch.setattr(runtime, "_turn_until_interrupted", fake_turn_until_interrupted)
+
+    with pytest.raises(ConversationTransportError, match="interrupt delivery failed"):
+        _turn(runtime, {"content": "hello"})
+
+    saved_endings = json.loads(
+        (tmp_path / hce._TURN_ENDINGS).read_text(encoding="utf-8")
+    )
+    assert saved_endings["m-1"]["outcome"] == "interrupted"
+    assert saved_endings["m-1"]["usage"]["usd"] == 0.02
+
+    monkeypatch.setattr(spend, "_stages", {})
+    client.events.clear()
+    restarted = _runtime(tmp_path, client, monkeypatch)
+    restarted.conversation = MustNotRunConversation(tmp_path, writes=False)
+    _turn(restarted, {"content": "hello"})
+
+    completed = [e["payload"] for e in client.events if e["kind"] == "turn_completed"]
+    assert len(completed) == 1
+    assert completed[0]["outcome"] == "interrupted"
+    assert completed[0]["replayed"] is True
+    assert completed[0]["usage"]["usd"] == 0.02
+
+
+def test_lost_automatic_continuation_ending_is_replayed_after_restart(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness import hosted_chat_entrypoint as hce
+    from fi.alk.harness import spend
+
+    monkeypatch.setattr(spend, "_stages", {})
+
+    class MustNotRunConversation(EditingConversation):
+        async def say(self, message, on_event=None):
+            raise AssertionError(
+                "replayed continuation ending must not start a new model turn"
+            )
+
+    client = LosingClient(control_only=True)
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    runtime.conversation = SpendingConversation(tmp_path, writes=False)
+
+    with pytest.raises(ConversationTransportError):
+        asyncio.run(runtime._run_continuation("carry on"))
+
+    pending_id = runtime._read_pending_continuation()
+    assert pending_id
+    assert (tmp_path / hce._PENDING_CONTINUATION).is_file()
+
+    # Fresh sandbox restores coordinator state and replays the lost ending even if the build ended.
+    fresh = tmp_path / "restarted"
+    fresh.mkdir()
+    monkeypatch.setattr(spend, "_stages", {})
+    client.events.clear()
+    restarted = _runtime(fresh, client, monkeypatch)
+    asyncio.run(restarted._restore_coordinator_state())
+    assert restarted._read_pending_continuation() == pending_id
+    restarted.conversation = MustNotRunConversation(fresh, writes=False)
+    monkeypatch.setattr(restarted, "_build_is_over", lambda: True)
+
+    assert asyncio.run(restarted._carry_on()) is True
+
+    completed = [e["payload"] for e in client.events if e["kind"] == "turn_completed"]
+    assert len(completed) == 1
+    assert completed[0]["command_message_id"] == pending_id
+    assert completed[0]["outcome"] == "success"
+    assert completed[0]["replayed"] is True
+    assert completed[0]["usage"]["usd"] == 0.02
+    assert not (fresh / hce._PENDING_CONTINUATION).exists()
+    assert asyncio.run(restarted._replay_pending_continuation()) is False
+
+
+def test_successful_continuation_clears_marker_in_checkpoint_and_does_not_replay(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness import hosted_chat_entrypoint as hce
+    from fi.alk.harness import spend
+
+    monkeypatch.setattr(spend, "_stages", {})
+    client = LosingClient(control_only=True)
+    client.lost = True  # delivery succeeds on the first try
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    runtime.conversation = SpendingConversation(tmp_path, writes=False)
+
+    asyncio.run(runtime._run_continuation("carry on"))
+
+    assert not (tmp_path / hce._PENDING_CONTINUATION).exists()
+    last_files = client.sessions["futureagi-coordinator-state"][-1]["files"]
+    assert hce._PENDING_CONTINUATION not in last_files
+
+    fresh = tmp_path / "restarted"
+    fresh.mkdir()
+    client.events.clear()
+    restarted = _runtime(fresh, client, monkeypatch)
+    asyncio.run(restarted._restore_coordinator_state())
+    assert restarted._read_pending_continuation() is None
+    assert asyncio.run(restarted._replay_pending_continuation()) is False
+    assert client.events == []
+
+
+def test_carry_on_and_carry_on_designing_wire_lost_continuation_replay(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from fi.alk.harness import spend
+    from fi.alk.harness.design import session as design_session
+    from fi.alk.harness.design import workspace as design_workspace
+
+    class MustNotRunConversation(EditingConversation):
+        async def say(self, message, on_event=None):
+            raise AssertionError("replayed continuation must not rerun model turn")
+
+    # 1. Building-mode _carry_on -> _run_continuation wiring.
+    build_dir = tmp_path / "build"
+    build_dir.mkdir()
+    monkeypatch.setattr(spend, "_stages", {})
+    client = LosingClient(control_only=True)
+    runtime = _runtime(build_dir, client, monkeypatch)
+    runtime.conversation = SpendingConversation(build_dir, writes=False)
+    monkeypatch.setattr(runtime, "_after_saved", lambda: None)
+
+    with pytest.raises(ConversationTransportError):
+        asyncio.run(runtime._carry_on())
+
+    pending_id = runtime._read_pending_continuation()
+    assert pending_id
+
+    fresh = tmp_path / "build_restarted"
+    fresh.mkdir()
+    monkeypatch.setattr(spend, "_stages", {})
+    client.events.clear()
+    restarted = _runtime(fresh, client, monkeypatch)
+    asyncio.run(restarted._restore_coordinator_state())
+    restarted.conversation = MustNotRunConversation(fresh, writes=False)
+    monkeypatch.setattr(restarted, "_build_is_over", lambda: True)
+    assert asyncio.run(restarted._carry_on()) is True
+    completed = [e["payload"] for e in client.events if e["kind"] == "turn_completed"]
+    assert len(completed) == 1
+    assert completed[0]["command_message_id"] == pending_id
+    assert completed[0]["replayed"] is True
+
+    # 2. Designing-mode _carry_on_designing -> _run_continuation wiring.
+    design_dir = tmp_path / "design"
+    design_dir.mkdir()
+    monkeypatch.setattr(spend, "_stages", {})
+    design_client = LosingClient(control_only=False)
+    design_rt = _runtime(design_dir, design_client, monkeypatch)
+    design_rt.job = {"metadata": {"design": {"name": "demo"}}}
+    design_rt.design_tools = SimpleNamespace(reopen=False, done=False)
+    design_rt.conversation = SpendingConversation(design_dir, writes=False)
+    monkeypatch.setattr(
+        design_workspace,
+        "load_design",
+        lambda _ws: SimpleNamespace(stage="contract"),
+    )
+    monkeypatch.setattr(design_session, "unfinished", lambda _stage: "keep designing")
+
+    with pytest.raises(ConversationTransportError):
+        asyncio.run(design_rt._carry_on_designing())
+
+    design_pending = design_rt._read_pending_continuation()
+    assert design_pending
+    design_client.events.clear()
+    design_restarted = _runtime(design_dir, design_client, monkeypatch)
+    design_restarted.job = {"metadata": {"design": {"name": "demo"}}}
+    design_restarted.conversation = MustNotRunConversation(design_dir, writes=False)
+    assert asyncio.run(design_restarted._carry_on()) is True
+    d_completed = [
+        e["payload"] for e in design_client.events if e["kind"] == "turn_completed"
+    ]
+    assert len(d_completed) == 1
+    assert d_completed[0]["command_message_id"] == design_pending
+    assert d_completed[0]["replayed"] is True
+
+
+def test_run_loop_replays_pending_continuation_before_polling_commands(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness import hosted_chat_entrypoint as hce
+
+    order: list[object] = []
+
+    class OrderedLoopClient(LosingClient):
+        def __init__(self) -> None:
+            super().__init__(control_only=True)
+            self.lost = True
+            self._served = False
+
+        async def emit(self, kind, **kwargs):
+            if kind == "turn_completed":
+                payload = kwargs.get("payload") or {}
+                order.append(("turn_completed", payload.get("command_message_id")))
+            return await super().emit(kind, **kwargs)
+
+        async def commands(self):
+            order.append("commands_polled")
+            if not self._served:
+                self._served = True
+                return [
+                    {
+                        "sequence": 1,
+                        "message_id": "queued-cmd-1",
+                        "kind": "user_message",
+                        "payload": {"content": "hello"},
+                    }
+                ]
+            runtime.stopping.set()
+            return []
+
+    client = OrderedLoopClient()
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    runtime.conversation = SpendingConversation(tmp_path, writes=False)
+    monkeypatch.setattr(runtime, "_restore_provider_sessions", lambda: _noop_async())
+    monkeypatch.setattr(runtime, "_restore_coordinator_state", lambda: _noop_async())
+
+    async def _noop_async():
+        return None
+
+    async def _noop_activity():
+        return None
+
+    monkeypatch.setattr(runtime, "_pump_authoring_activity", _noop_activity)
+    monkeypatch.setattr(runtime, "_build_is_over", lambda: True)
+
+    # Seed a completed automatic continuation whose turn_completed was lost before restart.
+    pending_id = "cont-lost-startup-1"
+    runtime._write_dotfile(hce._PENDING_CONTINUATION, {"message_id": pending_id})
+    runtime._write_journal({pending_id: "completed"})
+    runtime._end_turn(pending_id, "success")
+
+    asyncio.run(runtime._run_loop())
+
+    assert ("turn_completed", pending_id) in order
+    assert "commands_polled" in order
+    assert order.index(("turn_completed", pending_id)) < order.index("commands_polled")
+
+
+def test_land_on_turn_complete_skips_opening_health_and_sealed_bundle_checks(
+    tmp_path, monkeypatch
+):
+    from test_nudge_turn import _suite
+
+    root = _suite(tmp_path, "adds-a-big-mac")
+    # Simulate an unsaved suite draft where environment-bundle/ lags behind scenarios/.
+    bundle = root / "environment-bundle"
+    (bundle / "scenarios").mkdir(parents=True)
+    (bundle / "manifest.json").write_text("{}", encoding="utf-8")
+
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        "schema_version: 1\nharness_chat:\n  enabled: true\n  stages:\n    builder:\n      enabled: true\n",
+        encoding="utf-8",
+    )
+    client = BuilderClient()
+
+    async def fake_overview() -> dict[str, Any]:
+        return {}
+
+    monkeypatch.setattr(client, "overview", fake_overview, raising=False)
+    runtime = HostedChatRuntime(
+        client=client,  # type: ignore[arg-type]
+        policy=load_chat_policy(policy),
+        workspace=root,
+        source=tmp_path / "missing-source",
+        job={"metadata": {"agent_name": "demo"}, "scenario_count": 1},
+    )
+
+    # Normal interactive chat still surfaces the sealed-bundle mismatch at open.
+    normal_stage = asyncio.run(runtime._open_builder())
+    assert any("out of step with the suite" in line for line in normal_stage.health_at_open)
+    assert "Repair them first" in normal_stage.spec.system_prompt
+
+    # Deferred-landing turns (evidence drafts / Epoch variations) never seal or publish
+    # environment-bundle/, so opening health and bundle-drift checks must be skipped.
+    runtime._land_on_turn_complete = True
+    deferred_stage = asyncio.run(runtime._open_builder())
+    assert deferred_stage.health_at_open == []
+    assert "Repair them first" not in deferred_stage.spec.system_prompt
+    assert "out of step with the suite" not in deferred_stage.spec.system_prompt
+
+    check_tool = next(
+        one for one in deferred_stage.spec.servers["suite"].tools if one.name == "check_health"
+    )
+    health_reply = asyncio.run(check_tool.handler({}))
+    assert health_reply["content"][0]["text"].startswith("Healthy")
+
+    # End-to-end through BuilderConversation.say: prompt arrives without a health-check prefix
+    # and _last_health does not pollute the deferred-landing reply.
+    seen_prompts: list[str] = []
+
+    class FakeStage:
+        def __init__(self, inner: Any) -> None:
+            self.health_at_open = inner.health_at_open
+            self.spec = SimpleNamespace(servers={})
+            self.session_id = ""
+
+        async def __aenter__(self) -> "FakeStage":
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            return None
+
+        async def say(self, message: str, on_event: Any = None) -> Any:
+            seen_prompts.append(message)
+            runtime._last_health = "stale warning from manual check"
+            if on_event is not None:
+                on_event(
+                    RuntimeEvent(
+                        kind="text",
+                        text="Drafted evidence-case-1.",
+                        detail={"stage": "builder"},
+                    )
+                )
+            return SimpleNamespace(text="Drafted evidence-case-1.")
+
+    monkeypatch.setattr(runtime, "_review_line", lambda: "Open rule review item")
+
+    real_open = runtime._open_builder
+    opened_sealed: list[list[str]] = []
+
+    async def fake_open_builder(*, resume: bool = True) -> FakeStage:
+        inner = await real_open(resume=resume)
+        opened_sealed.append(list(inner.health_at_open))
+        return FakeStage(inner)
+
+    # Even if a warm BuilderConversation already opened an interactive stage (with stale bundle
+    # health warnings), a deferred-landing turn closes and reopens cleanly with health skipped.
+    runtime._land_on_turn_complete = False
+    runtime.conversation = BuilderConversation(fake_open_builder)
+    asyncio.run(runtime.conversation._opened())
+    assert len(opened_sealed) == 1 and any(
+        "out of step with the suite" in line for line in opened_sealed[0]
+    )
+
+    _turn(
+        runtime,
+        {
+            "content": "Draft one scenario from /work/evidence.txt",
+            "from_platform": True,
+            "land_on_turn_complete": True,
+        },
+    )
+
+    assert len(opened_sealed) == 2 and opened_sealed[1] == []
+    assert seen_prompts == ["Draft one scenario from /work/evidence.txt"]
+    assert _reply(client) == "Drafted evidence-case-1."
+    assert "Still open from the last health check" not in _reply(client)
+    assert "Open rule review item" not in _reply(client)
+
+
+def test_land_on_turn_complete_replay_emits_checkpoint_committed_before_turn_completed(
+    tmp_path, monkeypatch
+):
+    client = BuilderClient()
+    runtime = _runtime(tmp_path, client, monkeypatch, closing=True)
+    runtime._mint_published()
+    runtime._write_journal({"m-1": "completed"})
+
+    _turn(
+        runtime,
+        {
+            "content": "Draft one scenario from /work/evidence.txt",
+            "from_platform": True,
+            "land_on_turn_complete": True,
+        },
+    )
+
+    kinds = [e["kind"] for e in client.events]
+    assert kinds[-2:] == ["checkpoint_committed", "turn_completed"]
+    assert client.events[-1]["payload"]["replayed"] is True

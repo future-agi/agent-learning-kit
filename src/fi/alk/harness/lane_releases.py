@@ -88,6 +88,7 @@ from .chat_call_runner import (
     tool_world,
 )
 from .contract import AgentContract
+from .cua_rl_lane import load_surface_reference_png
 from .episode_customer import CustomerTimeout
 from .episode_driver import Episode, PublicTool, default_step_limit
 from .handler_child import HandlerChannel, HandlerChild
@@ -148,6 +149,32 @@ LANE_TIMEOUT_MARGIN_SECONDS = 60.0
 def _busy(detail: str) -> OrsError:
     return OrsError(
         503, detail, code=LANES_BUSY, headers={"Retry-After": str(RETRY_AFTER_SECONDS)}
+    )
+
+
+def _load_surface_reference_png(
+    simulator_root: Path, task_key: str, compiled: Any
+) -> bytes | None:
+    """Read an optional plain-filename ``surface_task.reference_image`` from the scenario folder."""
+    st = getattr(compiled, "surface_task", None)
+    if st is None:
+        return None
+    raw_name = (
+        st.get("reference_image")
+        if isinstance(st, Mapping)
+        else getattr(st, "reference_image", None)
+    )
+    candidate_keys = (
+        task_key,
+        getattr(compiled, "source_scenario_key", None),
+        getattr(compiled, "scenario_key", None),
+    )
+    return load_surface_reference_png(
+        (simulator_root / BUNDLE / "scenarios", simulator_root / "scenarios"),
+        raw_name,
+        candidate_keys,
+        max_bytes=None,
+        fail_open=False,
     )
 
 
@@ -667,7 +694,9 @@ class LaneReleases(Served):
             root / BUNDLE if (root / BUNDLE / "scenarios").is_dir() else root
         )
         try:
-            loaded_compiled = load_compiled_scenarios(scenario_root)
+            loaded_compiled = load_compiled_scenarios(
+                scenario_root, defer_execution=True
+            )
         except (ScenarioDocumentInvalid, OSError, ValueError) as exc:
             raise ReleaseError(
                 "bundle_unreadable", f"{type(exc).__name__}: {exc}"[:500]
@@ -856,6 +885,9 @@ class LaneReleases(Served):
                 getattr(world, "browser_session", None), "_egress_proxy", None
             )
             ep_id = uuid.uuid4().hex
+            reference_png = _load_surface_reference_png(
+                built.simulator_root, task, compiled
+            )
             return CuaEpisode(
                 episode_id=ep_id,
                 scenario=compiled,
@@ -870,6 +902,7 @@ class LaneReleases(Served):
                 egress_proxy=egress_proxy,
                 trajectory_dir=self._lanes.work / "trajectories" / ep_id,
                 release=_release_world,
+                reference_png=reference_png,
             )
         except BaseException:
             _release_world()

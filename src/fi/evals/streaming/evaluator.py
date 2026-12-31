@@ -15,6 +15,7 @@ from typing import (
     Iterator,
     List,
     Optional,
+    Set,
 )
 
 from .types import (
@@ -86,6 +87,7 @@ class StreamingEvaluator:
         self._buffer = ChunkBuffer(self.config)
         self._evals: List[EvalSpec] = []
         self._chunk_results: List[ChunkResult] = []
+        self._failed_evals: Set[str] = set()
         self._state = StreamingState.IDLE
         self._start_time: float = 0.0
         self._stop_reason = EarlyStopReason.NONE
@@ -142,6 +144,7 @@ class StreamingEvaluator:
         self._buffer.reset()
         self._policy.reset()
         self._chunk_results = []
+        self._failed_evals = set()
         self._state = StreamingState.IDLE
         self._start_time = 0.0
         self._stop_reason = EarlyStopReason.NONE
@@ -254,10 +257,11 @@ class StreamingEvaluator:
                 else:
                     flags[eval_spec.name] = score <= eval_spec.threshold
             except Exception as exc:
-                # Fail closed without injecting a synthetic 0.0 score into averages
+                # Fail closed without letting the run pass on an errored check.
                 flags[eval_spec.name] = False
                 chunk_errors[eval_spec.name] = type(exc).__name__
                 self._had_eval_error = True
+                self._failed_evals.add(eval_spec.name)
 
         latency_ms = (time.perf_counter() - chunk_start) * 1000
 
@@ -319,6 +323,9 @@ class StreamingEvaluator:
         # Evaluate any remaining content first
         if self._buffer.has_pending:
             chunk_result = self._evaluate_chunk()
+            if self._state == StreamingState.STOPPED:
+                # Keep the policy's reason when the same chunk also hits a limit.
+                return chunk_result
         else:
             # Create a minimal result for the stop
             chunk_result = ChunkResult(
@@ -425,6 +432,7 @@ class StreamingEvaluator:
             return False
 
         if self._state == StreamingState.STOPPED:
+            # A passing average cannot override a policy failure.
             if self._stop_reason in (
                 EarlyStopReason.TOXICITY,
                 EarlyStopReason.SAFETY,
@@ -436,23 +444,29 @@ class StreamingEvaluator:
             ):
                 return False
 
-        if self.config.stop_on_first_failure and any(
-            not chunk.all_passed for chunk in self._chunk_results
-        ):
+        # Any failed chunk fails the overall stream verdict even if later
+        # chunks lift the average score past the threshold.
+        if any(not chunk.all_passed for chunk in self._chunk_results):
+            return False
+
+        # A pass needs evidence: at least one check, at least one evaluated
+        # chunk, and a real, finite score from every check.
+        if not self._evals or not self._chunk_results:
             return False
 
         # Check final scores against thresholds
         for eval_spec in self._evals:
-            if eval_spec.name in final_scores:
-                score = final_scores[eval_spec.name]
-                if not math.isfinite(score):
+            if eval_spec.name in self._failed_evals:
+                return False
+            score = final_scores.get(eval_spec.name)
+            if score is None or not math.isfinite(score):
+                return False
+            if eval_spec.pass_above:
+                if not score >= eval_spec.threshold:
                     return False
-                if eval_spec.pass_above:
-                    if score < eval_spec.threshold:
-                        return False
-                else:
-                    if score > eval_spec.threshold:
-                        return False
+            else:
+                if not score <= eval_spec.threshold:
+                    return False
 
         return True
 

@@ -20,6 +20,11 @@ ALLOWED: dict[tuple[str, str], frozenset[str]] = {
     ("authoring_runtime_validation.py", "_validate_and_repair"): frozenset(
         {"kit_adapt.adapt", "kit_adapt.AdaptContext"}
     ),
+    # Early refusal checks, without running any adapter, whether one applies to
+    # a source refusal so validation can defer to attempt 1 instead of refusing early.
+    ("authoring_runtime_validation.py", "early_readiness_refusal"): frozenset(
+        {"kit_adapt.applicable", "kit_adapt.AdaptContext"}
+    ),
     ("bundle_author_v2.py", "_adopted_seed_sql"): frozenset({"live.captured"}),
     ("bundle_author_v2.py", "_generic_postgres_seed_artifacts"): frozenset(
         {"live.captured"}

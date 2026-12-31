@@ -28,7 +28,7 @@ import stat
 import sys
 import tempfile
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -49,6 +49,9 @@ from pydantic import (
     model_validator,
 )
 
+import fi.alk
+
+from . import job as job_module
 from .bindings import AgentTool, ToolBinding, binding_problems
 from .bundle import _safe_relative
 from .bundle_v2 import (
@@ -61,6 +64,8 @@ from .bundle_v2 import (
     StartedCheck,
     _canonical_json,
 )
+from .catalogue import Catalogue, load_catalogue
+from .folder import read_folder
 from .mcp_stdio_plan import (
     STDIO_PLAN_ENV,
     WORLD_MCP_URL_ENV,
@@ -71,6 +76,7 @@ from .mcp_stdio_plan import (
     server_only_environment,
 )
 from .provider_import import ProfileCleaningRule
+from .scenario import Scenario
 
 ENVIRONMENT_RELEASE_SCHEMA = "futureagi.environment-release.v1"
 SUITE_RELEASE_SCHEMA = "futureagi.suite-release.v1"
@@ -81,6 +87,9 @@ ENVIRONMENT_MANIFEST = "release.json"
 SUITE_MANIFEST = "suite.json"
 TOOLS = "tools.json"
 POLICY = "policy.json"
+# The environment's brief for its agent; bounded because it opens every episode's system prompt.
+AGENT_BRIEF = "agent_brief.md"
+AGENT_BRIEF_LIMIT = 16_000
 SERVERS = "servers.json"
 SITE = "site"
 SITE_MANIFEST = "site.json"
@@ -200,6 +209,24 @@ class AttachedServer(_Strict):
 
     def tool_names(self) -> list[str]:
         return [f"{self.id}__{tool}" for tool in self.tools]
+
+
+def load_agent_brief(root: str | Path) -> str:
+    """The release's `agent_brief.md`, stripped; "" for a release that carries none (every release sealed before
+    the brief was, and any environment that never wrote one)."""
+    path = Path(root) / AGENT_BRIEF
+    if not path.is_file():
+        return ""
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ReleaseError("environment_agent_brief_invalid", f"{AGENT_BRIEF} is not readable UTF-8 text: {exc}") from exc
+    if len(text) > AGENT_BRIEF_LIMIT:
+        raise ReleaseError(
+            "environment_agent_brief_invalid",
+            f"{AGENT_BRIEF} is {len(text)} characters; a system prompt's share is at most {AGENT_BRIEF_LIMIT}",
+        )
+    return text
 
 
 def load_servers(root: Path) -> list[AttachedServer]:
@@ -1833,6 +1860,7 @@ def _prove_all(
     on_progress: Callable[[str, int, int], None] | None = None,
     *,
     catalogue: Any = None,
+    reused: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     from .catalogue import load_catalogue
     from .prove import _WorldProofCache, prove
@@ -1854,6 +1882,9 @@ def _prove_all(
             for index, (entry, scenario) in enumerate(loaded):
                 if on_progress:
                     on_progress("sqlite", index, len(loaded))
+                if reused and entry.key in reused:
+                    results[entry.key] = reused[entry.key]
+                    continue
                 proof = prove(
                     scenario,
                     catalogue,
@@ -1891,6 +1922,153 @@ def _prove_all(
 
 RUNTIME_ENGINE = "postgres"
 
+
+def kit_version() -> str | None:
+    """The installed kit's version, or None for a source tree, which has none."""
+    return None if fi.alk.__version__.startswith("0.0.0+") else fi.alk.__version__
+
+
+def same_scenario(
+    root: Path,
+    path: str,
+    parent_root: Path,
+    parent_path: str,
+    scenario: Scenario,
+) -> bool:
+    """True when a scenario folder matches the parent bytes, or differs only in scenario.json formatting."""
+    current = _scenario_files(root, path)
+    parent = _scenario_files(parent_root, parent_path)
+    if current == parent:
+        return True
+    if (
+        "scenario.json" not in current
+        or "scenario.json" not in parent
+        or {k for k in set(current) | set(parent) if current.get(k) != parent.get(k)}
+        != {"scenario.json"}
+    ):
+        return False
+    # Only scenario.json differs: the same scenario if both files read back as equal (write_folder adds newer defaults).
+    return (
+        read_folder(root, Path(path).name) == scenario
+        and read_folder(parent_root, Path(parent_path).name) == scenario
+    )
+
+
+def _parent_proofs(
+    root: Path,
+    parent: tuple[Path, SuiteReleaseV1],
+    environment_digest: str,
+    profile: PolicyProfile,
+    catalogue: Catalogue,
+    loaded: Sequence[tuple[SuiteScenario, Scenario]],
+    *,
+    postgres: bool | None,
+    trusted_source: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any], str | None]:
+    """Parent SQLite and PostgreSQL proofs for scenarios whose proof inputs are unchanged."""
+    from . import prove as prove_module  # prove imports this module on its way in
+
+    parent_root, parent_suite = parent
+    # A source tree has no version to name its code, and a suite sealed from source records none
+    # (`seal_suite_release`), so neither's proofs are carried.
+    kit = kit_version()
+    try:
+        proofs = _read_json(parent_root / PROOFS, "suite_release_invalid")
+    except ReleaseError:
+        return {}, {}, None
+    if not isinstance(proofs, dict):
+        return {}, {}, None
+    runtime = proofs.get("runtime") if isinstance(proofs.get("runtime"), dict) else {}
+    require_pg = bool(runtime.get("engine")) if postgres is None else postgres
+    if (
+        proofs.get("environment") != environment_digest
+        or proofs.get("policy_profile") != profile.model_dump(mode="json")
+        or proofs.get("prover_version") != prove_module.PROVER_VERSION
+        or kit is None
+        or proofs.get("kit_version") != kit
+        or proofs.get("actors") != job_module.actors_on(job_module.current_actors_switch())
+        or (require_pg and runtime.get("engine") != RUNTIME_ENGINE)
+        or (require_pg and runtime.get("trusted_source") and not trusted_source)
+    ):
+        return {}, {}, None
+    before = load_catalogue(parent_root)
+    if [one.model_dump(mode="json") for one in before.suite_evals] != [
+        one.model_dump(mode="json") for one in catalogue.suite_evals
+    ]:
+        return {}, {}, None
+
+    def definitions(source: Catalogue) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for goal in source.sub_goals:
+            out.setdefault(goal.name, goal.model_dump(mode="json"))
+        return out
+
+    before_goals = definitions(before)
+    after_goals = definitions(catalogue)
+    scenarios_map = proofs.get("scenarios") if isinstance(proofs.get("scenarios"), dict) else {}
+    runtime_map = runtime.get("scenarios") if isinstance(runtime.get("scenarios"), dict) else {}
+    paths = {entry.key: entry.path for entry in parent_suite.scenarios}
+    sqlite, on_postgres = {}, {}
+    for entry, scenario in loaded:
+        record = scenarios_map.get(entry.key)
+        runtime_record = runtime_map.get(entry.key)
+        if (
+            entry.key not in paths
+            or not isinstance(record, dict)
+            or not record.get("holds")
+            or record.get("assumed")
+            or (
+                require_pg
+                and (not isinstance(runtime_record, dict) or not runtime_record.get("holds"))
+            )
+            or not same_scenario(root, entry.path, parent_root, paths[entry.key], scenario)
+            or any(
+                after_goals.get(name) != before_goals.get(name)
+                for name in scenario.sub_goals
+            )
+        ):
+            continue
+        sqlite[entry.key] = record
+        if require_pg:
+            on_postgres[entry.key] = runtime_record
+    server_version = runtime.get("server_version") if on_postgres else None
+    return sqlite, on_postgres, server_version if isinstance(server_version, str) else None
+
+
+def reusable_proof_keys(
+    root: Path,
+    suite_root: Path,
+    suite: SuiteReleaseV1,
+    environment_digest: str,
+    catalogue: Catalogue,
+    scenarios: Sequence[Scenario],
+    *,
+    attached: Collection[str] = (),
+) -> set[str]:
+    """Scenario keys in `root` whose sealed proof in `suite_root` still covers the working copy."""
+    counts = Counter(one.scenario_key for one in scenarios)
+    loaded: list[tuple[SuiteScenario, Scenario]] = []
+    for scenario in scenarios:
+        key, name = scenario.scenario_key, scenario.name
+        if counts[key] != 1 or not key or not name:
+            continue
+        try:
+            entry = SuiteScenario(key=key, path=f"{SCENARIOS}/{name}", origin=ScenarioOrigin.BASE)
+        except ValueError:
+            continue
+        loaded.append((entry, scenario))
+    if not loaded:
+        return set()
+    sqlite, _, _ = _parent_proofs(
+        root,
+        (suite_root, suite),
+        environment_digest,
+        suite.policy_profile,
+        catalogue,
+        loaded,
+        postgres=True if attached else None,
+    )
+    return set(sqlite)
 
 @dataclass
 class Attempt:
@@ -1940,6 +2118,7 @@ class PostgresProof:
         admin_dsn: str,
         *,
         catalogue: Any = None,
+        trusted_source: bool = False,
     ) -> None:
         import secrets
 
@@ -1949,6 +2128,7 @@ class PostgresProof:
         self._environment_root = environment_root
         self._profile = profile
         self._admin_dsn = admin_dsn
+        self._trusted_source = trusted_source
         self._catalogue = (
             load_catalogue(suite_root) if catalogue is None else catalogue
         )
@@ -2114,6 +2294,8 @@ class PostgresProof:
             else {table: len(rows) for table, rows in store.state().items()}
         )
         world = HostedWorld(store, 0, random.Random(0), counts, isolated=True)
+        if self._trusted_source:
+            world.requires_namespace = False
         ready = apply_setup(scenario, world)
         if ready.ok:
             ready = check_ready(scenario, world)
@@ -2344,16 +2526,30 @@ def _prove_on_postgres(
     on_progress: Callable[[str, int, int], None] | None = None,
     *,
     catalogue: Any = None,
+    trusted_source: bool = False,
+    reused: Mapping[str, Any] | None = None,
+    reused_on: str | None = None,
 ) -> dict[str, Any]:
-    """Every scenario again, on PostgreSQL (`postgres_verdict`)."""
+    """Every scenario again, on PostgreSQL (`postgres_verdict`), but those in `reused`, whose
+    records were made on server version `reused_on` and are kept only on that same version."""
     results: dict[str, Any] = {}
     failures: list[str] = []
     with PostgresProof(
-        root, environment_root, profile, admin_dsn, catalogue=catalogue
+        root,
+        environment_root,
+        profile,
+        admin_dsn,
+        catalogue=catalogue,
+        trusted_source=trusted_source,
     ) as proof:
+        if reused and proof.server_version != reused_on:
+            reused = None
         for index, (entry, scenario) in enumerate(loaded):
             if on_progress:
                 on_progress("postgres", index, len(loaded))
+            if reused and entry.key in reused:
+                results[entry.key] = reused[entry.key]
+                continue
             results[entry.key], reason = postgres_verdict(
                 proof, scenario, catalogue=proof._catalogue
             )
@@ -2369,6 +2565,8 @@ def _prove_on_postgres(
         "engine": RUNTIME_ENGINE,
         "server_version": proof.server_version,
         "scenarios": results,
+        # Only when true, so untrusted releases keep their digests.
+        **({"trusted_source": True} if trusted_source else {}),
     }
 
 
@@ -2384,7 +2582,9 @@ def seal_suite_release(
     derived_from: str | None = None,
     metadata: Mapping[str, JsonValue] | None = None,
     postgres_dsn: str | None = None,
+    trusted_source: bool = False,
     on_progress: Callable[[str, int, int], None] | None = None,
+    reuse_parent_proofs: bool = False,
 ) -> SuiteReleaseV1:
     """Prove every scenario against the environment, then write `proofs.json`, `splits.json` and
     `suite.json`. A re-seal keeps every split `splits.json` already holds; a derived suite (with
@@ -2393,7 +2593,11 @@ def seal_suite_release(
     `scenarios` defaults to every folder under `scenarios/`, keyed by its own `scenario_key`, all
     with `origin`. A derived suite passes its entries explicitly. With `postgres_dsn` (a role that
     may create databases) every scenario is also proved on PostgreSQL, which hosted runs require.
+    Only kit builds from packaged sources may set `trusted_source` to honor local isolation settings.
     `on_progress` runs at scenario boundaries on both engines; it may raise to stop validation.
+    With `reuse_parent_proofs`, a scenario whose proof inputs are the parent's keeps the parent's
+    proof instead of being proved again (`_parent_proofs`). Only a derived suite's `proofs.json`
+    names the prover, kit and actors switch that made it, so only a derived parent's proofs are reused.
     """
     from .catalogue import load_catalogue
     from .folder import check_file_drift, read_folder
@@ -2464,6 +2668,20 @@ def seal_suite_release(
         root, name, loaded, parent[0] if parent else None, catalogue=catalogue
     )
     (root / PROOFS).unlink(missing_ok=True)
+    reused, reused_runtime, reused_on = (
+        _parent_proofs(
+            root,
+            parent,
+            environment.digest,
+            profile,
+            catalogue,
+            loaded,
+            postgres=bool(postgres_dsn),
+            trusted_source=trusted_source,
+        )
+        if reuse_parent_proofs and parent is not None
+        else ({}, {}, None)
+    )
     proofs = _prove_all(
         root,
         environment_root,
@@ -2472,6 +2690,7 @@ def seal_suite_release(
         loaded,
         on_progress=on_progress,
         catalogue=catalogue,
+        reused=reused,
     )
     if not postgres_dsn and any(
         entry.get("postgres_only") for entry in proofs.values()
@@ -2490,15 +2709,28 @@ def seal_suite_release(
             postgres_dsn,
             on_progress=on_progress,
             catalogue=catalogue,
+            trusted_source=trusted_source,
+            reused=reused_runtime,
+            reused_on=reused_on,
         )
         if postgres_dsn
         else None
     )
+    from . import prove as prove_module  # prove imports this module on its way in
+
+    # What made the proofs, which reuse is gated on (`_parent_proofs`). Only a derived suite records it,
+    # so a suite sealed from source has one digest whatever kit, prover or actors switch sealed it.
+    made_by = {
+        "prover_version": prove_module.PROVER_VERSION,
+        "kit_version": kit_version(),
+        "actors": job_module.actors_on(job_module.current_actors_switch()),
+    }
     (root / PROOFS).write_text(
         json.dumps(
             {
                 "environment": environment.digest,
                 "policy_profile": profile.model_dump(mode="json"),
+                **(made_by if parent else {}),
                 "scenarios": proofs,
                 "runtime": runtime,
             },
@@ -2642,12 +2874,16 @@ def seal_agent_binding(
             load_tools(Path(environment_root))
             if environment_tools is None
             else environment_tools,
+            servers=load_servers(Path(environment_root)),
         )
     return _sealed(binding)  # type: ignore[return-value]
 
 
 def check_tool_routed(
-    binding: AgentBindingV1, environment_tools: Sequence[ToolDefinition]
+    binding: AgentBindingV1,
+    environment_tools: Sequence[ToolDefinition],
+    *,
+    servers: Sequence[AttachedServer] = (),
 ) -> None:
     """Refuse a `tool_routed` binding that breaks §2.4.2, listing every reason, one per line."""
     if problems := binding_problems(
@@ -2656,6 +2892,12 @@ def check_tool_routed(
         fixtures=binding.fixtures,
         aliases=binding.aliases,
         environment_tools=environment_tools,
+        database_reader_tools=frozenset(
+            name
+            for server in servers
+            if server.attach.database_reader is not None
+            for name in server.tool_names()
+        ),
     ):
         raise ReleaseError("binding_invalid", "\n".join(problems))
 
@@ -3358,7 +3600,9 @@ def _code_agent_process(
     return control, capabilities, readiness
 
 
-_BENCHMARK_PROOF_ENGINES = frozenset({"benchmark_grader", "benchmark_grader_parity"})
+_BENCHMARK_PROOF_ENGINES = frozenset(
+    {"benchmark_grader", "benchmark_grader_parity", "bench_oracle_nop_contrast"}
+)
 
 
 @dataclass(frozen=True)
@@ -4260,20 +4504,33 @@ def compose_bundle(
             ignore=lambda directory, names: [
                 name
                 for name in names
-                if name in left_out and Path(directory) == suite_root / SCENARIOS
+                if (name in left_out and Path(directory) == suite_root / SCENARIOS)
+                or name in _STRAY_NAMES
+                or name.endswith(_STRAY_SUFFIXES)
             ],
         )
         for name in (SUB_GOALS, "simulator_prompt.md"):
             if (suite_root / name).is_file():
                 shutil.copyfile(suite_root / name, staging / name)
-        shutil.copytree(world_root / WORLD / "handlers", staging / "handlers")
+        _bytecode_ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo")
+        shutil.copytree(
+            world_root / WORLD / "handlers",
+            staging / "handlers",
+            ignore=_bytecode_ignore,
+        )
         server = staging / TOOL_SERVER_DIRECTORY
-        shutil.copytree(world_root / WORLD / "handlers", server / "handlers")
+        shutil.copytree(
+            world_root / WORLD / "handlers",
+            server / "handlers",
+            ignore=_bytecode_ignore,
+        )
         shutil.copyfile(world_root / TOOLS, server / TOOLS)
         if (world_root / SERVERS).is_file():
             shutil.copyfile(world_root / SERVERS, server / SERVERS)
         if (world_root / ATTACHED).is_dir():
-            shutil.copytree(world_root / ATTACHED, server / ATTACHED)
+            shutil.copytree(
+                world_root / ATTACHED, server / ATTACHED, ignore=_bytecode_ignore
+            )
         if site is not None:
             _copy_site_assets(world_root, server)
         if (world_root / REPLAY).exists() or (world_root / REPLAY).is_symlink():
@@ -4504,17 +4761,61 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps({"digest": sealed.digest}))  # type: ignore[attr-defined]
         elif args.command == "verify":
             root = Path(args.root)
-            if (root / ENVIRONMENT_MANIFEST).is_file():
+            if (root / "environment_release.tar.gz").is_file() or _is_benchmark_release_dir(root):
+                from ..bench._errors import BenchError
+                from ..bench.tau_world_sealing import (
+                    _resolve_unpacked_release_dirs,
+                    _verify_sealed_release_integrity,
+                )
+
+                try:
+                    env_root, _, temp_dir = _resolve_unpacked_release_dirs(
+                        root,
+                        suite_archive=None,
+                        suite_path=None,
+                        unpack_suite=False,
+                        auto_discover_suite=False,
+                    )
+                    try:
+                        _verify_sealed_release_integrity(env_root)
+                        rel_path = env_root / ENVIRONMENT_MANIFEST
+                        if rel_path.is_file():
+                            rel_raw = _read_json(rel_path, "environment_release_invalid")
+                            if isinstance(rel_raw, Mapping) and "digest" in rel_raw and "files" in rel_raw:
+                                expected_digest = str(rel_raw.get("digest") or "")
+                                computed = _benchmark_release_digest(rel_raw)
+                                if expected_digest != computed:
+                                    raise ReleaseError(
+                                        "environment_release_digest_mismatch",
+                                        f"benchmark release digest mismatch: expected {expected_digest}, got {computed}",
+                                    )
+                                bench_digest = computed
+                            else:
+                                bench_digest = _benchmark_release_digest(rel_raw) if isinstance(rel_raw, Mapping) else ""
+                        else:
+                            bench_digest = ""
+                        if not bench_digest and (root / "environment_release.tar.gz").is_file():
+                            bench_digest = "sha256:" + hashlib.sha256(
+                                (root / "environment_release.tar.gz").read_bytes()
+                            ).hexdigest()
+                    finally:
+                        if temp_dir is not None:
+                            temp_dir.cleanup()
+                except BenchError as exc:
+                    raise ReleaseError("benchmark_release_invalid", str(exc)) from exc
+                print(json.dumps({"verified": bench_digest}))
+            elif (root / ENVIRONMENT_MANIFEST).is_file():
                 verified: BaseModel = load_environment_release(
                     root, parent_root=args.parent_root
                 )
+                print(json.dumps({"verified": verified.digest}))  # type: ignore[attr-defined]
             elif (root / SUITE_MANIFEST).is_file():
                 verified = load_suite_release(root)
+                print(json.dumps({"verified": verified.digest}))  # type: ignore[attr-defined]
             else:
                 raise ReleaseError(
                     "release_unknown", f"no {ENVIRONMENT_MANIFEST} or {SUITE_MANIFEST}"
                 )
-            print(json.dumps({"verified": verified.digest}))  # type: ignore[attr-defined]
         elif args.command == "compose":
             bundle = compose_bundle(
                 args.releases,

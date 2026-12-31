@@ -99,6 +99,23 @@ def test_lane_codes_never_hide_a_fault(monkeypatch, tmp_path):
     assert clean.blocked_reason() == "solution_assumed" and clean.kept_as_written is True
 
 
+def test_cited_rule_conflict_does_not_hide_a_leak_or_false_citation():
+    from fi.alk.harness.proofs import proof_entry
+
+    conflict = {"rule": "Process one refund.", "ref": "rule:0", "conflict": True, "why": "expects two"}
+    leak = {"who": "actor", "field": "clerk.goal", "grader_field": "tests", "excerpt": "expected amount"}
+    source = {"kind": "rule", "ref": "rule:9", "resolved": False, "problem": "no matching rule"}
+    for faults, reason, detail in (
+        ({"leaks": [leak]}, "answer_leaked", "clerk.goal repeats"),
+        ({"sources": [source]}, "source_unresolved", "rule:9: no matching rule"),
+    ):
+        proof = Proof(ready=True, solvable=True, vacuous=False, controls=RAN, policy_checks=[conflict], **faults)
+        entry = proof_entry(proof, 1)
+        assert module.refuses_keeping(proof) and not proof.kept_as_written
+        assert entry["blocked_reason"] == reason and entry["refused"] and not entry["kept_as_written"]
+        assert detail in proof.why() and "possible conflict with rule:0" in proof.why()
+
+
 def test_why_names_the_block_not_the_lane(tmp_path):
     record_proof(tmp_path, "k", Proof(ready=True, solvable=True, vacuous=False, assumed=["place_order"], controls=[]))
     saved = load_proofs(tmp_path)["k"]

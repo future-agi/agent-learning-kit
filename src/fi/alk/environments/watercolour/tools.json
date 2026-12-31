@@ -1,0 +1,22 @@
+[
+  {
+    "name": "watercolour_submit",
+    "description": "Submit a p5.js 2.x + p5.brush WEBGL watercolour sketch for sealed verifier-side gating, headless Chromium rendering, and aesthetic evaluation.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "task_id": {
+          "type": "string",
+          "description": "Identifier of the active watercolour painting task."
+        },
+        "sketch": {
+          "type": "string",
+          "description": "JavaScript p5.js + p5.brush sketch source (raw JS or a fenced js/javascript code block)."
+        }
+      },
+      "required": ["task_id", "sketch"],
+      "additionalProperties": false
+    },
+    "mutates_state": true
+  }
+]
