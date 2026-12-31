@@ -1393,12 +1393,20 @@ def _review_while_writing(
                             file=sys.stderr,
                             flush=True,
                         )
+                        if overlap_proof.enabled():
+                            print(
+                                f"overlap live proof skipped: early runtime readiness failed ({failure.code})",
+                                flush=True,
+                            )
                         write_failure_file(failure, output)
                         return
                     raise
                 probed_worlds.add(world_key)
         except Exception as exc:  # noqa: BLE001 - validation reviews whatever this did not
             failures[world_key] = failures.get(world_key, 0) + 1
+            if overlap_proof.enabled():
+                reason = redact_outbound_text(f"{type(exc).__name__}: {exc}").splitlines()[0][:200]
+                print(f"overlap live proof skipped: {reason}", flush=True)
             note = output / "generic-harness" / "source-data-review-early-error.txt"
             try:
                 note.parent.mkdir(parents=True, exist_ok=True)

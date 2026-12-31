@@ -695,3 +695,51 @@ def test_fresh_world_checks_stop_before_and_after_reset():
             live_proof.fresh_world(_Provider(), _Factory(), lane, contract, Path("."), stop=stop)
         )
     assert resets == [] and creates == []
+
+
+@pytest.mark.parametrize("switch", [False, True], ids=["off", "on"])
+def test_early_review_runtime_validation_error_logs_overlap_skipped_only_when_enabled(
+    tmp_path, monkeypatch, capsys, switch
+):
+    """When early review hits RuntimeValidationError, emit 'overlap live proof skipped: <reason>' to the build log
+    when ALK_OVERLAP_LIVE_PROOF=1, and stay silent when the switch is off."""
+    import importlib
+    from types import SimpleNamespace
+
+    from fi.alk.harness import authoring_entrypoint, contract as contract_mod, source_data_invariants
+    from fi.alk.harness.world import snapshot
+
+    understand_mod = importlib.import_module("fi.alk.harness.understand")
+
+    if switch:
+        monkeypatch.setenv(overlap_proof.SWITCH_ENV, "1")
+    else:
+        monkeypatch.delenv(overlap_proof.SWITCH_ENV, raising=False)
+
+    output = tmp_path / "output"
+    output.mkdir()
+    done = threading.Event()
+
+    async def fail_validate(*args, **kwargs):
+        raise validation.RuntimeValidationError("environment", "start command exited 1")
+
+    monkeypatch.setattr(snapshot, "saved", lambda path: True)
+    monkeypatch.setattr(
+        understand_mod,
+        "load",
+        lambda path: SimpleNamespace(data_store=SimpleNamespace(kind="sqlite")),
+    )
+    monkeypatch.setattr(contract_mod, "holds_no_business_state", lambda c: False)
+    monkeypatch.setattr(source_data_invariants, "world_digest", lambda path: "w1")
+    monkeypatch.setattr(validation, "validate_once", fail_validate)
+    monkeypatch.setattr(validation, "early_readiness_refusal", lambda *a, **k: None)
+    monkeypatch.setattr(authoring_entrypoint.time, "sleep", lambda _s: done.set())
+
+    job = SimpleNamespace(scenario_count=10, model_copy=lambda update: SimpleNamespace(scenario_count=0))
+    authoring_entrypoint._review_while_writing(job, tmp_path, output, done)
+
+    out = capsys.readouterr().out
+    if switch:
+        assert "overlap live proof skipped: RuntimeValidationError: start command exited 1" in out
+    else:
+        assert "overlap live proof skipped:" not in out
