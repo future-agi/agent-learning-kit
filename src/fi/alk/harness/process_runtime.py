@@ -14414,10 +14414,16 @@ class ProcessRuntimeProvider:
         *,
         work_directory: Path,
         keep_processes: bool = False,
+        executor: Any = None,
     ) -> None:
         import asyncio
 
-        await asyncio.to_thread(self._reset_sync, runtime, keep_processes)
+        if executor is None:
+            await asyncio.to_thread(self._reset_sync, runtime, keep_processes)
+        else:
+            await asyncio.get_running_loop().run_in_executor(
+                executor, self._reset_sync, runtime, keep_processes
+            )
 
     async def stop_process(
         self, runtime: EnvironmentRuntime, process_name: str

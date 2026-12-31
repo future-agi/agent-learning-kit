@@ -55,7 +55,7 @@ from .source_folder import (
     saved_runtime,
 )
 from .understand import PROVIDER_IMPORT_PROFILE_PATH_ENV
-from . import authoring_runtime_validation, live_proof, prove_suite
+from . import authoring_runtime_validation, live_proof, overlap_proof, prove_suite
 from .outbound import redact_outbound_text
 
 
@@ -1314,6 +1314,7 @@ def _review_while_writing(
 
     failures: dict[str, int] = {}
     probed_worlds: set[str] = set()
+    last_unlogged_error: str | None = None
     while not done.is_set():
         if not world_saved(output):
             time.sleep(5)
@@ -1327,6 +1328,8 @@ def _review_while_writing(
                 and contract.data_store.kind.strip().lower() == "in_process"
             )
         ):
+            if overlap_proof.enabled():
+                overlap_proof.off_line("no stack is up while this world is written")
             return
         world_key = world_digest(output)
         if failures.get(world_key, 0) >= 2:
@@ -1365,6 +1368,9 @@ def _review_while_writing(
                     )
 
                 review._probe_readiness = world_key not in probed_worlds  # type: ignore[attr-defined]
+                if overlap_proof.enabled():
+                    # Saved cases are proved on spare instances of this stack while the rest are written.
+                    review._overlap_output = output  # type: ignore[attr-defined]
                 try:
                     asyncio.run(
                         validate_once(
@@ -1385,12 +1391,24 @@ def _review_while_writing(
                             file=sys.stderr,
                             flush=True,
                         )
+                        if overlap_proof.enabled():
+                            overlap_proof.off_line(
+                                f"early runtime readiness failed ({failure.code})"
+                            )
                         write_failure_file(failure, output)
                         return
                     raise
                 probed_worlds.add(world_key)
+                last_unlogged_error = None
         except Exception as exc:  # noqa: BLE001 - validation reviews whatever this did not
             failures[world_key] = failures.get(world_key, 0) + 1
+            if overlap_proof.enabled():
+                reason = redact_outbound_text(_one_line(exc))[:200]
+                if failures[world_key] == 2:
+                    overlap_proof.off_line(reason)
+                    last_unlogged_error = None
+                else:
+                    last_unlogged_error = reason
             note = output / "generic-harness" / "source-data-review-early-error.txt"
             try:
                 note.parent.mkdir(parents=True, exist_ok=True)
@@ -1402,6 +1420,8 @@ def _review_while_writing(
             continue
         if not any(changed):
             return
+    if last_unlogged_error is not None and overlap_proof.enabled():
+        overlap_proof.off_line(last_unlogged_error)
 
 
 def _refuse_reviewed(output: Path, error: ReleaseError) -> int:

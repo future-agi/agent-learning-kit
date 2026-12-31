@@ -36,6 +36,7 @@ from . import (
     kit_adapt,
     live_proof,
     outbound,
+    overlap_proof,
     process_runtime,
     tool_routing,
 )
@@ -3385,10 +3386,33 @@ async def validate_once(
             )
             if local_runtime:
                 _make_local_seed_files_readable(bundle)
+            # Where the early review keeps proofs made beside it; set only with the switch on.
+            overlap_output = getattr(review, "_overlap_output", None)
             validation_parallelism = (
                 1
                 if external_provider or review is not None or readiness_only
                 else max(requested_lanes, 2 if generic else 1)
+            )
+            if overlap_output is not None and generic and not external_provider:
+                # Spare instances for the proofs: the review keeps the first to itself.
+                validation_parallelism = 1 + overlap_proof.spare_lanes(manifest)
+                if validation_parallelism == 1:
+                    # None is asked for, and why is logged: the review runs alone, as with the switch off.
+                    overlap_output = None
+            # Overlap switch: what this stack runs, as each live proof's stamp names it; None unless overlap is active
+            # for this build (fallback agents keep dev's exact behaviour across validation and repair passes).
+            overlap_active = (
+                overlap_output is not None
+                if review is not None
+                else (
+                    overlap_proof.enabled()
+                    and generic
+                    and not external_provider
+                    and overlap_proof.has_kept(authoring)
+                )
+            )
+            proof_runtime = (
+                overlap_proof.runtime_key(manifest) if overlap_active else None
             )
             preflight_bundle(
                 bundle,
@@ -3403,6 +3427,11 @@ async def validate_once(
             if manifest.runtime.kind is RuntimeKindV2.COMPOSE:
                 from .compose_integration import validate_native
 
+                if overlap_output is not None:
+                    print(
+                        "overlap live proof: off for this build: a Compose runtime has no early review stack",
+                        flush=True,
+                    )
                 egress_sensitive = True
                 return ValidationOutcome(
                     await validate_native(
@@ -3478,7 +3507,24 @@ async def validate_once(
                 world = await factory.create(
                     runtimes[0], rng=random.Random(job.seed or 0)
                 )
-                await review(world.read_only(), runtimes[0].endpoints)
+                reviewing = review(world.read_only(), runtimes[0].endpoints)
+                if overlap_output is None or proof_runtime is None:
+                    await reviewing
+                else:
+                    await overlap_proof.prove_beside(
+                        reviewing,
+                        output=overlap_output,
+                        staging=authoring,
+                        spare=list(runtimes[1:]),
+                        provider=provider,
+                        factory=factory,
+                        work=work,
+                        contract=AgentContract.model_validate_json(
+                            (bundle / "contract.json").read_text(encoding="utf-8")
+                        ),
+                        runtime=proof_runtime,
+                        seed=job.seed or 0,
+                    )
                 return ValidationOutcome(0)
             # From here onward the generated build/start plan has succeeded. Failures belong to
             # the generated world, tool boundary, or scenarios rather than runtime discovery.
@@ -4370,6 +4416,7 @@ async def validate_once(
                             if held_invariants
                             else {}
                         ),
+                        **({"runtime_key": proof_runtime} if proof_runtime else {}),
                     )
                 except Exception as exc:  # noqa: BLE001 - live proofs only add evidence
                     why = outbound.redact_outbound_text(
@@ -5163,10 +5210,9 @@ def _digest_files(paths: list[Path], root: Path) -> str:
     return digest.hexdigest()
 
 
-def proof_inputs(authoring: Path) -> dict[str, Any]:
-    """What a live proof is made from, as digests: each case's own folder by its key, each sub-goal by name, the
-    sub-goals each case names, and one digest of everything the cases share (contract, world and seed files,
-    attached files, actors, the source model). The bundle is sealed from these files, and run records are left out."""
+def case_inputs(authoring: Path) -> dict[str, Any]:
+    """What a live proof is made from case by case, as digests: each case's own folder by its key, each sub-goal by
+    name, and the sub-goals each case names."""
     from .proofs import proof_key
     from .scenario_tools import load_scenarios
 
@@ -5191,13 +5237,24 @@ def proof_inputs(authoring: Path) -> dict[str, Any]:
         )
     except (OSError, ValueError, AttributeError):
         listed = []
-    goals = {
-        str(goal.get("name")): hashlib.sha256(
-            json.dumps(goal, sort_keys=True).encode("utf-8")
-        ).hexdigest()
-        for goal in listed
-        if isinstance(goal, dict) and goal.get("name")
-    }
+    # Match Catalogue.named(): when a sub-goal name appears twice, the first entry is the one graded.
+    goals: dict[str, str] = {}
+    for goal in listed:
+        if isinstance(goal, dict) and goal.get("name"):
+            goals.setdefault(
+                str(goal.get("name")),
+                hashlib.sha256(
+                    json.dumps(goal, sort_keys=True).encode("utf-8")
+                ).hexdigest(),
+            )
+    return {"cases": cases, "uses": uses, "goals": goals}
+
+
+def proof_inputs(authoring: Path) -> dict[str, Any]:
+    """What a live proof is made from, as digests: each case's own (`case_inputs`), and one digest of everything the
+    cases share (contract, world and seed files, attached files, actors, the source model). The bundle is sealed from
+    these files, and run records are left out."""
+    authoring = Path(authoring)
     shared = [
         path
         for path in sorted(authoring.rglob("*"))
@@ -5207,12 +5264,7 @@ def proof_inputs(authoring: Path) -> dict[str, Any]:
         and not path.name.startswith(".futureagi-")
         and not _run_record(relative)
     ]
-    return {
-        "cases": cases,
-        "uses": uses,
-        "goals": goals,
-        "shared": _digest_files(shared, authoring),
-    }
+    return {**case_inputs(authoring), "shared": _digest_files(shared, authoring)}
 
 
 def cases_to_replay(
@@ -5288,12 +5340,17 @@ async def play_this_attempt(
     work: Path,
     seed: int,
     allowed_keys: set[str] | None = None,
+    runtime_key: str | None = None,
 ) -> dict[str, live_proof.LiveResult]:
     """Play this validation attempt's cases on its live runtime. Only this attempt's plays count: an earlier attempt's
     results are dropped first, since a repair between attempts may have changed the cases they were played on. After a
     held-case round that changed only some cases and nothing they share (`mark_replay`), only those are played again
-    and the rest keep their results."""
+    and the rest keep their results. With `runtime_key` (the overlap switch is on) the stamps decide instead: a case
+    is played unless a result is kept that was proved on exactly its inputs now (`overlap_proof.unproven`)."""
     keys, removed = _replay_keys(authoring)
+    wanted = overlap_proof.stamps(authoring, runtime_key) if runtime_key is not None else None
+    if wanted is not None:
+        keys, removed = overlap_proof.unproven(authoring, wanted)
     if keys is not None and allowed_keys is not None:
         # A current hold supersedes a prior success even for an unchanged case.
         removed.update(live_proof.load_live(authoring).keys() - allowed_keys)
@@ -5316,6 +5373,9 @@ async def play_this_attempt(
         seed=seed,
         keys=keys,
     )
+    if wanted is not None:
+        # Only clean passes are kept: a case that failed here is played again next pass, changed or not.
+        overlap_proof.keep(authoring, wanted, live)
     if live:
         print(f"runtime validation: {live_proof.live_summary(live)}", flush=True)
     return live

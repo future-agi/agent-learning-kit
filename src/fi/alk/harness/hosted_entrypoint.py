@@ -817,36 +817,46 @@ class ProcessWorldFactory:
         self._surface_lookup = surface_lookup
         self._observations = load_observations(bundle_dir)
 
-    async def create(self, runtime: EnvironmentRuntime, *, rng: random.Random) -> World:
+    async def create(
+        self,
+        runtime: EnvironmentRuntime,
+        *,
+        rng: random.Random,
+        executor: Any = None,
+    ) -> World:
         from .world.observation import http_endpoints
 
-        endpoint = _find_postgres_endpoint(runtime)
-        build_output = await asyncio.to_thread(load_build_output, self._work_directory)
-        row_counts = row_counts_for_capability(build_output, endpoint.capability)
-        # The world's own SQL runs as its role; the harness keeps its own address for a snapshot and a restore.
-        store = attached_world_store(endpoint)
-        browser, desktop = (
-            self._surface_lookup(runtime.world_index)
-            if self._surface_lookup is not None
-            else (None, None)
-        )
-        workspace_roots = dict(runtime.metadata.get("workspace_roots", {}))
-        if desktop is not None:
-            workspace_roots.setdefault("desktop", str(desktop.workspace_dir))
-        if browser is not None:
-            workspace_roots.setdefault("downloads", str(browser.downloads_dir))
-        return await asyncio.to_thread(
-            HostedWorld,
-            store,
-            runtime.world_index,
-            rng,
-            row_counts,
-            workspace_roots=workspace_roots,
-            endpoints=http_endpoints(runtime),
-            observations=self._observations,
-            browser=browser,
-            desktop=desktop,
-        )
+        def _create_sync() -> World:
+            endpoint = _find_postgres_endpoint(runtime)
+            build_output = load_build_output(self._work_directory)
+            row_counts = row_counts_for_capability(build_output, endpoint.capability)
+            # The world's own SQL runs as its role; the harness keeps its own address for a snapshot and a restore.
+            store = attached_world_store(endpoint)
+            browser, desktop = (
+                self._surface_lookup(runtime.world_index)
+                if self._surface_lookup is not None
+                else (None, None)
+            )
+            workspace_roots = dict(runtime.metadata.get("workspace_roots", {}))
+            if desktop is not None:
+                workspace_roots.setdefault("desktop", str(desktop.workspace_dir))
+            if browser is not None:
+                workspace_roots.setdefault("downloads", str(browser.downloads_dir))
+            return HostedWorld(
+                store,
+                runtime.world_index,
+                rng,
+                row_counts,
+                workspace_roots=workspace_roots,
+                endpoints=http_endpoints(runtime),
+                observations=self._observations,
+                browser=browser,
+                desktop=desktop,
+            )
+
+        if executor is None:
+            return await asyncio.to_thread(_create_sync)
+        return await asyncio.get_running_loop().run_in_executor(executor, _create_sync)
 
 
 # =================================================================================================

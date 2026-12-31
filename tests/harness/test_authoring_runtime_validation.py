@@ -2960,6 +2960,137 @@ def test_reviewed_validation_does_not_rewrite_pre_run_sessions(tmp_path, monkeyp
     assert refreshed == ([] if preserve_authored else [authoring])
 
 
+@pytest.mark.parametrize(
+    ("switch", "sealed_files", "instances"),
+    [
+        # Off: the early review's one instance, as before.
+        (False, ["world.sqlite"], 1),
+        # On: one spare instance beside it, handed to the proofs.
+        (True, ["world.sqlite"], 2),
+        # On, for an agent with declared workers: no proof made beside the review could be reused, so no spare.
+        (True, ["world.sqlite", "worker-limits.json"], 1),
+    ],
+    ids=["off", "on", "on-with-workers"],
+)
+def test_the_early_review_provisions_a_spare_instance_only_where_its_proofs_can_be_reused(
+    tmp_path, monkeypatch, switch, sealed_files, instances
+):
+    from fi.alk.harness import bundle_author_v2, contract, overlap_proof, process_runtime
+
+    async def check_invariants(*args, **kwargs):
+        return None
+
+    job, authoring, secrets = _stub_local_validation(tmp_path, monkeypatch, check_invariants)
+    job.metadata = {"generic_harness_v1": True}
+    monkeypatch.delenv("ALK_VALIDATION_INSTANCES", raising=False)
+    monkeypatch.delenv(overlap_proof.LANES_ENV, raising=False)
+    if switch:
+        monkeypatch.setenv(overlap_proof.SWITCH_ENV, "1")
+    else:
+        monkeypatch.delenv(overlap_proof.SWITCH_ENV, raising=False)
+    manifest = SimpleNamespace(
+        runtime=BundleRuntimeV2(kind=RuntimeKindV2.PROCESS, evidence_seam=EvidenceSeam.HTTP_TOOL),
+        metadata={},
+        model_dump=lambda mode="json": {"files": [{"path": path, "sha256": "d", "size": 1} for path in sealed_files]},
+    )
+
+    def author_bundle(**kwargs):
+        kwargs["output"].mkdir()
+        (kwargs["output"] / "contract.json").write_text("{}", encoding="utf-8")
+        return manifest
+
+    asked: list[int] = []
+
+    class Provider(process_runtime.ProcessRuntimeProvider):
+        async def provision(self, *args, instances, **kwargs):
+            asked.append(instances)
+            return [SimpleNamespace(endpoints={}, world_index=index) for index in range(instances)]
+
+    class Contract:
+        @classmethod
+        def model_validate_json(cls, text):
+            return SimpleNamespace(modality="chat")
+
+    beside: list[dict] = []
+    reviewed: list[str] = []
+
+    async def prove_beside(reviewing, **kwargs):
+        beside.append(kwargs)
+        await reviewing
+
+    async def review(world, endpoints):
+        reviewed.append("reviewed")
+
+    monkeypatch.setattr(bundle_author_v2, "author_bundle_v2", author_bundle)
+    monkeypatch.setattr(process_runtime, "ProcessRuntimeProvider", Provider)
+    monkeypatch.setattr(contract, "AgentContract", Contract)
+    monkeypatch.setattr(overlap_proof, "prove_beside", prove_beside)
+    if switch:
+        # As the early review marks itself when the switch is on.
+        review._overlap_output = tmp_path / "output"
+
+    outcome = asyncio.run(
+        validate_once(job, tmp_path, authoring, secrets_path=secrets, local_runtime=True, review=review)
+    )
+
+    assert outcome == 0
+
+    assert asked == [instances]
+    assert reviewed == ["reviewed"]
+    if instances == 2:
+        (proofs,) = beside
+        assert [one.world_index for one in proofs["spare"]] == [1]
+        assert proofs["output"] == tmp_path / "output" and proofs["staging"] == authoring
+        assert proofs["runtime"] == overlap_proof.runtime_key(manifest)
+    else:
+        assert beside == []
+
+
+@pytest.mark.parametrize(
+    ("switch", "kept", "expect_key"),
+    [
+        (False, False, False),
+        (False, True, False),
+        # S2: switch on, but fallback agent kept no overlap proofs -> dev's exact behaviour (no runtime_key).
+        (True, False, False),
+        # Overlap active with kept proofs -> runtime_key passed.
+        (True, True, True),
+    ],
+    ids=["off", "off-with-stale-kept", "on-fallback-no-kept", "on-active-with-kept"],
+)
+def test_the_live_pass_is_given_the_runtime_s_key_only_when_overlap_is_active(
+    tmp_path, monkeypatch, switch, kept, expect_key
+):
+    from fi.alk.harness import authoring_runtime_validation, overlap_proof
+
+    played: list[dict] = []
+
+    async def play(**kwargs):
+        played.append(kwargs)
+        return {}
+
+    if switch:
+        monkeypatch.setenv(overlap_proof.SWITCH_ENV, "1")
+    else:
+        monkeypatch.delenv(overlap_proof.SWITCH_ENV, raising=False)
+    if kept:
+        authoring = tmp_path / "authoring"
+        authoring.mkdir(parents=True, exist_ok=True)
+        (authoring / overlap_proof.KEPT).write_text(
+            json.dumps({"key": "k-1", "stamp": "s1", "result": {"assumed": [], "refused": [], "with_solution": []}})
+            + "\n",
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(overlap_proof, "runtime_key", lambda manifest: "the-sealed-runtime")
+    monkeypatch.setattr(authoring_runtime_validation, "play_this_attempt", play)
+
+    _validate_with_stubs(tmp_path, monkeypatch)
+
+    (live_pass,) = played
+    assert live_pass.get("runtime_key") == ("the-sealed-runtime" if expect_key else None)
+    assert ("runtime_key" in live_pass) is expect_key
+
+
 def test_connect_only_provider_repair_preserves_external_runtime_mode(
     tmp_path, monkeypatch
 ):
