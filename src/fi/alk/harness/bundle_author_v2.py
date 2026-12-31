@@ -70,6 +70,12 @@ from .source_schema.ddl import (
     safe_schema_name,
 )
 from .source_schema.postgres import _logical_scalar
+from .agent_postgres_roles import (
+    agent_postgres_roles_ddl,
+    discover_agent_postgres_roles,
+    find_role_definition_sql_files,
+    sql_created_roles,
+)
 from .world_roles import (
     KIT_SWITCHES,
     SPLIT_DATABASE_NAMES,
@@ -1286,11 +1292,37 @@ def _source_schema_paths(
             if key not in declared_map
         ]
         ordered.extend(declared_map.values())
-        return ordered
-    for path in declared_paths:
-        relative = path.relative_to(source.resolve()).as_posix()
-        candidate_map.setdefault(relative, path)
-    return [candidate_map[key] for key in sorted(candidate_map)]
+    else:
+        for path in declared_paths:
+            relative = path.relative_to(source.resolve()).as_posix()
+            candidate_map.setdefault(relative, path)
+        ordered = [candidate_map[key] for key in sorted(candidate_map)]
+
+    if not _store_is_sqlite_only(_store_kind(contract)):
+        scan_root = (_contained_source_path(source, folder) if folder else None) or source
+        discovery = discover_agent_postgres_roles(scan_root)
+        if discovery.roles:
+            created: set[str] = set()
+            for existing in ordered:
+                try:
+                    created.update(
+                        sql_created_roles(existing.read_text(encoding="utf-8", errors="replace"))
+                    )
+                except OSError:
+                    continue
+            missing = [role for role in discovery.roles if role not in created]
+            if missing:
+                role_files = find_role_definition_sql_files(
+                    scan_root, missing, already_included=ordered
+                )
+                if role_files:
+                    resolved_root = source.resolve()
+                    merged: dict[str, Path] = {}
+                    for path in (*ordered, *role_files):
+                        rel = path.resolve().relative_to(resolved_root).as_posix()
+                        merged.setdefault(rel, path)
+                    ordered = [merged[key] for key in sorted(merged)]
+    return ordered
 
 
 _ALEMBIC_VERSION_DIRS = ("alembic/versions", "migrations/versions")
@@ -1552,6 +1584,7 @@ def _generic_postgres_seed_artifacts(
     suffix: str = "",
     allow_harness_owned_schema: bool = False,
     job: HarnessJob | None = None,
+    required_roles: Sequence[str] = (),
 ) -> tuple[list[str], list[str], list[str]]:
     """Package source schema and semantic rows separately for runtime catalogue inspection."""
 
@@ -1618,11 +1651,30 @@ def _generic_postgres_seed_artifacts(
                 contract_declarations=_contract_column_declarations(contract),
                 include_rows=False,
             )
-    schema_path.write_text(
-        # An uploaded bundle's sealed schema already carries its prefix and suffix.
+    effective_schema_sql = (
         provided_schema.read_text(encoding="utf-8")
         if schema_sql is None
-        else prefix + schema_sql + suffix,
+        else schema_sql
+    )
+    role_ddl = ""
+    if required_roles:
+        created_in_schema = sql_created_roles(effective_schema_sql)
+        missing_roles = tuple(
+            role for role in required_roles if role not in created_in_schema
+        )
+        if missing_roles:
+            if not effective_schema_sql.strip():
+                raise BundleAuthorError(
+                    "agent_postgres_role_unseedable: agent switches to PostgreSQL role(s) "
+                    + ", ".join(missing_roles)
+                    + " with SET ROLE, but no schema DDL was found to seed grants against"
+                )
+            role_ddl = agent_postgres_roles_ddl(missing_roles)
+    schema_path.write_text(
+        # An uploaded bundle's sealed schema already carries its prefix and suffix.
+        (effective_schema_sql + role_ddl)
+        if schema_sql is None
+        else prefix + schema_sql + suffix + role_ddl,
         encoding="utf-8",
     )
     if canonical_world.is_file() and (
@@ -12702,6 +12754,18 @@ def _author_bundle_v2_impl(
             if plan.langgraph_postgres_checkpointer
             else ""
         )
+        required_roles: tuple[str, ...] = ()
+        if not _store_is_sqlite_only(_store_kind(contract_body)):
+            role_discovery = discover_agent_postgres_roles(agent_root)
+            if role_discovery.unseedable:
+                details = "; ".join(
+                    f"{role} (in {rel}): {reason}"
+                    for role, rel, reason in role_discovery.unseedable
+                )
+                raise BundleAuthorError(
+                    f"agent_postgres_role_unseedable: cannot seed PostgreSQL role(s) referenced by SET ROLE: {details}"
+                )
+            required_roles = role_discovery.roles
         generic_pipeline = job.metadata.get("generic_harness_v1") is True
         if generic_pipeline:
             migrations, seed_files, adopted_seed = _generic_postgres_seed_artifacts(
@@ -12720,6 +12784,7 @@ def _author_bundle_v2_impl(
                     }
                 ),
                 job=job,
+                required_roles=required_roles,
             )
         else:
             seed_path = seed_dir / "world.sql"
@@ -12729,7 +12794,21 @@ def _author_bundle_v2_impl(
                 contract=contract_body,
                 job=job,
             )
-            seed_path.write_text(prefix + schema + suffix, encoding="utf-8")
+            role_ddl = ""
+            if required_roles:
+                created_in_schema = sql_created_roles(schema)
+                missing_roles = tuple(
+                    role for role in required_roles if role not in created_in_schema
+                )
+                if missing_roles:
+                    if not schema.strip():
+                        raise BundleAuthorError(
+                            "agent_postgres_role_unseedable: agent switches to PostgreSQL role(s) "
+                            + ", ".join(missing_roles)
+                            + " with SET ROLE, but no schema DDL was found to seed grants against"
+                        )
+                    role_ddl = agent_postgres_roles_ddl(missing_roles)
+            seed_path.write_text(prefix + schema + suffix + role_ddl, encoding="utf-8")
             migrations = ["seed/world.sql"]
             seed_files = []
         store = StoreEntry(
