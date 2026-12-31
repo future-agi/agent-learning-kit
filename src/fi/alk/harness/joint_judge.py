@@ -89,6 +89,7 @@ async def judge_sub_goals_jointly(
     ``{"name", "said"}``: the judge names those an off-script customer's contradiction caused.
     """
     names = [str(getattr(goal, "name", "")) for goal in goals]
+    goals_by_name = dict(zip(names, goals, strict=False))
     failed = {
         str(one.get("name")): str(one.get("said") or "")
         for one in failed_checks or ()
@@ -163,7 +164,8 @@ async def judge_sub_goals_jointly(
             return _say(f"sub_goal must be one of: {', '.join(names)}", error=True)
         if name in verdict:
             return _say(f"{name} is already decided", error=True)
-        refusal = evidence.verdict_problem(args)
+        goal = goals_by_name[name]
+        refusal = evidence.verdict_problem(args, judged=str(getattr(goal, "judged", "") or ""))
         if refusal:
             return _say(refusal, error=True)
         logger.info("judge evidence for %s: %s", name, args["evidence"])

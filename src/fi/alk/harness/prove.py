@@ -47,7 +47,14 @@ from typing import Any, Callable, Collection, Mapping, Sequence
 from .actors import ActorList, load_actors, without_actors
 from .job import actors_on, current_actors_switch
 from .catalogue import Catalogue
-from .checks import OUTCOME_HELPERS, Outcome, reference_of, run_check
+from .checks import (
+    OUTCOME_HELPERS,
+    Outcome,
+    is_non_id_numeric_string,
+    normalize_voice_ref_value,
+    reference_of,
+    run_check,
+)
 from .contract import EMBEDDED_STORE_MARKERS, AgentContract
 from .controls import (
     JUDGED_CONTROL_TEXT,
@@ -1776,19 +1783,34 @@ def _bare_ids(scenario: Scenario) -> list[tuple[str, list[Any]]]:
 _SEPARATED_ID = re.compile(r"^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9]+(?:[-_. ][A-Za-z0-9]+)+$")
 
 
-def _unseparated_ids(scenario: Scenario) -> list[tuple[str, list[Any]]]:
-    """For each fixed id written with separators (`<PREFIX>-<digits>`), the solution with it typed without them
-    (`<PREFIX><digits>`), as an agent often says it."""
+def _separated_id_variants(
+    scenario: Scenario, *, replacement: str
+) -> list[tuple[str, str, list[Any]]]:
+    """For each fixed separated id, return (label, original_value, replayed_steps) with separators rewritten."""
     steps = list(getattr(scenario, "solution", None) or ())
     out = []
     for at, step in enumerate(steps):
         for name in step.fixed or ():
             value = step.arguments.get(name)
-            if isinstance(value, str) and not value.startswith("$") and _SEPARATED_ID.match(value):
-                changed = _with_value(step, name, re.sub(r"[-_. ]", "", value))
+            if (
+                isinstance(value, str)
+                and not value.startswith("$")
+                and not is_non_id_numeric_string(value)
+                and _SEPARATED_ID.match(value)
+            ):
+                rewritten = re.sub(r"[-_. ]+", replacement, value)
+                if rewritten == value:
+                    continue
+                changed = _with_value(step, name, rewritten)
                 if changed is not None:
-                    out.append((f"{step.tool}.{name}", [*steps[:at], changed, *steps[at + 1 :]]))
+                    out.append((f"{step.tool}.{name}", value, [*steps[:at], changed, *steps[at + 1 :]]))
     return out
+
+
+def _unseparated_ids(scenario: Scenario) -> list[tuple[str, list[Any]]]:
+    """For each fixed id written with separators (`<PREFIX>-<digits>`), the solution with it typed without them
+    (`<PREFIX><digits>`), as an agent often says it."""
+    return [(label, steps) for label, _original, steps in _separated_id_variants(scenario, replacement="")]
 
 
 def _other_value(value: Any) -> Any:
@@ -3509,18 +3531,50 @@ def prove(
                     ]
             finally:
                 bare_world.close()
-        for label, steps in _unseparated_ids(scenario) if held else ():
+        is_voice = contract is not None and str(getattr(contract, "modality", "") or "").strip().lower() == "voice"
+        flagged_unseparated: set[tuple[str, str]] = set()
+        for label, original, steps in _separated_id_variants(scenario, replacement="") if held else ():
             typed_world, typed_calls, typed_refused, _ = run_variant(scenario, world_root, with_solution=True, steps=steps)
             try:
                 # The world took the id typed without separators and ended where the reference does: the same record.
-                if not typed_refused and right_state is not None and _end_state(typed_world) == right_state:
-                    proof.too_strict += [
-                        f"{name} (the same id typed without separators: {label}; compare ids with same_id)"
-                        for name, source in held
-                        if not run_check(source, typed_world, typed_calls, name=name, reference=reference).held
-                    ]
+                # On voice worlds, spoken identifiers arrive without hyphens even when the DB stores them verbatim.
+                typed_state = _end_state(typed_world)
+                same_state = typed_state == right_state or (
+                    is_voice
+                    and typed_state is not None
+                    and normalize_voice_ref_value(typed_state, (original,))
+                    == normalize_voice_ref_value(right_state, (original,))
+                )
+                if not typed_refused and right_state is not None and same_state:
+                    for name, source in held:
+                        if not run_check(source, typed_world, typed_calls, name=name, reference=reference).held:
+                            flagged_unseparated.add((name, label))
+                            proof.too_strict.append(
+                                f"{name} (the same id typed without separators: {label}; compare ids with same_id)"
+                            )
             finally:
                 typed_world.close()
+        if is_voice and held:
+            for label, original, steps in _separated_id_variants(scenario, replacement=" "):
+                spaced_world, spaced_calls, spaced_refused, _ = run_variant(
+                    scenario, world_root, with_solution=True, steps=steps
+                )
+                try:
+                    spaced_state = _end_state(spaced_world)
+                    same_state = spaced_state == right_state or (
+                        spaced_state is not None
+                        and normalize_voice_ref_value(spaced_state, (original,))
+                        == normalize_voice_ref_value(right_state, (original,))
+                    )
+                    if not spaced_refused and right_state is not None and same_state:
+                        proof.too_strict += [
+                            f"{name} (the same id spoken with spaces: {label}; compare ids with same_id)"
+                            for name, source in held
+                            if (name, label) not in flagged_unseparated
+                            and not run_check(source, spaced_world, spaced_calls, name=name, reference=reference).held
+                        ]
+                finally:
+                    spaced_world.close()
         for label, steps in _corrected_attempts(scenario) if held else ():
             tried_world, tried_calls, tried_refused, _ = run_variant(scenario, world_root, with_solution=True, steps=steps)
             try:

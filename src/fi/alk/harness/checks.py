@@ -24,11 +24,13 @@ two would let a typo read as a finding about the agent.
 from __future__ import annotations
 
 import ast
-from collections.abc import Sequence
-from dataclasses import dataclass
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Any, Callable
 
 from .world.handler_child import (
+    _ID_NOISE,
     answered,
     came_before,
     committed_writes,
@@ -42,6 +44,169 @@ from .world.handler_child import (
 )
 from .world.handler_child import takes_reference as _takes_reference
 from .world.runtime import Call, GeneratedWorld
+
+
+_NUMERIC_PRECISION_RE = re.compile(r"\d[.:/]\d")
+
+
+def is_non_id_numeric_string(value: str) -> bool:
+    """True for strings where '.', ':', '/', or a leading '-' carry numeric meaning (doses, amounts, ratios, negatives)."""
+    stripped = value.strip()
+    return stripped.startswith("-") or bool(_NUMERIC_PRECISION_RE.search(stripped))
+
+
+def _is_voice_reference_id(value: str) -> bool:
+    """Whether a reference argument string looks like an identifier/reference number."""
+    stripped = value.strip()
+    if (
+        not stripped
+        or len(stripped) > 64
+        or len(stripped.split()) > 4
+        or is_non_id_numeric_string(stripped)
+    ):
+        return False
+    compact = _ID_NOISE.sub("", stripped).lstrip("+")
+    return len(compact) >= 2 and compact.isalnum() and any(ch.isdigit() for ch in compact)
+
+
+def _collect_voice_ref_ids(value: Any, out: list[str]) -> None:
+    if isinstance(value, str):
+        stripped = value.strip()
+        if _is_voice_reference_id(stripped):
+            out.append(stripped)
+    elif isinstance(value, Mapping):
+        for item in value.values():
+            _collect_voice_ref_ids(item, out)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _collect_voice_ref_ids(item, out)
+
+
+def extract_voice_reference_ids(reference: Sequence[Any]) -> tuple[str, ...]:
+    """Collect wanted identifier/reference strings from `reference_of(solution)` steps."""
+    found: list[str] = []
+    for step in reference or ():
+        args = (
+            step.get("arguments")
+            if isinstance(step, Mapping)
+            else getattr(step, "arguments", None)
+        )
+        _collect_voice_ref_ids(args, found)
+    return tuple(dict.fromkeys(found))
+
+
+def _match_voice_ref(
+    value: str,
+    refs: Sequence[str],
+    ref_set: frozenset[str],
+    *,
+    blocked: frozenset[str] = frozenset(),
+) -> str:
+    if not value or value in ref_set or is_non_id_numeric_string(value):
+        return value
+    for wanted in refs:
+        if is_non_id_numeric_string(wanted):
+            continue
+        if any(same_id(wanted, existing) for existing in blocked):
+            continue
+        if same_id(value, wanted):
+            return wanted
+    return value
+
+
+def _existing_wanted_by_field(
+    records: Sequence[Mapping[Any, Any]], ref_set: frozenset[str]
+) -> dict[Any, frozenset[str]]:
+    """Field -> wanted IDs already present verbatim on at least one sibling record."""
+    found: dict[Any, set[str]] = {}
+    for record in records:
+        for field, val in record.items():
+            if isinstance(val, str) and val in ref_set:
+                found.setdefault(field, set()).add(val)
+    return {field: frozenset(vals) for field, vals in found.items()}
+
+
+def normalize_voice_ref_value(
+    value: Any,
+    refs: Sequence[str],
+    *,
+    _ref_set: frozenset[str] | None = None,
+    _blocked_by_field: Mapping[Any, frozenset[str]] | None = None,
+) -> Any:
+    """Replace whole-string identifier values and dict keys with wanted reference IDs via `same_id`,
+    never merging two records that already exist separately in the same collection."""
+    if not refs:
+        return value
+    ref_set = frozenset(refs) if _ref_set is None else _ref_set
+    if isinstance(value, str):
+        return _match_voice_ref(value, refs, ref_set)
+    if isinstance(value, Call):
+        return replace(
+            value,
+            arguments=normalize_voice_ref_value(value.arguments, refs, _ref_set=ref_set),
+            result=normalize_voice_ref_value(value.result, refs, _ref_set=ref_set),
+        )
+    if isinstance(value, dict):
+        claimed_keys = {k for k in value if isinstance(k, str) and k in ref_set}
+        sibling_mappings = [v for v in value.values() if isinstance(v, Mapping)]
+        child_blocked = (
+            _existing_wanted_by_field(sibling_mappings, ref_set)
+            if len(sibling_mappings) > 1
+            else None
+        )
+        out: dict[Any, Any] = {}
+        for k, v in value.items():
+            new_k = k
+            if isinstance(k, str) and k not in ref_set:
+                candidate = _match_voice_ref(
+                    k, refs, ref_set, blocked=frozenset(claimed_keys)
+                )
+                if candidate != k:
+                    new_k = candidate
+                    claimed_keys.add(new_k)
+            if isinstance(v, str):
+                blocked = (_blocked_by_field or {}).get(k, frozenset())
+                new_v: Any = _match_voice_ref(v, refs, ref_set, blocked=blocked)
+            elif isinstance(v, Mapping) and child_blocked:
+                new_v = normalize_voice_ref_value(
+                    v, refs, _ref_set=ref_set, _blocked_by_field=child_blocked
+                )
+            else:
+                new_v = normalize_voice_ref_value(v, refs, _ref_set=ref_set)
+            out[new_k] = new_v
+        return out
+    if isinstance(value, (list, tuple)):
+        sibling_mappings = [item for item in value if isinstance(item, Mapping)]
+        child_blocked = (
+            _existing_wanted_by_field(sibling_mappings, ref_set)
+            if len(sibling_mappings) > 1
+            else None
+        )
+        items = [
+            normalize_voice_ref_value(
+                item,
+                refs,
+                _ref_set=ref_set,
+                _blocked_by_field=child_blocked if isinstance(item, Mapping) else None,
+            )
+            for item in value
+        ]
+        return tuple(items) if isinstance(value, tuple) else items
+    return value
+
+
+class VoiceRefNormalizedWorld:
+    """Read-only proxy for voice check retries that normalizes whole-string IDs in `state()`."""
+
+    def __init__(self, world: Any, refs: Sequence[str]) -> None:
+        self._world = world
+        self._refs = tuple(refs)
+
+    def state(self, *args: Any, **kwargs: Any) -> Any:
+        return normalize_voice_ref_value(self._world.state(*args, **kwargs), self._refs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._world, name)
 
 
 @dataclass

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 from fi.alk.harness.checks import run_check, takes_reference
 from fi.alk.harness.world.runtime import Call
 
@@ -761,3 +763,239 @@ def test_a_check_that_fails_a_refused_try_the_agent_corrected_is_named(tmp_path)
 def test_a_check_that_reads_only_the_successful_calls_is_not_named(tmp_path):
     root = _cards_world(tmp_path)
     assert _card_proof(root, " and c.ok").retried == []
+
+
+def test_voice_world_flags_strict_ref_check_even_when_world_stores_ref_verbatim(tmp_path):
+    from fi.alk.harness.catalogue import Catalogue, SubGoal
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.prove import prove
+    from fi.alk.harness.scenario import Scenario, Step
+
+    root = _raw_claims_world(tmp_path)
+    solution = [
+        Step(
+            tool="check_status",
+            arguments={"claim": "REF-6612"},
+            fixed={"claim": "the caller's reference"},
+        )
+    ]
+
+    def proof_for(compare: str, *, modality: str):
+        check = (
+            "def check(world, calls, reference):\n"
+            "    want = [s['arguments'].get('claim') for s in reference if s['tool'] == 'check_status'][-1]\n"
+            "    saved = [r['claim'] for r in world.state()['lookups']]\n"
+            f"    return None if saved and {compare} else 'wrong ref: expected ' + repr(want)\n"
+        )
+        catalogue = Catalogue(sub_goals=[SubGoal(name="right", what="right", check=check)])
+        scenario = Scenario(
+            name="s",
+            use_case="u",
+            instruction="i",
+            tests="t",
+            fixture={"origin": "seed"},
+            solution=solution,
+            sub_goals=["right"],
+        )
+        contract = AgentContract(agent="claims", modality=modality)
+        return prove(scenario, catalogue, root, contract=contract)
+
+    # Voice world: spoken REF6612 / REF 6612 must be accepted even when DB stores it verbatim.
+    strict_voice = proof_for("saved[-1] == want", modality="voice")
+    assert any("check_status.claim" in item for item in strict_voice.too_strict)
+    # Stripping hyphens alone still misses space-separated voice transcription ("REF 6612").
+    hyphen_only_voice = proof_for("saved[-1].replace('-', '') == want.replace('-', '')", modality="voice")
+    assert any("check_status.claim" in item for item in hyphen_only_voice.too_strict)
+    # Using same_id satisfies both unseparated and space-separated spoken variants.
+    assert proof_for("same_id(saved[-1], want)", modality="voice").too_strict == []
+    # Text world preserves exact comparison when world stores verbatim.
+    assert proof_for("saved[-1] == want", modality="text").too_strict == []
+
+
+def test_voice_ref_normalization_uses_same_id_for_values_keys_and_never_merges_records():
+    from fi.alk.harness.checks import (
+        VoiceRefNormalizedWorld,
+        extract_voice_reference_ids,
+        normalize_voice_ref_value,
+    )
+
+    refs = extract_voice_reference_ids(
+        reference=[
+            {
+                "tool": "save_appeal",
+                "arguments": {
+                    "ref": "REF-6612",
+                    "alt_case": "ref-6612",
+                    "card": "4417-2290",
+                    "plain": "REF8899",
+                    "status": "appealed",
+                },
+            }
+        ],
+    )
+    assert "REF-6612" in refs
+    assert "4417-2290" in refs
+    assert "REF8899" in refs
+    assert "appealed" not in refs
+
+    # Whole-string values: hyphenless, space-separated, case, all-digit, and wanted-without-hyphen.
+    assert normalize_voice_ref_value("REF6612", refs) == "REF-6612"
+    assert normalize_voice_ref_value("REF 6612", refs) == "REF-6612"
+    assert normalize_voice_ref_value("ref 66 12", refs) == "REF-6612"
+    assert normalize_voice_ref_value("44172290", refs) == "4417-2290"
+    assert normalize_voice_ref_value("4417 2290", refs) == "4417-2290"
+    assert normalize_voice_ref_value("REF-8899", refs) == "REF8899"
+    assert normalize_voice_ref_value("REF 8899", refs) == "REF8899"
+
+    # Wrong, missing, or extra digits/letters and conflicting digit splits NEVER normalize.
+    assert normalize_voice_ref_value("REF6613", refs) == "REF6613"
+    assert normalize_voice_ref_value("4417-2291", refs) == "4417-2291"
+    assert normalize_voice_ref_value("REF661", refs) == "REF661"
+    assert normalize_voice_ref_value("REF66120", refs) == "REF66120"
+    assert normalize_voice_ref_value("REX6612", refs) == "REX6612"
+    assert normalize_voice_ref_value("A-1-23", ("A-12-3",)) == "A-1-23"
+
+    # Keyed dict records normalize keys when no pre-existing wanted key collides.
+    class _StateWorld:
+        def __init__(self, state_data: dict[str, Any]) -> None:
+            self._state = state_data
+
+        def state(self) -> dict[str, Any]:
+            return self._state
+
+    keyed = VoiceRefNormalizedWorld(
+        _StateWorld({"appeals": {"REF6612": {"ref": "REF6612", "status": "appealed"}}}),
+        refs,
+    )
+    assert keyed.state() == {
+        "appeals": {"REF-6612": {"ref": "REF-6612", "status": "appealed"}}
+    }
+
+    # S4: never merge two separate records in a list when the real wanted record already exists.
+    s4_list = VoiceRefNormalizedWorld(
+        _StateWorld(
+            {
+                "claims": [
+                    {"ref": "REF-6612", "status": "open"},
+                    {"ref": "REF6612", "status": "appealed"},
+                ]
+            }
+        ),
+        refs,
+    )
+    s4_claims = s4_list.state()["claims"]
+    assert s4_claims == [
+        {"ref": "REF-6612", "status": "open"},
+        {"ref": "REF6612", "status": "appealed"},
+    ]
+    assert not any(r["ref"] == "REF-6612" and r["status"] == "appealed" for r in s4_claims)
+
+    # S4: never merge two separate keyed records in a dict when wanted key already exists.
+    s4_dict = VoiceRefNormalizedWorld(
+        _StateWorld(
+            {
+                "claims": {
+                    "REF-6612": {"ref": "REF-6612", "status": "open"},
+                    "REF6612": {"ref": "REF6612", "status": "appealed"},
+                }
+            }
+        ),
+        refs,
+    )
+    assert s4_dict.state()["claims"] == {
+        "REF-6612": {"ref": "REF-6612", "status": "open"},
+        "REF6612": {"ref": "REF6612", "status": "appealed"},
+    }
+
+    # Cross-collection: an existing seeded order does NOT block normalizing a new appeal record.
+    cross = VoiceRefNormalizedWorld(
+        _StateWorld(
+            {
+                "orders": [{"ref": "REF-6612", "status": "delivered"}],
+                "appeals": [{"ref": "REF6612", "status": "appealed"}],
+            }
+        ),
+        refs,
+    )
+    assert cross.state()["appeals"] == [{"ref": "REF-6612", "status": "appealed"}]
+
+
+@pytest.mark.parametrize(
+    ("wanted", "sent"),
+    [
+        ("1.5 mg", "15 mg"),
+        ("15 mg", "1.5 mg"),
+        ("12.50", "1250"),
+        ("-15", "15"),
+        ("15", "-15"),
+        ("2:30", "230"),
+        ("1/2", "12"),
+        ("1.5 mg/kg", "15 mg/kg"),
+    ],
+)
+def test_voice_ref_normalization_does_not_match_decimals_ratios_or_negatives(
+    wanted: str, sent: str
+) -> None:
+    from fi.alk.harness.checks import (
+        VoiceRefNormalizedWorld,
+        extract_voice_reference_ids,
+        normalize_voice_ref_value,
+        run_check,
+    )
+
+    assert normalize_voice_ref_value(sent, (wanted,)) == sent
+    refs = extract_voice_reference_ids([{"tool": "record", "arguments": {"value": wanted}}])
+
+    class _StateWorld:
+        def state(self) -> dict[str, Any]:
+            return {"records": [{"value": sent}]}
+
+    check = (
+        "def check(world, calls, reference):\n"
+        "    want = reference[0]['arguments']['value']\n"
+        "    saved = [r['value'] for r in world.state()['records']]\n"
+        "    return None if saved == [want] else f'expected {want!r}, got {saved!r}'\n"
+    )
+    retry_world = VoiceRefNormalizedWorld(_StateWorld(), refs or (wanted,))
+    outcome = run_check(
+        check,
+        retry_world,
+        [],
+        name="exact_quantity",
+        reference=[{"tool": "record", "arguments": {"value": wanted}}],
+    )
+    assert not outcome.held
+
+
+def test_voice_prove_does_not_flag_strict_check_on_decimal_dose_or_amount(tmp_path):
+    from fi.alk.harness.catalogue import Catalogue, SubGoal
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.prove import prove
+    from fi.alk.harness.scenario import Scenario, Step
+
+    root = _raw_claims_world(tmp_path)
+    solution = [
+        Step(
+            tool="check_status",
+            arguments={"claim": "1.5 mg"},
+            fixed={"claim": "the caller's prescribed dose"},
+        )
+    ]
+    check = (
+        "def check(world, calls, reference):\n"
+        "    want = [s['arguments'].get('claim') for s in reference if s['tool'] == 'check_status'][-1]\n"
+        "    saved = [r['claim'] for r in world.state()['lookups']]\n"
+        "    return None if saved and saved[-1] == want else 'wrong dose'\n"
+    )
+    catalogue = Catalogue(sub_goals=[SubGoal(name="right", what="right", check=check)])
+    scenario = Scenario(
+        name="s",
+        use_case="u",
+        instruction="i",
+        tests="t",
+        fixture={"origin": "seed"},
+        solution=solution,
+        sub_goals=["right"],
+    )
+    proof = prove(scenario, catalogue, root, contract=AgentContract(agent="meds", modality="voice"))
+    assert proof.too_strict == []

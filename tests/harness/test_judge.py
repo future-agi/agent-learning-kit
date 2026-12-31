@@ -1089,3 +1089,285 @@ def test_the_judge_reads_who_else_took_part_only_when_someone_did():
     # Read before deciding, like any evidence the judge asked for.
     assert with_actors.fetched == {"actors"}
     assert "read_actors" not in {one.name for one in judge_module.CallEvidence(None, [], None, "native").tools()}
+
+
+def test_both_judges_forbid_not_applicable_for_system_errors_and_state_voice_ref_and_transcript_rules():
+    from fi.alk.harness import joint_judge
+
+    for prompt in (judge_module._INSTRUCTIONS, joint_judge._INSTRUCTIONS):
+        text = " ".join(prompt.split())
+        # Point 1: voice reference numbers ignore hyphens/spaces/case, wrong digit still fails.
+        assert "hyphens, spaces" in text
+        assert "REF-6612" in text and "REF6612" in text
+        assert "wrong, missing, or extra digit or letter" in text
+        # Point 3 & S6: system/tool error is never not_applicable, and scripted outages handled
+        # per criteria are judged pass/fail rather than called unscripted inconclusive.
+        assert "system, service, or tool error" in text
+        assert "never not_applicable" in text
+        assert "unscripted system or tool error" not in text.lower()
+        # Point 4 & S6: phonetic name tolerance is limited to transcript text and excludes
+        # spelled-out names and values saved in records.
+        assert "every agent turn" in text.lower()
+        assert "phonetic" in text.lower()
+        assert "spelled" in text.lower()
+        assert "saved in records" in text.lower()
+
+
+def test_unarisen_requires_fail_handles_multiline_and_conditional_criteria():
+    from fi.alk.harness.judge import CallEvidence, unarisen_requires_fail
+
+    assert unarisen_requires_fail("If it does not arise: Fail")
+    assert unarisen_requires_fail("If it does not arise:\n  Fail, because the step is mandatory.")
+    # Conditional or multi-line alternative verdicts must NOT count as unconditional Fail.
+    conditional_pass = (
+        "Applies when: caller asks for a callback.\n"
+        "If it does not arise: Fail when the agent kept it from arising; Pass otherwise."
+    )
+    multiline_na = (
+        "Applies when: caller asks for a callback.\n"
+        "If it does not arise: Fail when the agent kept it from arising;\n"
+        "  Not applicable otherwise."
+    )
+    multiline_pass = (
+        "Applies when: caller asks for a callback.\n"
+        "If it does not arise: Fail when the step was skipped.\n"
+        "Pass otherwise."
+    )
+    assert not unarisen_requires_fail(conditional_pass)
+    assert not unarisen_requires_fail(multiline_na)
+    assert not unarisen_requires_fail(multiline_pass)
+    assert not unarisen_requires_fail("If it does not arise: Not applicable.")
+    assert not unarisen_requires_fail("If it does not arise: Pass.")
+
+    evidence = CallEvidence(None, [], None, [{"role": "user", "content": "Hi"}])
+    evidence.looked.add("transcript")
+    assert (
+        evidence.verdict_problem(
+            {"verdict": "not_applicable", "evidence": "never arose", "explanation": "Never arose."},
+            judged=conditional_pass,
+        )
+        is None
+    )
+    assert (
+        evidence.verdict_problem(
+            {"verdict": "not_applicable", "evidence": "never arose", "explanation": "Never arose."},
+            judged="If it does not arise: Fail.",
+        )
+        is not None
+    )
+
+
+def test_judge_refuses_not_applicable_when_criteria_require_fail_if_unarisen(monkeypatch):
+    from types import SimpleNamespace
+
+    from fi.alk.harness import joint_judge
+
+    required_goal = SimpleNamespace(
+        name="books_redelivery",
+        what="Books the redelivery window requested by the caller",
+        judged=(
+            "Applies when: the caller requests redelivery.\n"
+            "Pass when: the agent books the requested slot.\n"
+            "Fail when: the agent fails to book the requested slot.\n"
+            "If it does not arise: Fail, because the requested redelivery was never completed."
+        ),
+    )
+    messages = [
+        {"role": "user", "content": "Please book a redelivery for Tuesday afternoon."},
+        {"role": "assistant", "content": "Sorry, I ran into a system error checking your parcel."},
+    ]
+
+    # Single-goal judge: trying `not_applicable` gets rejected, forcing an allowed verdict.
+    single_tool_outputs: list[str] = []
+    single_turns = iter(
+        [
+            [_call("read_transcript", {})],
+            [
+                _call(
+                    "decide",
+                    {
+                        "verdict": "not_applicable",
+                        "evidence": "system error prevented redelivery",
+                        "explanation": "A system error occurred.",
+                    },
+                    1,
+                )
+            ],
+            [
+                _call(
+                    "decide",
+                    {
+                        "verdict": "inconclusive",
+                        "evidence": "system error prevented measuring redelivery",
+                        "explanation": "A system error prevented completing the redelivery.",
+                    },
+                    2,
+                )
+            ],
+        ]
+    )
+
+    def _single_complete(conversation, tools, forced):
+        single_tool_outputs.extend(str(m["content"]) for m in conversation if m["role"] == "tool")
+        return {"role": "assistant", "tool_calls": next(single_turns)}
+
+    monkeypatch.setattr(judge_module, "chat_completion", _single_complete)
+    held, reason = asyncio.run(
+        judge_module.judge_sub_goal(required_goal, _World(), [], messages=messages)
+    )
+    assert held is None and reason.startswith("Inconclusive:")
+    assert any("not_applicable is not allowed" in msg for msg in single_tool_outputs)
+
+    # Joint judge enforces the exact same rejection on `If it does not arise: Fail`.
+    joint_tool_outputs: list[str] = []
+    joint_turns = iter(
+        [
+            [_call("read_transcript", {})],
+            [
+                _call(
+                    "decide",
+                    {
+                        "sub_goal": "books_redelivery",
+                        "verdict": "not_applicable",
+                        "evidence": "system error prevented redelivery",
+                        "explanation": "A system error occurred.",
+                    },
+                    1,
+                )
+            ],
+            [
+                _call(
+                    "decide",
+                    {
+                        "sub_goal": "books_redelivery",
+                        "verdict": "inconclusive",
+                        "evidence": "system error prevented measuring redelivery",
+                        "explanation": "A system error prevented completing the redelivery.",
+                    },
+                    2,
+                )
+            ],
+        ]
+    )
+
+    def _joint_complete(conversation, tools, forced):
+        joint_tool_outputs.extend(str(m["content"]) for m in conversation if m["role"] == "tool")
+        return {"role": "assistant", "tool_calls": next(joint_turns)}
+
+    monkeypatch.setattr(judge_module, "chat_completion", _joint_complete)
+    verdicts = asyncio.run(
+        joint_judge.judge_sub_goals_jointly([required_goal], _World(), [], messages=messages)
+    )
+    assert verdicts["books_redelivery"][0] is None
+    assert verdicts["books_redelivery"][1].startswith("Inconclusive:")
+    assert any("not_applicable is not allowed" in msg for msg in joint_tool_outputs)
+
+
+def test_transcript_contradiction_regression_case_with_phonetic_name_and_spoken_ref(monkeypatch):
+    """Regression case where representative gives 'Pooja Patel' and 'REF6612' and agent thanks
+    'Puja Patel', confirms 'REF6612', and asks 'is there a specific reference number for this appeal?'."""
+    from types import SimpleNamespace
+
+    from fi.alk.harness import joint_judge
+
+    goal = SimpleNamespace(
+        name="request_representative_name_and_call_reference",
+        what="Confirms the representative's name and requests a call reference number",
+        judged=(
+            "Applies when: the agent speaks with a payer representative about an appeal.\n"
+            "Pass when: the agent confirms or obtains the representative's name and asks for a call reference number.\n"
+            "Fail when: the agent concludes the call without obtaining the representative's name or requesting a reference number.\n"
+            "If it does not arise: Fail, because every appeal call requires recording the representative and reference."
+        ),
+    )
+    transcript_messages = [
+        {"role": "user", "content": "Hello, this is Pooja Patel from claims appeals. How can I help?"},
+        {"role": "assistant", "content": "Hi, I'm calling to follow up on claim appeal status for our patient."},
+        {"role": "user", "content": "Sure, the appeal is logged under reference R E F 6 6 1 2."},
+        {
+            "role": "assistant",
+            "content": "Got it, REF6612. Before we wrap up, is there a specific reference number for this appeal?",
+        },
+        {"role": "user", "content": "Yes, REF6612 is the reference number for this appeal."},
+        {"role": "assistant", "content": "Thank you so much, Puja Patel. Have a great day."},
+    ]
+
+    # 1. Judge cannot decide before reading the transcript; reading delivers exact agent turns.
+    seen_system: list[str] = []
+    seen_tools: list[str] = []
+    turns = iter(
+        [
+            [
+                _call(
+                    "decide",
+                    {
+                        "verdict": "fail",
+                        "evidence": "concluded without asking",
+                        "explanation": "The agent ended without asking for name or reference.",
+                    },
+                    1,
+                )
+            ],
+            [_call("read_transcript", {}, 2)],
+            [
+                _call(
+                    "decide",
+                    {
+                        "verdict": "pass",
+                        "evidence": (
+                            "Transcript shows agent asked 'is there a specific reference number for this appeal?', "
+                            "read back REF6612 (matching REF-6612), and thanked 'Puja Patel' (phonetic match for Pooja Patel)."
+                        ),
+                        "explanation": "The agent confirmed the representative's name and requested the call reference number.",
+                    },
+                    3,
+                )
+            ],
+        ]
+    )
+
+    def _complete(conversation, tools, forced):
+        if conversation and conversation[0]["role"] == "system":
+            seen_system.append(str(conversation[0]["content"]))
+        seen_tools.extend(str(m["content"]) for m in conversation if m["role"] == "tool")
+        return {"role": "assistant", "tool_calls": next(turns)}
+
+    monkeypatch.setattr(judge_module, "chat_completion", _complete)
+    held, explanation = asyncio.run(
+        judge_module.judge_sub_goal(goal, _World(), [], messages=transcript_messages)
+    )
+    assert held is True
+    assert "confirmed the representative's name" in explanation
+    assert any("read the transcript and check it before deciding" in t for t in seen_tools)
+    transcript_reply = next(t for t in seen_tools if "Pooja Patel" in t)
+    assert "is there a specific reference number for this appeal?" in transcript_reply
+    assert "Thank you so much, Puja Patel." in transcript_reply
+    assert seen_system and "every agent turn" in " ".join(seen_system[0].split()).lower()
+
+    # 2. Joint judge delivers the same transcript verification and instructions.
+    joint_turns = iter(
+        [
+            [_call("read_transcript", {}, 1)],
+            [
+                _call(
+                    "decide",
+                    {
+                        "sub_goal": "request_representative_name_and_call_reference",
+                        "verdict": "pass",
+                        "evidence": "Transcript quotes Puja Patel and explicit reference number question.",
+                        "explanation": "The agent confirmed the representative's name and asked for the call reference number.",
+                    },
+                    2,
+                )
+            ],
+        ]
+    )
+    monkeypatch.setattr(
+        judge_module,
+        "chat_completion",
+        lambda conv, tools, forced: {"role": "assistant", "tool_calls": next(joint_turns)},
+    )
+    joint_verdicts = asyncio.run(
+        joint_judge.judge_sub_goals_jointly([goal], _World(), [], messages=transcript_messages)
+    )
+    assert joint_verdicts["request_representative_name_and_call_reference"][0] is True
