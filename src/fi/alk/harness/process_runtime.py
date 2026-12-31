@@ -63,7 +63,7 @@ from .generated_runtime import (
     repo_admits_shipped_python,
 )
 from .bundle_v2 import (
-    REMOTE_CUA_PACKAGING,
+    HARNESS_SURFACE_PACKAGINGS,
     BaselineStrategy,
     CapabilityV2,
     EnvironmentBundleV2,
@@ -8328,7 +8328,7 @@ def spawn_world(
                 )
         if (
             browser_environment is None
-            and manifest.metadata.get("packaging") == REMOTE_CUA_PACKAGING
+            and manifest.metadata.get("packaging") in HARNESS_SURFACE_PACKAGINGS
         ):
             browser_environment = _world_surface_environment(
                 context,
@@ -9548,6 +9548,17 @@ def _seed_escalations(
 _SENTINEL_DDL = (
     "CREATE TABLE IF NOT EXISTS public.harness_seed_sentinel (id text PRIMARY KEY);\n"
 )
+# The tables a captured site's server keeps its place and its misses in, and the sequence behind them.
+_REPLAY_TABLE_PREFIX = "_alk_replay_"
+
+
+def _serves_captured_pages(bundle_dir: Path) -> bool:
+    """Whether the bundle's site server serves a captured site, so its seed makes the replay tables."""
+    from .releases import REPLAY, TOOL_SERVER_DIRECTORY
+
+    return (bundle_dir / TOOL_SERVER_DIRECTORY / REPLAY).is_dir()
+
+
 # Each harness table's whole shape, by engine port, as the harness's own statements make it on that engine.
 _HARNESS_SHAPES: dict[int, dict[str, dict[tuple[str, str], str]]] = {}
 _HARNESS_TABLE = (
@@ -9648,7 +9659,7 @@ def _harness_table_shapes(
     if port in _HARNESS_SHAPES:
         return _HARNESS_SHAPES[port]
     from .actors import ACTORS_DDL
-    from .bundle_author_v2 import _TOOL_TRACE_DDL
+    from .bundle_author_v2 import _TOOL_TRACE_DDL, REPLAY_WORLD_SEED_PREFIX
 
     scratch = f"alk_shape_{secrets.token_hex(6)}"
 
@@ -9668,7 +9679,10 @@ def _harness_table_shapes(
 
     run("postgres", f'CREATE DATABASE "{scratch}" TEMPLATE "template0"')
     try:
-        run(scratch, _TOOL_TRACE_DDL + ACTORS_DDL + _SENTINEL_DDL)
+        run(
+            scratch,
+            _TOOL_TRACE_DDL + ACTORS_DDL + _SENTINEL_DDL + REPLAY_WORLD_SEED_PREFIX,
+        )
         shapes = _shape_items(run(scratch, _HARNESS_SHAPE, read_only=True))
     finally:
         run("postgres", f'DROP DATABASE IF EXISTS "{scratch}"')
@@ -9693,18 +9707,26 @@ def _harness_shape_problems(
     sql_runner: SqlRunner,
     process_name: str,
     complete: bool = False,
+    replay: bool = False,
 ) -> list[str]:
     """Each way a harness table differs from what the harness's own statements make: the door and the checks write
     and read it as they made it, so a column of another type (a text `ok` stores a failed call as 'false'), a foreign
     key that lets a world row's delete cascade into the log, or any other constraint, index or default the harness
     does not make refuses the build. A part the harness added later may be missing only in a bundle sealed before it
-    was kept; a bundle that says its migration makes them all (``complete``) must match exactly."""
+    was kept; a bundle that says its migration makes them all (``complete``) must match exactly. The harness makes the
+    replay tables only for a bundle that serves captured pages (``replay``)."""
     shapes = _harness_table_shapes(
         port=port,
         credentials=credentials,
         sql_runner=sql_runner,
         process_name=process_name,
     )
+    if not replay:
+        shapes = {
+            table: made
+            for table, made in shapes.items()
+            if not table.startswith(_REPLAY_TABLE_PREFIX)
+        }
     found = _shape_items(
         _call_sql(
             sql_runner,
@@ -9791,6 +9813,7 @@ def _adopt_harness_tables(
     sql_runner: SqlRunner,
     process_name: str,
     complete: bool = False,
+    replay: bool = False,
 ) -> None:
     """After the migrations, which make the harness's own tables (the bundle's prefix) as the migrations' login: each
     `_alk_*` table must run no code of anyone's, and is then the superuser's, so nothing the migrations made can
@@ -9826,6 +9849,7 @@ def _adopt_harness_tables(
         sql_runner=sql_runner,
         process_name=process_name,
         complete=complete,
+        replay=replay,
     )
     if found:
         raise ProcessRuntimeError(
@@ -9941,6 +9965,8 @@ _RUNTIME_HARNESS_TABLES = (
     "_alk_trial_faults",
     "_alk_worker_stops",
     "_alk_worker_runs",
+    "_alk_replay_cursors",
+    "_alk_replay_misses",
 )
 
 
@@ -10110,6 +10136,7 @@ def seed_store_safely(
                     sql_runner=sql_runner,
                     process_name=process_name,
                     complete=complete,
+                    replay=_serves_captured_pages(bundle_dir),
                 )
                 _settle_harness_rows(
                     port=port,
@@ -10189,6 +10216,7 @@ def seed_store_safely(
                 process_name=process_name,
                 before_seed=before_seed,
                 complete=complete,
+                replay=_serves_captured_pages(bundle_dir),
             )
             if declared_roles_out is not None and declared_roles:
                 declared_roles_out.extend(declared_roles)
@@ -10701,6 +10729,7 @@ def _refuse_seed_escalation(
     process_name: str,
     before_seed: set[SeedEscalation] | None = None,
     complete: bool = False,
+    replay: bool = False,
 ) -> list[str]:
     """After the seed, which runs as the superuser: the build fails when the seed left a way to act with more rights
     than a world's role has, before any world is made from it. What the source's migrations already made
@@ -10748,6 +10777,7 @@ def _refuse_seed_escalation(
         sql_runner=sql_runner,
         process_name=process_name,
         complete=complete,
+        replay=replay,
     )
     if found:
         raise ProcessRuntimeError(
@@ -11390,7 +11420,7 @@ def _clone_or_reset_world(
         kept_handles.update(new_handles)
         if (
             agent_process_names
-            or manifest.metadata.get("packaging") == REMOTE_CUA_PACKAGING
+            or manifest.metadata.get("packaging") in HARNESS_SURFACE_PACKAGINGS
         ):
             kept_offsets = {
                 name: (h.handle, len(_handle_captured_output(h)))

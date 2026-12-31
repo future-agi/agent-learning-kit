@@ -1777,6 +1777,40 @@ def _infer_site_handler_mutates(code: str) -> bool:
     )
 
 
+def _website_track(contract: AgentContract) -> str:
+    """How a website's environment is built (`replay`, `hybrid` or `clone`); "" for every other agent."""
+    url_gym = contract.base_environment.get("url_gym")
+    return str(url_gym.get("track") or "") if isinstance(url_gym, dict) else ""
+
+
+def _is_replay_site(contract: AgentContract) -> bool:
+    """Whether the world only serves a website's captured pages, so it has no data to hold."""
+    return _website_track(contract) == "replay"
+
+
+_INSERT_COLUMNS = re.compile(
+    r'\bINSERT\s+(?:OR\s+\w+\s+)?INTO\s+["`]?(\w+)["`]?\s*\(([^()]*)\)', re.IGNORECASE
+)
+
+
+def _inserts_without_a_key(contract: AgentContract, world: Any) -> str | None:
+    """The site handlers that insert a row and leave its integer key out. SQLite, where they are tried, numbers such
+    a row by itself; PostgreSQL, where the finished environment runs, refuses it."""
+    if not _website_track(contract) or getattr(world.store, "key", None) != "sqlite":
+        return None
+    found: list[str] = []
+    for name, code in sorted(world.handlers.items()):
+        for table, columns in _INSERT_COLUMNS.findall(code):
+            info = world.store.query(f'PRAGMA table_info("{table}")')
+            keys = [row for row in info if row["pk"]]
+            if len(keys) != 1 or str(keys[0]["type"]).upper() != "INTEGER":
+                continue
+            given = {_unquote_sql_ident(column) for column in columns.split(",")}
+            if str(keys[0]["name"]).lower() not in given:
+                found.append(f"{name} inserts into {table} without {keys[0]['name']}")
+    return "; ".join(found) or None
+
+
 _MAX_WORLD_CHECK_REWRITES = 4
 _BLIND_SAVE_STUCK_THRESHOLD = 3
 
@@ -3377,6 +3411,7 @@ def world_tools(
         """Whether this world is empty because the agent has nothing for it to hold."""
         return (
             holds_no_business_state(contract)
+            or _is_replay_site(contract)
             or external_runtime
             or native_runtime
             or _runtime_only()
@@ -5736,6 +5771,12 @@ def world_tools(
                     "Not saved. Never remove contract tools to pass coverage: "
                     + details
                 )
+        if unkeyed := _inserts_without_a_key(contract, world):
+            return _err(
+                f"Not saved. {unkeyed}. The database the finished environment runs on does not number rows by "
+                "itself, so the page's request would fail there. Give each new row its own key in the handler, "
+                "for example the highest one plus one, then call save_site and save_world again."
+            )
         if _requires_simulated_site(contract) and not site_saved:
             return _err("site_required: call scaffold_site/save_site first")
         # The caller is an actor like any other, listed from the first build so the editor always shows it.

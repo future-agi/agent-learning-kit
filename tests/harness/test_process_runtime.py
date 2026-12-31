@@ -15441,11 +15441,11 @@ def test_bundle_origin_world_door_exit_and_timeout_report_infrastructure_not_com
     )
 
 
-def test_spawn_world_remote_cua_starts_and_reuses_browser_without_svc_agent(
-    tmp_path: Path,
+@pytest.mark.parametrize("packaging", ["remote_cua_endpoint", "website"])
+def test_spawn_world_without_svc_agent_starts_and_reuses_browser(
+    tmp_path: Path, packaging: str
 ) -> None:
     from fi.alk.harness.browser_environment import SurfaceConfig
-    from fi.alk.harness.bundle_v2 import REMOTE_CUA_PACKAGING
 
     def _no_agent(body: dict[str, Any]) -> dict[str, Any]:
         body["runtime"]["control_service"] = None
@@ -15456,7 +15456,7 @@ def test_spawn_world_remote_cua_starts_and_reuses_browser_without_svc_agent(
             if v["service"] in {p["name"] for p in body["processes"]}
         }
         body["readiness"] = []
-        body["metadata"] = {"packaging": REMOTE_CUA_PACKAGING}
+        body["metadata"] = {"packaging": packaging}
         return body
 
     manifest = _manifest(_no_agent)

@@ -825,18 +825,17 @@ async def run_website_capture_pipeline(
         meta.pop("remote_browser", None)
         if meta.get("browser_egress_policy") not in (None, "strict"):
             meta.pop("browser_egress_policy", None)
-        if needs_replay_compile:
-            simulated_sites = _extract_attr_or_key(
-                compile_result, "simulated_sites"
-            ) or [canonical_host]
-            site_host_aliases = (
-                _extract_attr_or_key(compile_result, "site_host_aliases")
-                or default_aliases
-            )
-            meta["simulated_sites"] = list(simulated_sites)
-            meta["site_host_aliases"] = {
-                str(k): str(v) for k, v in dict(site_host_aliases).items()
-            }
+        # A clone has no compile result: its captured addresses open the site the builder makes.
+        simulated_sites = _extract_attr_or_key(compile_result, "simulated_sites") or [
+            canonical_host
+        ]
+        site_host_aliases = (
+            _extract_attr_or_key(compile_result, "site_host_aliases") or default_aliases
+        )
+        meta["simulated_sites"] = list(simulated_sites)
+        meta["site_host_aliases"] = {
+            str(k): str(v) for k, v in dict(site_host_aliases).items()
+        }
         if hasattr(job, "model_dump_json"):
             (destination / "job.json").write_text(
                 job.model_dump_json(indent=2) + "\n", encoding="utf-8"

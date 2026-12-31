@@ -17,6 +17,7 @@ Reuses Future AGI's canonical ``Scenario``, ``HostedWorld``, ``SurfaceExecutor``
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import inspect
 import json
@@ -571,6 +572,23 @@ def _grade_scenario(
     return all_passed, (1.0 if all_passed else 0.0), final_report, guards
 
 
+# How long a reference solution waits for the element its next step uses, and for the page to finish the last one.
+_ELEMENT_WAIT_SECONDS = 5.0
+_PAGE_SETTLE_SECONDS = 0.5
+
+
+async def _wait_for_element(browser: Any, selector: str) -> None:
+    """Wait until the page shows ``selector``: a recorded step does not see that the page is still loading."""
+    shown = f"!!document.querySelector({json.dumps(selector)})"
+    deadline = time.monotonic() + _ELEMENT_WAIT_SECONDS
+    while time.monotonic() < deadline:
+        # A page that is just changing cannot answer; the step itself reports a real fault.
+        with contextlib.suppress(Exception):
+            if await asyncio.to_thread(browser.evaluate, shown, internal=True) is not False:
+                return
+        await asyncio.sleep(0.1)
+
+
 async def _replay_solution(
     scenario: Scenario,
     *,
@@ -593,6 +611,8 @@ async def _replay_solution(
             ):
                 if tool.startswith("browser_"):
                     ran_browser_action = True
+                    if arguments.get("selector") and hasattr(browser, "evaluate"):
+                        await _wait_for_element(browser, str(arguments["selector"]))
                 res = await asyncio.to_thread(
                     executor.run_agent_action, tool, arguments
                 )
@@ -626,6 +646,8 @@ async def _replay_solution(
         and (ran_world_call or not ran_browser_action)
     ):
         await asyncio.to_thread(browser.navigate, start_url)
+    elif ran_browser_action:
+        await asyncio.sleep(_PAGE_SETTLE_SECONDS)
     return errors
 
 
@@ -1548,6 +1570,8 @@ def _extract_world_handler_names(world: Any) -> list[str]:
     raw_sources = (
         getattr(world, "handlers", None),
         getattr(getattr(world, "tools", None), "handlers", None),
+        # A served world keeps no handlers of its own, only the names of its site's.
+        sorted(getattr(world, "_site_tools", None) or ()),
     )
     names: list[str] = []
     for raw in raw_sources:

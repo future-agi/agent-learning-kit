@@ -874,6 +874,25 @@ def test_authoring_drops_a_recorded_universal_check_only_the_seed_violates(
     asyncio.run(subject.check_invariants(world, checks, scenario_key="book-sf"))
 
 
+def test_website_with_business_tables_records_not_applicable_without_llm(
+    tmp_path, monkeypatch
+):
+    source, out = tmp_path / "source", tmp_path / "authoring"
+    source.mkdir()
+    out.mkdir()
+    world = SimpleNamespace(state=lambda: {"cart_items": [{"id": 1, "sku": "SKU-1"}]})
+
+    async def _forbid_review(*_a, **_k):
+        raise AssertionError("a website has no source to review")
+
+    monkeypatch.setattr(subject, "review_missing", _forbid_review)
+
+    assert asyncio.run(subject.author_invariants(source, out, world, website=True)) == []
+    review = json.loads((out / subject.ARTIFACT).read_text(encoding="utf-8"))
+    assert review["status"] == "not_applicable"
+    assert "website" in review["reason"]
+
+
 def test_remote_cua_surface_with_business_tables_records_not_applicable_without_llm(
     tmp_path, monkeypatch
 ):

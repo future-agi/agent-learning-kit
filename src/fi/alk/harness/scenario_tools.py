@@ -2593,6 +2593,18 @@ def _steps_the_contract_refuses(
         )
     except (OSError, ValueError):
         return []
+    url_gym = (contract.get("base_environment") or {}).get("url_gym")
+    if steps is None and isinstance(url_gym, dict) and url_gym.get("track") == "hybrid":
+        # The rule certification holds the finished bundle to (`clone_integrity`).
+        direct = sorted(
+            {step.tool for step in scenario.solution if not step.tool.startswith("browser_")}
+        )
+        if direct:
+            return [
+                "the solution of a captured site is played in the browser, so its steps are "
+                f"`browser_*` actions only; replace {', '.join(direct)} with what a person does "
+                "on the page"
+            ]
     tools = {
         spec.get("name"): spec
         for spec in contract.get("tools") or []
@@ -3718,6 +3730,8 @@ def _surface_scenario_problems(
                 f"{start_host or '<missing>'!r} is not in declared sites {sorted(all_declared)}"
             )
 
+    problems.extend(_uncaptured_address_problems(scenario, world_root))
+
     if not st.verifiers:
         problems.append(
             "surface_verifier_required: surface_task.verifiers must include at least one verifier"
@@ -4650,6 +4664,10 @@ def accept_scenario(
         + ", ".join(proof.assumed)
         + "); it is proved live when the environment's live proof runs."
         if live
+        else "\nNot proved here (no browser or desktop is open: "
+        + ", ".join(proof.assumed)
+        + "); these steps are played on the real one when the finished environment is certified."
+        if all(tool.startswith(("browser_", "desktop_")) for tool in proof.assumed)
         else "\nNOT PROVED: "
         + f"{len(proof.assumed)} of {len(scenario.solution)} solution steps were recorded without "
         "running, because these tools have no endpoint in this environment: "
@@ -8245,6 +8263,41 @@ class _SiteHtmlSummaryParser(HTMLParser):
         return f"{sel} ({', '.join(extras)})" if extras else sel
 
 
+def _captured_site_url(world_root: Path) -> str:
+    """The address a captured site answers at in its offline world, or "" for a site made in this world. The
+    archive holds each page under the address it was captured from, never under the site's `.test` host."""
+    manifest, _ = _read_safe_json(
+        Path(world_root),
+        ("replay", "manifest.json"),
+        max_bytes=_URL_GYM_AUX_JSON_MAX_BYTES,
+    )
+    return str(manifest.get("start_url") or "").strip() if isinstance(manifest, dict) else ""
+
+
+def _uncaptured_address_problems(scenario: Scenario, world_root: Path) -> list[str]:
+    """Addresses of the scenario that open no page, because a captured site does not answer at its own host."""
+    captured = _captured_site_url(world_root)
+    try:
+        site = json.loads((Path(world_root) / "site.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    host = str(site.get("host") or "").strip().lower() if isinstance(site, dict) else ""
+    if not captured or not host or host == (urlparse(captured).hostname or "").lower():
+        return []
+    task = scenario.surface_task
+    addresses = [
+        scenario.instruction,
+        *([task.start_url, json.dumps(task.verifier_specs, default=str)] if task else ()),
+        *(str(step.arguments.get("url") or "") for step in scenario.solution),
+    ]
+    if not any(host in str(address or "").lower() for address in addresses):
+        return []
+    return [
+        f"surface_address_not_captured: this site answers at {captured}, the address it was captured from; "
+        f"http://{host}/ opens no page. Use the captured address in `instruction`, `surface_task` and `solution`"
+    ]
+
+
 def _summarize_site_directory(world_root: Path) -> list[str]:
     """Build a concise summary of ``site.json`` and HTML routes/forms/selectors under ``site/``."""
     lines: list[str] = []
@@ -8259,7 +8312,8 @@ def _summarize_site_directory(world_root: Path) -> list[str]:
             name = str(meta.get("name") or "").strip()
             if host:
                 label = f"{name} — " if name else ""
-                lines.append(f"  Site: {label}http://{host}/")
+                address = _captured_site_url(world_root) or f"http://{host}/"
+                lines.append(f"  Site: {label}{address}")
     site_dir = Path(world_root) / "site"
     if not site_dir.is_dir():
         return lines
@@ -9106,10 +9160,11 @@ def surface_world_context(contract: AgentContract | None, world_root: Path) -> s
             if primary_host:
                 has_primary_site = True
                 label = f"{primary_name} — " if primary_name else ""
+                captured = _captured_site_url(root)
                 sections.append(
-                    "PRIMARY SIMULATED SITE URL (from `site.json` — ALWAYS target this exact served "
-                    "host in `instruction`, `surface_task.start_url`, and URL verifiers):\n"
-                    f"  {label}http://{primary_host}/"
+                    f"PRIMARY SIMULATED SITE URL ({'the captured address' if captured else 'from `site.json`'} "
+                    "— ALWAYS target this exact served host in `instruction`, `surface_task.start_url`, and URL verifiers):\n"
+                    f"  {label}{captured or f'http://{primary_host}/'}"
                 )
     contract_tool_names = set(contract.tool_names())
     site_handlers = _load_site_handler_specs(root)
@@ -9121,7 +9176,10 @@ def surface_world_context(contract: AgentContract | None, world_root: Path) -> s
     shown_handlers = site_handlers if not contract_tool_names else extra_handlers
     if shown_handlers:
         handler_lines = [
-            "SITE / WORLD BACKEND HANDLERS (from `tools.json` / `handlers/*.py` — callable in "
+            "SITE BACKEND HANDLERS (from `tools.json` / `handlers/*.py` — the captured pages call them; "
+            "never a `solution` step, testable via `try_calls`):"
+            if _captured_site_url(root)
+            else "SITE / WORLD BACKEND HANDLERS (from `tools.json` / `handlers/*.py` — callable in "
             "`solution` steps and testable via `try_calls` and `cua_certification` `reference_rollout`):"
         ]
         for name in sorted(shown_handlers):

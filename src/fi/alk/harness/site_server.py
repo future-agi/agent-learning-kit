@@ -734,6 +734,9 @@ def build_app(
                 status_code=400,
             )
         target = _resolve_static_file(site_root, rel)
+        if target is None and rel == "favicon.ico":
+            # A browser asks for it on its own: a missing one is no fault of the page.
+            return Response(status_code=204)
         if target is None:
             return Response("Not found", status_code=404, media_type="text/plain")
         body = b"" if request.method == "HEAD" else target.read_bytes()
