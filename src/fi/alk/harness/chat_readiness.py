@@ -538,6 +538,62 @@ def _usable_tool_call(call):
     return isinstance(name, str) and bool(name.strip()) and isinstance(arguments, dict)
 
 
+MISSING_POSTGRES_ROLE = "agent_postgres_role_missing"
+# PostgreSQL's own message for SET ROLE to a role the database does not have (SQLSTATE 22023), ending its line.
+_MISSING_ROLE = re.compile(
+    r'\brole "([^"\r\n]{1,63})" does not exist(?: \(SQLSTATE 22023\))?\s*$', re.MULTILINE
+)
+_SQLSTATE_NAMED = re.compile(
+    r"\b(?:sqlstate|pgcode)\W{0,3}((?=[0-9A-Z]*[0-9])[0-9A-Z]{5})\b", re.IGNORECASE
+)
+
+
+def _failure_texts(call) -> list[str]:
+    """What a recorded call says of its own failure. Arguments and answers that went through are never read."""
+    result = call.result
+    failed = call.ok is False
+    if isinstance(result, Mapping) and not failed:
+        status = result.get("status")
+        failed = (
+            result.get("ok") is False
+            or result.get("is_error") is True
+            or result.get("isError") is True
+            or (isinstance(status, str) and status.strip().lower() == "error")
+        )
+    texts = [call.error] if isinstance(call.error, str) else []
+    if failed and isinstance(result, str):
+        texts.append(result)
+    elif failed and isinstance(result, Mapping):
+        texts.extend(
+            value
+            for key in ("error", "message", "detail")
+            if isinstance(value := result.get(key), str)
+        )
+    return texts
+
+
+def missing_postgres_role(calls: Iterable[Call]) -> str | None:
+    """The role a recorded agent call could not switch to because the world database never created it."""
+    for call in calls:
+        result = call.result if isinstance(call.result, Mapping) else {}
+        recorded = getattr(call, "sqlstate", "") or result.get("sqlstate") or result.get("pgcode")
+        if call.refusal_code == "world_rule" or str(recorded or "22023").strip() != "22023":
+            continue
+        for text in _failure_texts(call):
+            named = _MISSING_ROLE.search(text)
+            if named and all(code.upper() == "22023" for code in _SQLSTATE_NAMED.findall(text)):
+                return named.group(1)
+    return None
+
+
+def missing_postgres_role_message(role: str) -> str:
+    return (
+        f'The agent switches to PostgreSQL role "{role}", which the world database never creates. '
+        f'Add a roles file creating "{role}" with only the privileges the agent needs, and list it '
+        "in the data store's schema files."
+    )
+
+
 async def probe_chat_ingress(
     *,
     interface,
@@ -1128,6 +1184,8 @@ async def probe_chat_workflow(
         jsonrpc_workflow_error = _jsonrpc_protocol_workflow_error(artifacts.transcript)
         if jsonrpc_workflow_error is not None:
             raise failure("chat_ingress_failed", jsonrpc_workflow_error)
+        if (missing_role := missing_postgres_role(outcome.calls)) is not None:
+            raise failure(MISSING_POSTGRES_ROLE, missing_postgres_role_message(missing_role))
         if not graded and requires_tool_evidence:
             raise failure(
                 "chat_tool_evidence_unverified",

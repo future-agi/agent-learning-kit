@@ -5649,9 +5649,14 @@ async def _validate_and_repair(
                     # patching or rebuild world.sqlite; seal cleanly as eval-only instead.
                     return 1
                 artifact_root = authoring / "generic-harness"
-                if generic and {item.code for item in _active_repair_diagnostics} == {
-                    "generated_storage_declaration_missing"
-                }:
+                from .chat_readiness import MISSING_POSTGRES_ROLE
+
+                repair_codes = {item.code for item in _active_repair_diagnostics}
+                role_missing = repair_codes == {MISSING_POSTGRES_ROLE}
+                if generic and (
+                    role_missing
+                    or repair_codes == {"generated_storage_declaration_missing"}
+                ):
                     from .cli import _understand
                     from .contract import AgentContract
 
@@ -5659,7 +5664,7 @@ async def _validate_and_repair(
                     contract = AgentContract.model_validate_json(
                         contract_path.read_text(encoding="utf-8")
                     )
-                    if contract.data_store is not None:
+                    if contract.data_store is not None and not role_missing:
                         return 1
                     # The contract can quote the source, so it is masked like the guidance, and
                     # left out if the masks can't be built.
@@ -5685,12 +5690,17 @@ async def _validate_and_repair(
                                 guidance=[
                                     guidance,
                                     (
-                                        "Inspect source to recover the missing data_store declaration. "
+                                        "Find the source SQL file that creates the missing role and add it "
+                                        "to data_store.schema_from, keeping every file already listed. Do not "
+                                        "invent a schema, a role or a grant, or change source behavior. Only "
+                                        "data_store will be promoted. Current contract:\n"
+                                        if role_missing
+                                        else "Inspect source to recover the missing data_store declaration. "
                                         "Record explicit filesystem, in_memory, none, or database storage "
                                         "only when source supports it. Do not invent a schema or change "
                                         "source behavior. Only data_store will be promoted. Current contract:\n"
-                                        + contract_text
-                                    ),
+                                    )
+                                    + contract_text,
                                 ],
                             )
                         )
