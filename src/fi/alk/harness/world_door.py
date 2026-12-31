@@ -4,13 +4,16 @@ Never raises into its caller. Copied into each bundle: standard library only, pl
 
 from __future__ import annotations
 
+import ast
 import base64
+import io
 import json
 import logging
 import os
 import re
 import threading
 import time
+import tokenize
 import uuid
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -137,16 +140,76 @@ def world_failed(row: Mapping[str, Any]) -> bool:
     )
 
 
-def door_failure(result: Any) -> str | None:
-    """The proxy's own failure answer when `result` is it (`{"detail": <code>}`, with anything the agent's tool kept
-    beside it), else None."""
-    if isinstance(result, Mapping) and result.get("detail") in (
+_DOOR_FAILURE_DETAILS = frozenset(
+    {
         UPSTREAM_UNAVAILABLE,
         UPSTREAM_TIMEOUT,
         KEY_OUTCOME_UNKNOWN,
         WORLD_FAILED,
+    }
+)
+
+
+def parse_framework_message_content(written: str) -> str | None:
+    """Extract the unescaped string literal from a LangChain ``ToolMessage`` repr
+    (``content='...'`` / ``content="..."``, optionally followed by `` <field>=...``).
+
+    Uses Python's own tokenizer and literal reader so single-quoted, double-quoted, and
+    nested-escaped payloads decode identically across call builders and span matching.
+    """
+    if not isinstance(written, str) or not written.startswith("content="):
+        return None
+    content = written.removeprefix("content=")
+    try:
+        first = next(tokenize.generate_tokens(io.StringIO(content).readline))
+        rest = content[len(first.string) :]
+        if first.type != tokenize.STRING or (
+            rest and not re.match(r" [A-Za-z_]+=", rest)
+        ):
+            return None
+        value = ast.literal_eval(first.string)
+        return value if isinstance(value, str) else None
+    except (SyntaxError, ValueError, RecursionError, tokenize.TokenError):
+        return None
+
+
+def unwrap_tool_result(result: Any, *, max_depth: int = 4) -> Any:
+    """Unwrap JSON object strings, single-key ``{"output": ...}`` wrappers, and
+    LangChain ``ToolMessage`` repr strings (``content='...'`` / ``content="..."``)
+    in bounded steps."""
+    current = result
+    for _ in range(max_depth):
+        if isinstance(current, Mapping) and set(current) == {"output"}:
+            current = current["output"]
+            continue
+        if isinstance(current, str):
+            stripped = current.strip()
+            if stripped.startswith("content="):
+                extracted = parse_framework_message_content(stripped)
+                if extracted is not None:
+                    current = extracted
+                    continue
+            if stripped.startswith("{"):
+                try:
+                    parsed = json.loads(stripped)
+                except (ValueError, RecursionError):
+                    parsed = None
+                if isinstance(parsed, Mapping):
+                    current = parsed
+                    continue
+        break
+    return current
+
+
+def door_failure(result: Any) -> str | None:
+    """The proxy's own failure answer when `result` is it (`{"detail": <code>}`, with anything the agent's tool kept
+    beside it, including wrapped `{"output": ...}`, JSON string, or framework message repr envelopes), else None."""
+    unwrapped = unwrap_tool_result(result)
+    if (
+        isinstance(unwrapped, Mapping)
+        and unwrapped.get("detail") in _DOOR_FAILURE_DETAILS
     ):
-        return str(result["detail"])
+        return str(unwrapped["detail"])
     return None
 
 
