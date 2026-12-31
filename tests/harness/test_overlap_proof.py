@@ -6,6 +6,8 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -381,3 +383,184 @@ def test_a_failing_proof_never_fails_the_review(tmp_path, monkeypatch, quick):
     _beside(reviewing(), output, staging, work, ["lane1"])
 
     assert len(calls) == 3 and not (output / overlap_proof.KEPT).exists()
+
+
+@pytest.mark.parametrize(
+    "relative_path",
+    [
+        "generic-harness/install-ladder.json",
+        "generic-harness/observed.json",
+        "contract.json",
+        "attached-notes.txt",
+        ".futureagi/build-inputs.json",
+    ],
+    ids=["install-ladder", "observed", "contract", "attached-file", "build-inputs"],
+)
+def test_modifying_any_shared_authoring_input_invalidates_kept_proofs(tmp_path, monkeypatch, relative_path):
+    """B1: provisioning reads authoring files outside the sealed manifest; changing any of them must move every
+    case's stamp even when runtime_key is unchanged."""
+    root = _authoring(tmp_path)
+    target = root / relative_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists():
+        target.write_text('{"v": 1}\n', encoding="utf-8")
+    _prove_all(root, "r1")
+    before_stamps = overlap_proof.stamps(root, "r1")
+
+    target.write_text('{"v": 2}\n', encoding="utf-8")
+    after_stamps = overlap_proof.stamps(root, "r1")
+
+    assert all(before_stamps[key] != after_stamps[key] for key in EVERY)
+    assert _play(root, monkeypatch, runtime_key="r1") == EVERY
+
+
+def test_run_records_under_generic_harness_do_not_invalidate_kept_proofs(tmp_path, monkeypatch):
+    root = _authoring(tmp_path)
+    _prove_all(root, "r1")
+    record = root / "generic-harness" / "runtime-evidence.json"
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text('{"ok": true}\n', encoding="utf-8")
+
+    assert _play(root, monkeypatch, runtime_key="r1") == set()
+
+
+def test_duplicate_sub_goal_names_stamp_the_first_graded_copy(tmp_path, monkeypatch):
+    """S3: Catalogue.named() grades the first goal of a name, so the stamp must track the first copy, not the last."""
+    root = _authoring(tmp_path)
+    cat_path = root / "sub_goals.json"
+    catalogue = json.loads(cat_path.read_text(encoding="utf-8"))
+    first_looked_up = next(g for g in catalogue["sub_goals"] if g["name"] == "looked_up")
+    # Append a duplicate second copy with the same name.
+    catalogue["sub_goals"].append({**first_looked_up, "what": "Shadowed second copy."})
+    cat_path.write_text(json.dumps(catalogue), encoding="utf-8")
+    _prove_all(root, "r1")
+
+    # Editing the shadowed second copy must NOT change any stamp.
+    catalogue["sub_goals"][-1]["what"] = "Shadowed second copy edited."
+    cat_path.write_text(json.dumps(catalogue), encoding="utf-8")
+    assert _play(root, monkeypatch, runtime_key="r1") == set()
+
+    # Editing the graded first copy MUST invalidate the cases that name it.
+    for goal in catalogue["sub_goals"]:
+        if goal["name"] == "looked_up":
+            goal["what"] = "Graded first copy edited."
+            break
+    cat_path.write_text(json.dumps(catalogue), encoding="utf-8")
+    assert _play(root, monkeypatch, runtime_key="r1") == {"k-lookup", "k-other"}
+
+
+@pytest.mark.parametrize(
+    ("env_val", "concurrency", "expected"),
+    [
+        ("0", 4, 0),
+        ("-1", 4, 0),
+        ("-5", 4, 0),
+        (None, 4, 1),
+        ("2", 4, 2),
+        ("999", 4, 3),
+        ("2", 1, 0),
+    ],
+    ids=["zero", "neg-one", "neg-five", "unset", "two", "capped", "single-instance"],
+)
+def test_lanes_zero_or_negative_turns_overlap_off(monkeypatch, env_val, concurrency, expected):
+    if env_val is None:
+        monkeypatch.delenv(overlap_proof.LANES_ENV, raising=False)
+    else:
+        monkeypatch.setenv(overlap_proof.LANES_ENV, env_val)
+    monkeypatch.setattr(live_proof, "prove_concurrency", lambda: concurrency)
+
+    assert overlap_proof.lanes() == expected
+    assert overlap_proof.spare_lanes(_Manifest({"world.sqlite": "a"})) == expected
+
+
+def test_snapshot_retries_after_copytree_failure(tmp_path, monkeypatch):
+    output, staging, _ = _stack(tmp_path)
+    seen: dict[str, tuple[int, int]] = {}
+    real_copytree = shutil.copytree
+    failed_once = {"done": False}
+
+    def flaky_copytree(src, dst, *args, **kwargs):
+        if not failed_once["done"]:
+            failed_once["done"] = True
+            raise OSError("writer renamed file mid-copy")
+        return real_copytree(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "copytree", flaky_copytree)
+    with pytest.raises(OSError, match="writer renamed"):
+        overlap_proof._snapshot(output, staging, seen, 1)
+    assert seen == {}
+    assert overlap_proof._snapshot(output, staging, seen, 1) == 1
+    assert len(seen) == 1
+
+
+def test_cancel_during_in_flight_executor_step_does_not_block_or_call_closed_spare(tmp_path, monkeypatch, quick):
+    """S1: cancelling prove_beside when the review ends must NOT block asyncio.run on an in-flight worker thread,
+    and must signal stop so _play halts before calling closed spare instances."""
+    output, staging, work = _stack(tmp_path)
+    entered = threading.Event()
+    release = threading.Event()
+    stop_seen: list[threading.Event] = []
+
+    async def prove_live(**kwargs):
+        executor = kwargs["executor"]
+        stop = kwargs["stop"]
+        stop_seen.append(stop)
+        loop = asyncio.get_running_loop()
+
+        def slow_step():
+            entered.set()
+            # Simulates a blocking step in flight when the review ends.
+            release.wait(timeout=5.0)
+
+        await loop.run_in_executor(executor, slow_step)
+        return {}
+
+    async def quick_review():
+        await _until(entered.is_set)
+
+    monkeypatch.setattr(live_proof, "prove_live", prove_live)
+    started = time.monotonic()
+    try:
+        _beside(quick_review(), output, staging, work, ["lane1"])
+        elapsed = time.monotonic() - started
+        # asyncio.run must return immediately without waiting for the 5s slow_step thread.
+        assert elapsed < 1.0
+        assert stop_seen and stop_seen[0].is_set()
+    finally:
+        release.set()
+
+
+def test_play_stops_before_calling_further_steps_once_stop_is_set(monkeypatch):
+    """S1: once stop is set before spare-instance teardown, _play aborts instead of calling remaining steps."""
+    from fi.alk.harness.scenario import Scenario, Step
+
+    stop = threading.Event()
+    called: list[str] = []
+
+    class _FakeWorld:
+        calls: list[Any] = []
+        recorded: list[Any] = []
+
+    def fake_set_up(scenario, world):
+        return None
+
+    def fake_play_step(world, step):
+        called.append(str(step.tool))
+        # Simulate review ending and setting stop during step 1.
+        stop.set()
+        return type("Call", (), {"ok": True, "name": step.tool, "error": ""})()
+
+    monkeypatch.setattr(live_proof, "set_up", fake_set_up)
+    monkeypatch.setattr(live_proof, "play_reference_step", fake_play_step)
+    monkeypatch.setattr(live_proof, "executes", lambda world, tool: True)
+
+    scenario = Scenario(
+        name="two-step",
+        scenario_key="k-two",
+        instruction="Run two steps.",
+        solution=[Step(tool="step_one", arguments={}), Step(tool="step_two", arguments={})],
+    )
+    with pytest.raises(asyncio.CancelledError):
+        live_proof._play(scenario, _FakeWorld(), list(scenario.solution), stop=stop)
+
+    assert called == ["step_one"]

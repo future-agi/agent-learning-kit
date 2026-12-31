@@ -3046,8 +3046,21 @@ def test_the_early_review_provisions_a_spare_instance_only_where_its_proofs_can_
         assert beside == []
 
 
-@pytest.mark.parametrize("switch", [False, True])
-def test_the_live_pass_is_given_the_runtime_s_key_only_with_the_overlap_switch_on(tmp_path, monkeypatch, switch):
+@pytest.mark.parametrize(
+    ("switch", "kept", "expect_key"),
+    [
+        (False, False, False),
+        (False, True, False),
+        # S2: switch on, but fallback agent kept no overlap proofs -> dev's exact behaviour (no runtime_key).
+        (True, False, False),
+        # Overlap active with kept proofs -> runtime_key passed.
+        (True, True, True),
+    ],
+    ids=["off", "off-with-stale-kept", "on-fallback-no-kept", "on-active-with-kept"],
+)
+def test_the_live_pass_is_given_the_runtime_s_key_only_when_overlap_is_active(
+    tmp_path, monkeypatch, switch, kept, expect_key
+):
     from fi.alk.harness import authoring_runtime_validation, overlap_proof
 
     played: list[dict] = []
@@ -3060,14 +3073,22 @@ def test_the_live_pass_is_given_the_runtime_s_key_only_with_the_overlap_switch_o
         monkeypatch.setenv(overlap_proof.SWITCH_ENV, "1")
     else:
         monkeypatch.delenv(overlap_proof.SWITCH_ENV, raising=False)
+    if kept:
+        authoring = tmp_path / "authoring"
+        authoring.mkdir(parents=True, exist_ok=True)
+        (authoring / overlap_proof.KEPT).write_text(
+            json.dumps({"key": "k-1", "stamp": "s1", "result": {"assumed": [], "refused": [], "with_solution": []}})
+            + "\n",
+            encoding="utf-8",
+        )
     monkeypatch.setattr(overlap_proof, "runtime_key", lambda manifest: "the-sealed-runtime")
     monkeypatch.setattr(authoring_runtime_validation, "play_this_attempt", play)
 
     _validate_with_stubs(tmp_path, monkeypatch)
 
     (live_pass,) = played
-    assert live_pass.get("runtime_key") == ("the-sealed-runtime" if switch else None)
-    assert ("runtime_key" in live_pass) is switch
+    assert live_pass.get("runtime_key") == ("the-sealed-runtime" if expect_key else None)
+    assert ("runtime_key" in live_pass) is expect_key
 
 
 def test_connect_only_provider_repair_preserves_external_runtime_mode(

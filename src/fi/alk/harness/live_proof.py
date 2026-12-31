@@ -16,9 +16,11 @@ again starts its sealed bundle and plays the cases the same way, without certify
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import Executor
 import json
 import logging
 import random
+import threading
 import time
 from collections.abc import Collection, Mapping
 from pathlib import Path
@@ -171,6 +173,17 @@ def set_up(scenario: Scenario, world: Any) -> None:
     world.recorded = []
 
 
+def _check_stop(stop: threading.Event | None) -> None:
+    if stop is not None and stop.is_set():
+        raise asyncio.CancelledError
+
+
+async def _run_sync(func: Any, /, *args: Any, executor: Executor | None = None) -> Any:
+    if executor is None:
+        return await asyncio.to_thread(func, *args)
+    return await asyncio.get_running_loop().run_in_executor(executor, func, *args)
+
+
 def _play(
     scenario: Scenario,
     world: Any,
@@ -178,26 +191,31 @@ def _play(
     recordable: frozenset[str] = frozenset(),
     authoring: Path | None = None,
     with_solution: bool = True,
+    stop: threading.Event | None = None,
 ) -> tuple[list[Call], list[str], list[str]]:
     """Set up, play `steps`, and say which ran unbound (assumed) and which were refused. A step of a `recordable` tool
     nothing here runs is recorded, not run (`record_unrun_step`), as the offline proof records it. With the
     `authoring` tree, a scenario's actors act around the steps as in the offline proof (`actors_in`), so an
     approval an actor gives reaches the world before the step that needs it; their calls are never the agent's. As
     offline, they act before the first step of a reference or a control (`with_solution`), never in the empty run."""
+    _check_stop(stop)
     set_up(scenario, world)
     acting, by_actors = (
         actors_in(scenario, authoring, world) if authoring is not None and has_actors(scenario) else (None, {})
     )
     if acting is not None and with_solution:
+        _check_stop(stop)
         acting.act_on(None)
     refused = []
     for step in steps:
+        _check_stop(stop)
         tool = str(step.tool)
         unrun = tool in recordable and not executes(world, tool)
         call = record_unrun_step(world, step) if unrun else play_reference_step(world, step)
         if call.ok is False and not unrun:
             refused.append(f"{call.name}({step.arguments}): {call.error}")
         if acting is not None:
+            _check_stop(stop)
             acting.act_on(step)
     assumed = [tool for tool in assumed_tools(world, steps) if tool not in world.recorded]
     return [call for index, call in enumerate(world.calls) if index not in by_actors], assumed, refused
@@ -305,6 +323,8 @@ async def prove_live(
     keys: set[str] | None = None,
     until: float | None = None,
     runtimes: list[EnvironmentRuntime] | None = None,
+    executor: Executor | None = None,
+    stop: threading.Event | None = None,
 ) -> dict[str, LiveResult]:
     """Play each case's reference, an empty run and its controls on the live runtime; write and
     return `{scenario_key: live result}`. Returns {} when no tool is bound to a running server.
@@ -313,6 +333,7 @@ async def prove_live(
     reached, or one the lane could not play, is written unplayed with why (`write_unplayed`). With `runtimes` (instances of the same sealed runtime in this sandbox, `runtime`
     among them), up to `prove_concurrency()` cases are played at once, one per instance; one instance plays them one
     after another, as before."""
+    _check_stop(stop)
     lanes = [runtime, *(one for one in runtimes or () if one is not runtime)][: prove_concurrency()]
     started = time.monotonic()
     record: dict[str, Any] = {
@@ -371,12 +392,18 @@ async def prove_live(
         async def fresh() -> Any:
             return await fresh_world(provider, factory, lane, contract, work, seed)
 
+        extra: dict[str, Any] = {}
+        if executor is not None:
+            extra["executor"] = executor
+        if stop is not None:
+            extra["stop"] = stop
         return await _prove_case(
             scenario,
             catalogue,
             fresh,
             recordable_tools(scenario, contract, checks_for(scenario, catalogue)),
             Path(authoring),
+            **extra,
         )
 
     if len(lanes) == 1 or len(order) <= 1:
@@ -526,15 +553,19 @@ async def _prove_case(
     fresh: Any,
     recordable: frozenset[str] = frozenset(),
     authoring: Path | None = None,
+    *,
+    executor: Executor | None = None,
+    stop: threading.Event | None = None,
 ) -> LiveResult:
     """One case on one runtime instance: its reference, an empty run and each control, each on a fresh world."""
+    _check_stop(stop)
     world = await fresh()
-    calls, assumed, refused = await asyncio.to_thread(
-        _play, scenario, world, list(scenario.solution), recordable, authoring
+    calls, assumed, refused = await _run_sync(
+        _play, scenario, world, list(scenario.solution), recordable, authoring, True, stop, executor=executor
     )
     recorded = list(getattr(world, "recorded", None) or [])
-    with_solution = await asyncio.to_thread(_outcomes, scenario, catalogue, world, calls)
-    inconclusive = await asyncio.to_thread(
+    with_solution = await _run_sync(_outcomes, scenario, catalogue, world, calls, executor=executor)
+    inconclusive = await _run_sync(
         inconclusive_on_assumed,
         checks_for(scenario, catalogue),
         world,
@@ -542,23 +573,28 @@ async def _prove_case(
         reference_of(scenario.solution),
         assumed,
         {one.name for one in with_solution if not one.held and not one.broken},
+        executor=executor,
     )
-    right = await asyncio.to_thread(_digest, world)
+    right = await _run_sync(_digest, world, executor=executor)
+    _check_stop(stop)
     world = await fresh()
-    nothing_calls, _, _ = await asyncio.to_thread(_play, scenario, world, [], frozenset(), authoring, False)
-    with_nothing = await asyncio.to_thread(_outcomes, scenario, catalogue, world, nothing_calls)
-    untouched = await asyncio.to_thread(_digest, world)
+    nothing_calls, _, _ = await _run_sync(
+        _play, scenario, world, [], frozenset(), authoring, False, stop, executor=executor
+    )
+    with_nothing = await _run_sync(_outcomes, scenario, catalogue, world, nothing_calls, executor=executor)
+    untouched = await _run_sync(_digest, world, executor=executor)
     controls: list[ControlResult] = []
     for control in scenario.negative_controls:
+        _check_stop(stop)
         try:
             world = await fresh()
-            control_calls, control_assumed, _ = await asyncio.to_thread(
-                _play, scenario, world, list(control.steps), recordable, authoring
+            control_calls, control_assumed, _ = await _run_sync(
+                _play, scenario, world, list(control.steps), recordable, authoring, True, stop, executor=executor
             )
             # A control's assumed step is read as gone through: an unknown result is no evidence that it fails.
             control_calls = as_gone_through(control_calls, control_assumed)
-            outcomes = await asyncio.to_thread(_outcomes, scenario, catalogue, world, control_calls)
-            changed = await asyncio.to_thread(writes_beyond, world, reference_of(scenario.solution))
+            outcomes = await _run_sync(_outcomes, scenario, catalogue, world, control_calls, executor=executor)
+            changed = await _run_sync(writes_beyond, world, reference_of(scenario.solution), executor=executor)
         except Exception as exc:  # noqa: BLE001 - a control that cannot be played is no evidence, the case still is
             controls.append(
                 {"name": control.name, "why": control.why, "ran": False, "failed": None, "held": [], "assumed": [],

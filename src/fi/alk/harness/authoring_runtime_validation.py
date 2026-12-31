@@ -3386,10 +3386,6 @@ async def validate_once(
             )
             if local_runtime:
                 _make_local_seed_files_readable(bundle)
-            # Overlap switch: what this stack runs, as each live proof's stamp names it; None with the switch off.
-            proof_runtime = (
-                overlap_proof.runtime_key(manifest) if overlap_proof.enabled() else None
-            )
             # Where the early review keeps proofs made beside it; set only with the switch on.
             overlap_output = getattr(review, "_overlap_output", None)
             validation_parallelism = (
@@ -3403,6 +3399,21 @@ async def validate_once(
                 if validation_parallelism == 1:
                     # None is asked for, and why is logged: the review runs alone, as with the switch off.
                     overlap_output = None
+            # Overlap switch: what this stack runs, as each live proof's stamp names it; None unless overlap is active
+            # for this build (fallback agents keep dev's exact behaviour across validation and repair passes).
+            overlap_active = (
+                overlap_output is not None
+                if review is not None
+                else (
+                    overlap_proof.enabled()
+                    and generic
+                    and not external_provider
+                    and overlap_proof.has_kept(authoring)
+                )
+            )
+            proof_runtime = (
+                overlap_proof.runtime_key(manifest) if overlap_active else None
+            )
             preflight_bundle(
                 bundle,
                 manifest,
@@ -5226,13 +5237,16 @@ def case_inputs(authoring: Path) -> dict[str, Any]:
         )
     except (OSError, ValueError, AttributeError):
         listed = []
-    goals = {
-        str(goal.get("name")): hashlib.sha256(
-            json.dumps(goal, sort_keys=True).encode("utf-8")
-        ).hexdigest()
-        for goal in listed
-        if isinstance(goal, dict) and goal.get("name")
-    }
+    # Match Catalogue.named(): when a sub-goal name appears twice, the first entry is the one graded.
+    goals: dict[str, str] = {}
+    for goal in listed:
+        if isinstance(goal, dict) and goal.get("name"):
+            goals.setdefault(
+                str(goal.get("name")),
+                hashlib.sha256(
+                    json.dumps(goal, sort_keys=True).encode("utf-8")
+                ).hexdigest(),
+            )
     return {"cases": cases, "uses": uses, "goals": goals}
 
 

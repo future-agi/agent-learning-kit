@@ -13,10 +13,12 @@ proved again, and every case ends with a proof from the final state.
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 import shutil
+import threading
 import uuid
 from collections.abc import Awaitable, Mapping
 from pathlib import Path
@@ -48,13 +50,19 @@ def _off(why: str) -> None:
 
 
 def lanes() -> int:
-    """Spare instances proving while writers work: 1 unless set, and with the review's own never more than a live
-    pass may use (`ALK_VALIDATION_INSTANCES`), so none where that is 1."""
-    try:
-        asked = int(str(os.environ.get(LANES_ENV) or "").strip())
-    except ValueError:
+    """Spare instances proving while writers work: 1 unless set, 0 when set to 0 or less, and with the review's own
+    never more than a live pass may use (`ALK_VALIDATION_INSTANCES`), so none where that is 1."""
+    raw = str(os.environ.get(LANES_ENV) or "").strip()
+    if not raw:
         asked = 1
-    return min(max(asked, 1), live_proof.prove_concurrency() - 1)
+    else:
+        try:
+            asked = int(raw)
+        except ValueError:
+            asked = 1
+    if asked <= 0:
+        return 0
+    return min(asked, live_proof.prove_concurrency() - 1)
 
 
 def spare_lanes(manifest: Any) -> int:
@@ -66,9 +74,15 @@ def spare_lanes(manifest: Any) -> int:
     if any(one["path"] == WORKER_LIMITS_FILE for one in manifest.model_dump(mode="json").get("files") or []):
         _off("the agent declares workers, so its sealed runtime changes with every case written")
         return 0
-    if not lanes():
-        _off("validation is held to one runtime instance")
-    return lanes()
+    count = lanes()
+    if not count:
+        why = (
+            "validation is held to one runtime instance"
+            if live_proof.prove_concurrency() <= 1
+            else f"{LANES_ENV} is set to 0 or less"
+        )
+        _off(why)
+    return count
 
 
 def runtime_key(manifest: Any) -> str:
@@ -84,12 +98,13 @@ def runtime_key(manifest: Any) -> str:
 
 def stamps(root: Path, runtime: str) -> dict[str, str]:
     """For each case under `root`, the digest of everything its live proof is made from."""
-    from .authoring_runtime_validation import _harness_version, case_inputs
+    from .authoring_runtime_validation import _harness_version, proof_inputs
 
-    inputs = case_inputs(root)
+    inputs = proof_inputs(root)
     actors = Path(root) / ACTORS_FILE
     shared = {
         "runtime": runtime,
+        "shared": inputs["shared"],
         "actors_file": hashlib.sha256(actors.read_bytes()).hexdigest() if actors.is_file() else None,
         "kit_version": _harness_version(),
         "actors": actors_on(current_actors_switch()),
@@ -104,6 +119,11 @@ def stamps(root: Path, runtime: str) -> dict[str, str]:
         ).hexdigest()
         for key, digest in inputs["cases"].items()
     }
+
+
+def has_kept(authoring: Path) -> bool:
+    """Whether overlap proving kept at least one clean proof for this build."""
+    return bool(_kept(authoring))
 
 
 def _kept(authoring: Path) -> dict[str, Any]:
@@ -184,8 +204,8 @@ def _snapshot(output: Path, staging: Path, seen: dict[str, tuple[int, int]], lim
         mark = (saved.st_mtime_ns, saved.st_size)
         if seen.get(name) == mark:
             continue
-        seen[name] = mark
         shutil.copytree(folder, staging / "scenarios" / name)
+        seen[name] = mark
         copied += 1
         if copied >= limit:
             break
@@ -221,12 +241,17 @@ async def prove_beside(
     seen: dict[str, tuple[int, int]] = {}
     # The stamps kept so far, read once: this loop is the only writer of the file while it runs.
     proved = {} if why else {key: one.get("stamp") for key, one in _kept(output).items()}
+    loop = asyncio.get_running_loop()
+    pool = ThreadPoolExecutor(max_workers=max(len(spare), 1) + 1, thread_name_prefix="overlap-proof")
+    stop = threading.Event()
 
     async def prove_some() -> bool:
         """Prove up to one newly saved case per spare instance; False with nothing to do, or memory short."""
-        if live_proof._short_of_memory() or not await asyncio.to_thread(_snapshot, output, staging, seen, len(spare)):
+        if live_proof._short_of_memory() or not await loop.run_in_executor(
+            pool, _snapshot, output, staging, seen, len(spare)
+        ):
             return False
-        wanted = await asyncio.to_thread(stamps, staging, runtime)
+        wanted = await loop.run_in_executor(pool, stamps, staging, runtime)
         todo = {key for key, stamp in wanted.items() if proved.get(key) != stamp}
         if todo:
             results = await live_proof.prove_live(
@@ -239,6 +264,8 @@ async def prove_beside(
                 work=work,
                 seed=seed,
                 keys=todo,
+                executor=pool,
+                stop=stop,
             )
             clean = {key: {**one, DURING_WRITING: True} for key, one in results.items() if _clean(one)}
             keep(output, wanted, clean)
@@ -246,20 +273,25 @@ async def prove_beside(
         return True
 
     failures = 0
-    while why is None and not review.done() and failures < 3:
-        batch = asyncio.ensure_future(prove_some())
-        await asyncio.wait({review, batch}, return_when=asyncio.FIRST_COMPLETED)
-        if not batch.done():
-            # The review ended first. It never waits for a proof in flight: the live pass after writing makes it.
-            batch.cancel()
-            break
-        try:
-            idle = not batch.result()
-            failures = 0
-        except Exception as exc:  # noqa: BLE001 - the live pass after writing proves whatever this did not
-            failures += 1
-            idle = True
-            print(f"overlap live proof: a batch was not proved ({type(exc).__name__})", flush=True)
-        if idle:
-            await asyncio.wait({review}, timeout=POLL_SECONDS)
+    try:
+        while why is None and not review.done() and failures < 3:
+            batch = asyncio.ensure_future(prove_some())
+            await asyncio.wait({review, batch}, return_when=asyncio.FIRST_COMPLETED)
+            if not batch.done():
+                # The review ended first. Signal in-flight steps to stop before teardown and never wait on them.
+                stop.set()
+                batch.cancel()
+                break
+            try:
+                idle = not batch.result()
+                failures = 0
+            except Exception as exc:  # noqa: BLE001 - the live pass after writing proves whatever this did not
+                failures += 1
+                idle = True
+                print(f"overlap live proof: a batch was not proved ({type(exc).__name__})", flush=True)
+            if idle:
+                await asyncio.wait({review}, timeout=POLL_SECONDS)
+    finally:
+        stop.set()
+        pool.shutdown(wait=False, cancel_futures=True)
     await review
