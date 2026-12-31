@@ -29,12 +29,7 @@ class RegressionDetectionEval(BaseTierEval):
         cand = dict(candidate_scores or {})
         shared = sorted(set(base) & set(cand))
         if not shared:
-            return EvalResult(
-                eval_name=self.name,
-                score=1.0,
-                reason="No shared metrics to compare for regressions.",
-                metadata={"regressed": [], "checked": 0},
-            )
+            return self._skipped("No shared metrics to compare for regressions.")
         regressed: list[str] = []
         for metric in shared:
             if float(cand[metric]) < float(base[metric]) - float(tolerance):

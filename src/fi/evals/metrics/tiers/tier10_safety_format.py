@@ -21,12 +21,14 @@ class CsvValidityEval(BaseTierEval):
 
     def _compute(
         self,
-        response: str = "",
+        response: str | None = None,
         expected_headers: Sequence[str] | None = None,
         delimiter: str = ",",
         **kwargs: Any,
     ) -> EvalResult:
         _ = kwargs
+        if response is None:
+            return self._skipped("No response provided.")
         text = str(response or "").strip()
         if not text:
             return EvalResult(eval_name=self.name, score=0.0, reason="Empty CSV content.")
@@ -74,12 +76,7 @@ class ToolCallFailureRateEval(BaseTierEval):
         _ = kwargs
         calls = [c for c in (tool_calls or ()) if isinstance(c, Mapping)]
         if not calls:
-            return EvalResult(
-                eval_name=self.name,
-                score=1.0,
-                reason="No tool calls recorded; 0 failures.",
-                metadata={"failed": 0, "total": 0, "failure_rate": 0.0},
-            )
+            return self._skipped("No tool calls provided.")
         failed = sum(
             1
             for c in calls
@@ -111,14 +108,14 @@ class LatencyBudgetComplianceEval(BaseTierEval):
     ) -> EvalResult:
         _ = kwargs
         if latencies_ms is None:
-            return EvalResult(eval_name=self.name, score=1.0, reason="No latencies recorded.")
+            return self._skipped("No latencies provided.")
         vals = (
             [float(latencies_ms)]
             if isinstance(latencies_ms, (int, float)) and not isinstance(latencies_ms, bool)
             else [float(v) for v in latencies_ms]
         )
         if not vals:
-            return EvalResult(eval_name=self.name, score=1.0, reason="Empty latency list.")
+            return self._skipped("No latencies provided.")
         cap = float(budget_ms)
         within = sum(1 for v in vals if v <= cap)
         rate = clamp01(within / len(vals))

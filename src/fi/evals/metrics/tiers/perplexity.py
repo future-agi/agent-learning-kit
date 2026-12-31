@@ -43,12 +43,7 @@ class PerplexityScoreEval(BaseTierEval):
                     continue
                 lps.append(math.log(max(1e-12, min(1.0, pf))))
         if not lps:
-            return EvalResult(
-                eval_name=self.name,
-                score=0.0,
-                reason="No token logprobs or probabilities provided.",
-                metadata={"perplexity": None},
-            )
+            return self._skipped("No finite token logprobs or probabilities provided.")
         mean_nll = -sum(lps) / len(lps)
         ppl = math.exp(min(mean_nll, 50.0))
         cap = max(1.0001, float(max_perplexity))

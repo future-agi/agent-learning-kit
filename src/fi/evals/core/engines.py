@@ -265,6 +265,9 @@ class LocalEngine(Engine):
         model_fields = set(metric.input_model.model_fields.keys())
         # Merge both dicts so all user kwargs are searchable
         combined = {**all_user_kwargs, **inputs}
+        if not model_fields:
+            # A model without declared fields (the code tier metrics) takes any input name.
+            return combined
         mapped = {k: v for k, v in combined.items() if k in model_fields}
 
         # output -> response

@@ -48,7 +48,7 @@ def test_tier06_voice_evals_happy_and_edge_cases() -> None:
     assert InterruptionRateEval().evaluate(transcript=barge).score == 0.5
 
     assert TalkListenRatioEval().evaluate(transcript=good_transcript).score == 1.0
-    assert TalkListenRatioEval().evaluate(transcript=[]).score == 0.0
+    assert TalkListenRatioEval().evaluate(transcript=[]).score is None
 
     reprompt_tx = [
         {"role": "assistant", "text": "Sorry, could you repeat that?"},

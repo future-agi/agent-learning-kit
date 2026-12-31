@@ -29,17 +29,17 @@ class DiffMinimalityEval(BaseTierEval):
 
     def _compute(
         self,
-        diff: str = "",
+        diff: str | None = None,
         reference_diff: str | None = None,
         expected_lines: int | None = None,
         **kwargs: Any,
     ) -> EvalResult:
         _ = kwargs
+        if diff is None or (reference_diff is None and expected_lines is None):
+            return self._skipped("No diff with a reference diff or expected line count provided.")
         actual = _changed_lines(diff)
         target = (
-            _changed_lines(reference_diff)
-            if reference_diff is not None
-            else (int(expected_lines) if expected_lines is not None else actual)
+            _changed_lines(reference_diff) if reference_diff is not None else int(expected_lines)
         )
         if actual == 0 and target == 0:
             return EvalResult(
@@ -73,11 +73,13 @@ class RegressionIntroductionRateEval(BaseTierEval):
 
     def _compute(
         self,
-        previously_passing: Sequence[str] | int = 0,
-        now_failing: Sequence[str] | int = 0,
+        previously_passing: Sequence[str] | int | None = None,
+        now_failing: Sequence[str] | int | None = None,
         **kwargs: Any,
     ) -> EvalResult:
         _ = kwargs
+        if previously_passing is None or now_failing is None:
+            return self._skipped("No previously passing and now failing tests provided.")
         if isinstance(previously_passing, (list, tuple, set)) and isinstance(
             now_failing, (list, tuple, set)
         ):
@@ -88,13 +90,7 @@ class RegressionIntroductionRateEval(BaseTierEval):
             total = max(0, int(previously_passing))
             regressed = max(0, int(now_failing))
         if total == 0:
-            score = 1.0 if regressed == 0 else 0.0
-            return EvalResult(
-                eval_name=self.name,
-                score=score,
-                reason=f"{regressed} regressions over 0 baseline passing tests.",
-                metadata={"regressions": regressed, "baseline_passing": 0},
-            )
+            return self._skipped("No previously passing tests to regress.")
         rate = clamp01(regressed / total)
         return EvalResult(
             eval_name=self.name,
@@ -118,20 +114,15 @@ class TestPassDeltaEval(BaseTierEval):
 
     def _compute(
         self,
-        before_passed: int = 0,
-        after_passed: int = 0,
+        before_passed: int | None = None,
+        after_passed: int | None = None,
         total_tests: int = 0,
         **kwargs: Any,
     ) -> EvalResult:
         _ = kwargs
         total = int(total_tests)
-        if total <= 0:
-            return EvalResult(
-                eval_name=self.name,
-                score=0.5,
-                reason="No tests reported; neutral pass delta.",
-                metadata={"delta": 0.0},
-            )
+        if before_passed is None or after_passed is None or total <= 0:
+            return self._skipped("No passed test counts with a positive total provided.")
         before_rate = clamp01(int(before_passed) / total)
         after_rate = clamp01(int(after_passed) / total)
         delta = after_rate - before_rate
@@ -170,12 +161,8 @@ class CodeReviewF1Eval(BaseTierEval):
         _ = kwargs
         preds = list(predicted_findings or ())
         exps = list(expected_findings or ())
-        if not preds and not exps:
-            return EvalResult(
-                eval_name=self.name,
-                score=1.0,
-                reason="No findings predicted or expected.",
-            )
+        if predicted_findings is None or expected_findings is None or not (preds or exps):
+            return self._skipped("No predicted and expected findings to compare provided.")
         if not preds or not exps:
             return EvalResult(
                 eval_name=self.name,
@@ -242,6 +229,8 @@ class SecurityScanFindingsEval(BaseTierEval):
         **kwargs: Any,
     ) -> EvalResult:
         _ = kwargs
+        if findings is None:
+            return self._skipped("No scan findings list provided.")
         items = [f for f in (findings or ()) if isinstance(f, Mapping)]
         if not items:
             return EvalResult(
@@ -273,11 +262,13 @@ class MaintainabilityIndexDeltaEval(BaseTierEval):
 
     def _compute(
         self,
-        before_mi: float = 0.0,
-        after_mi: float = 0.0,
+        before_mi: float | None = None,
+        after_mi: float | None = None,
         **kwargs: Any,
     ) -> EvalResult:
         _ = kwargs
+        if before_mi is None or after_mi is None:
+            return self._skipped("No maintainability index before and after provided.")
         delta = float(after_mi) - float(before_mi)
         # +/- 20 MI points maps to full [0, 1] range centered at 0.5.
         score = clamp01(0.5 + (delta / 40.0))
@@ -306,11 +297,13 @@ class CoverageDeltaEval(BaseTierEval):
 
     def _compute(
         self,
-        before_coverage: float = 0.0,
-        after_coverage: float = 0.0,
+        before_coverage: float | None = None,
+        after_coverage: float | None = None,
         **kwargs: Any,
     ) -> EvalResult:
         _ = kwargs
+        if before_coverage is None or after_coverage is None:
+            return self._skipped("No coverage before and after provided.")
         b = float(before_coverage)
         a = float(after_coverage)
         if b > 1.0 or a > 1.0:

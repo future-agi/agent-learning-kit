@@ -97,13 +97,8 @@ class ToolCallSchemaValidityEval(BaseTierEval):
         _ = kwargs
         calls = [c for c in (tool_calls or ()) if isinstance(c, Mapping)]
         schema_map = dict(schemas or {})
-        if not calls:
-            return EvalResult(
-                eval_name=self.name,
-                score=1.0,
-                reason="No tool calls to validate.",
-                metadata={"valid": 0, "total": 0, "errors": []},
-            )
+        if not calls or not schema_map:
+            return self._skipped("No tool calls with schemas provided.")
         valid = 0
         all_errors: list[str] = []
         for idx, call in enumerate(calls):

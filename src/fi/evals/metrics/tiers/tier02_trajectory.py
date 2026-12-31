@@ -26,17 +26,13 @@ class TrajectoryQualityEval(BaseTierEval):
     ) -> EvalResult:
         _ = kwargs
         steps = [s for s in (trajectory or ()) if isinstance(s, Mapping)]
+        if trajectory is None or (not steps and not expected_trajectory):
+            return self._skipped("No trajectory steps provided.")
         if not steps:
-            if expected_trajectory:
-                return EvalResult(
-                    eval_name=self.name,
-                    score=0.0,
-                    reason="Empty trajectory with non-empty expected trajectory.",
-                )
             return EvalResult(
                 eval_name=self.name,
-                score=1.0,
-                reason="Empty trajectory matches empty expectation.",
+                score=0.0,
+                reason="Empty trajectory with non-empty expected trajectory.",
             )
 
         error_steps = sum(
