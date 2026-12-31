@@ -2098,9 +2098,9 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ): (1, _READS + " (the certificate)"),
     (
         "fi.alk.harness.authoring_runtime_validation",
+        "_validate_and_repair.repair",
         "_promote_data_store",
-        "_source_schema_paths",
-    ): (2, _READS + " (lists the source schema files before and after a role repair; writes nothing)"),
+    ): (1, _READS + " (role repair: promotes the data store through write_contract only when a real source file is added)"),
     (
         "fi.alk.harness.authoring_runtime_validation",
         "_validate_and_repair",
