@@ -278,7 +278,7 @@ async def prove_beside(
             batch = asyncio.ensure_future(prove_some())
             await asyncio.wait({review, batch}, return_when=asyncio.FIRST_COMPLETED)
             if not batch.done():
-                # The review ended first. Signal in-flight steps to stop before teardown and never wait on them.
+                # The review ended first. Signal in-flight steps to stop and drain the pool before provider.close.
                 stop.set()
                 batch.cancel()
                 break
@@ -293,5 +293,5 @@ async def prove_beside(
                 await asyncio.wait({review}, timeout=POLL_SECONDS)
     finally:
         stop.set()
-        pool.shutdown(wait=False, cancel_futures=True)
+        await asyncio.to_thread(pool.shutdown, wait=True, cancel_futures=True)
     await review

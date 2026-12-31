@@ -493,12 +493,12 @@ def test_snapshot_retries_after_copytree_failure(tmp_path, monkeypatch):
     assert len(seen) == 1
 
 
-def test_cancel_during_in_flight_executor_step_does_not_block_or_call_closed_spare(tmp_path, monkeypatch, quick):
-    """S1: cancelling prove_beside when the review ends must NOT block asyncio.run on an in-flight worker thread,
-    and must signal stop so _play halts before calling closed spare instances."""
+def test_cancel_during_in_flight_executor_step_drains_before_return_and_sets_stop(tmp_path, monkeypatch, quick):
+    """S1/B3: cancelling prove_beside when the review ends signals stop immediately and drains the in-flight worker
+    before returning so no thread outlives prove_beside into teardown."""
     output, staging, work = _stack(tmp_path)
     entered = threading.Event()
-    release = threading.Event()
+    events: list[str] = []
     stop_seen: list[threading.Event] = []
 
     async def prove_live(**kwargs):
@@ -508,9 +508,10 @@ def test_cancel_during_in_flight_executor_step_does_not_block_or_call_closed_spa
         loop = asyncio.get_running_loop()
 
         def slow_step():
+            events.append("step_start")
             entered.set()
-            # Simulates a blocking step in flight when the review ends.
-            release.wait(timeout=5.0)
+            time.sleep(0.15)
+            events.append("step_end")
 
         await loop.run_in_executor(executor, slow_step)
         return {}
@@ -519,15 +520,11 @@ def test_cancel_during_in_flight_executor_step_does_not_block_or_call_closed_spa
         await _until(entered.is_set)
 
     monkeypatch.setattr(live_proof, "prove_live", prove_live)
-    started = time.monotonic()
-    try:
-        _beside(quick_review(), output, staging, work, ["lane1"])
-        elapsed = time.monotonic() - started
-        # asyncio.run must return immediately without waiting for the 5s slow_step thread.
-        assert elapsed < 1.0
-        assert stop_seen and stop_seen[0].is_set()
-    finally:
-        release.set()
+    _beside(quick_review(), output, staging, work, ["lane1"])
+    events.append("teardown")
+
+    assert stop_seen and stop_seen[0].is_set()
+    assert events == ["step_start", "step_end", "teardown"]
 
 
 def test_play_stops_before_calling_further_steps_once_stop_is_set(monkeypatch):
@@ -579,16 +576,16 @@ def _service_contract(tool_name: str = "lookup_order") -> Any:
     return _Contract()
 
 
-def test_cancel_during_fresh_world_reset_does_not_block_or_touch_closing_instance(tmp_path, monkeypatch, quick):
-    """S1 residual: cancelling prove_beside while real prove_live -> fresh_world -> provider.reset is running on
-    the lane executor must return promptly without blocking asyncio.run or calling factory.create after stop."""
+def test_cancel_during_fresh_world_reset_finishes_before_provider_close(tmp_path, monkeypatch, quick):
+    """B3: cancelling prove_beside while real prove_live -> fresh_world -> provider.reset is running drains the
+    in-flight reset before prove_beside returns, so no reset finishes after provider.close() and factory.create is
+    never called."""
     from fi.alk.harness.process_runtime import ProcessRuntimeProvider
     from fi.alk.harness.scenario import Scenario, Step
     from fi.alk.harness.scenario_tools import write_scenarios
     from fi.alk.harness.catalogue import load_catalogue
 
     output, staging, work = _stack(tmp_path)
-    # Give one scenario a service tool step so real prove_live selects it and calls fresh_world.
     goals = load_catalogue(output)
     write_scenarios(
         [
@@ -605,7 +602,8 @@ def test_cancel_during_fresh_world_reset_does_not_block_or_touch_closing_instanc
     )
 
     entered_reset = threading.Event()
-    release_reset = threading.Event()
+    reset_done = threading.Event()
+    events: list[str] = []
     created: list[Any] = []
 
     class _SlowResetProvider(ProcessRuntimeProvider):
@@ -617,8 +615,14 @@ def test_cancel_during_fresh_world_reset_does_not_block_or_touch_closing_instanc
             return ()
 
         def _reset_sync(self, runtime, keep_processes=False):
+            events.append("reset_start")
             entered_reset.set()
-            release_reset.wait(timeout=5.0)
+            time.sleep(0.15)
+            events.append("reset_end")
+            reset_done.set()
+
+        async def close(self, *, work_directory):
+            events.append("provider_close")
 
     class _TrackingFactory:
         async def create(self, runtime, *, rng, executor=None):
@@ -627,20 +631,20 @@ def test_cancel_during_fresh_world_reset_does_not_block_or_touch_closing_instanc
 
     lane = type("Lane", (), {"endpoints": {live_proof.TOOL_PROXY: "http://127.0.0.1:9999"}, "world_index": 1})()
     contract = _service_contract("lookup_order")
+    provider = _SlowResetProvider()
 
     async def quick_review():
         await _until(entered_reset.is_set)
 
-    started = time.monotonic()
-    try:
-        asyncio.run(
-            asyncio.wait_for(
+    async def run_and_close():
+        try:
+            await asyncio.wait_for(
                 overlap_proof.prove_beside(
                     quick_review(),
                     output=output,
                     staging=staging,
                     spare=[lane],
-                    provider=_SlowResetProvider(),
+                    provider=provider,
                     factory=_TrackingFactory(),
                     work=work,
                     contract=contract,
@@ -649,13 +653,14 @@ def test_cancel_during_fresh_world_reset_does_not_block_or_touch_closing_instanc
                 ),
                 timeout=60,
             )
-        )
-        elapsed = time.monotonic() - started
-        # Must NOT block waiting for the 5s _reset_sync thread.
-        assert elapsed < 1.0
-        assert created == []
-    finally:
-        release_reset.set()
+        finally:
+            await provider.close(work_directory=work)
+
+    asyncio.run(run_and_close())
+    # Wait for any leaked background reset thread so the event order exposes a B3 race if wait=False.
+    assert reset_done.wait(timeout=2.0)
+    assert events == ["reset_start", "reset_end", "provider_close"]
+    assert created == []
 
 
 def test_fresh_world_checks_stop_before_and_after_reset():
