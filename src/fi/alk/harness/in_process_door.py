@@ -12,6 +12,7 @@ import uuid
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 try:  # Beside the server in a bundle; the harness package when run from source.
     import tool_trace_proxy as _proxy
@@ -64,14 +65,36 @@ DATABASE_URL = os.environ.get("DATABASE_URL", "")
 # The world's rows are written with the world's own role, never the door's; a bundle sealed before it has only
 # the door's.
 RECORDS_DATABASE_URL = os.environ.get("WORLD_RECORDS_DATABASE_URL", "") or DATABASE_URL
+
+
+def clean_tool_names(raw: Any) -> frozenset[str]:
+    """Normalize tool names from a comma-separated string, JSON list, or iterable."""
+    items: Any = raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        try:
+            items = json.loads(text) if text.startswith("[") else text.split(",") if text else ()
+        except ValueError:
+            return frozenset()
+    if not isinstance(items, (list, tuple, set, frozenset)):
+        return frozenset()
+    return frozenset(
+        val.strip()
+        for one in items
+        if isinstance(val := (one.get("name") if isinstance(one, dict) else one), str) and val.strip()
+    )
+
+
 # The tools the contract declares read-only, by name: logged as reads.
-READ_TOOLS = frozenset(one for one in os.environ.get("READ_ACTIONS", "").split(",") if one)
+READ_TOOLS = clean_tool_names(os.environ.get("READ_ACTIONS", ""))
+# The tools bound to this door, by name: immutable at runtime so the agent cannot alter them.
+BOUND_TOOLS = clean_tool_names(os.environ.get("BOUND_ACTIONS", "") or os.environ.get("ALK_WORLD_DOOR_BINDINGS", ""))
 # Longest the door waits for the agent to report a call it let run; the call itself is the agent's.
 RUN_SECONDS = float(os.environ.get("ALK_WORLD_DOOR_RUN_SECONDS", "120"))
 # Longest a begin waits for the door to decide.
 DECIDE_SECONDS = 30.0
 
-__all__ = ["InProcessDoor", "Handler"]
+__all__ = ["InProcessDoor", "Handler", "clean_tool_names"]
 
 
 @dataclass
@@ -85,6 +108,8 @@ class _Pending:
     finished: threading.Event = field(default_factory=threading.Event)
     outcome: Outcome | None = None
     read: bool = False
+    timed_out: bool = False
+    trial: Any = None
 
 
 def _answered_error(result: Any) -> str | None:
@@ -105,12 +130,17 @@ class _AgentRuns:
     """The door's executor for a tool the agent runs itself: it lets the call run in the agent's process and waits
     for the agent to say what came of it."""
 
-    def __init__(self, pending: dict[str, _Pending]) -> None:
+    def __init__(self, pending: dict[str, _Pending], trial: Any = None) -> None:
         self.pending = pending
+        self.trial = trial
 
     def run(self, call: ToolCall) -> Executed:
         waiting = self.pending.get(call.path)
         if waiting is None:
+            return Executed(502, None, error="the call is not known to the door")
+        if callable(self.trial):
+            waiting.trial = self.trial()
+        if waiting.timed_out:
             return Executed(502, None, error="the call is not known to the door")
         waiting.ran = True
         waiting.decided.set()
@@ -131,12 +161,15 @@ class _NotHere:
 class InProcessDoor:
     """The door and its calls in flight."""
 
-    def __init__(self, door: WorldDoor | None = None) -> None:
+    def __init__(self, door: WorldDoor | None = None, *, bound_tools: Any = None) -> None:
         self.pending: dict[str, _Pending] = {}
         self._lock = threading.Lock()
+        self._bound_tools: frozenset[str] = BOUND_TOOLS if bound_tools is None else clean_tool_names(bound_tools)
+        self._reached_tools: set[str] = set()
+        self._reached_trial: Any = None
         self.door = door if door is not None else WorldDoor(
             Routed(
-                _AgentRuns(self.pending),
+                _AgentRuns(self.pending, trial=lambda: _proxy._FAULTS_TRIAL),
                 RecordExecutor(PostgresRecords(RECORDS_DATABASE_URL)) if RECORDS_DATABASE_URL else None,
             ),
             PostgresLog(DATABASE_URL),
@@ -146,7 +179,7 @@ class InProcessDoor:
             faults_by_tool=True,
         )
         if door is not None and isinstance(getattr(door, "executor", None), Routed):
-            door.executor.tools = _AgentRuns(self.pending)
+            door.executor.tools = _AgentRuns(self.pending, trial=getattr(door, "trial", None))
 
     def begin(
         self,
@@ -175,6 +208,7 @@ class InProcessDoor:
             self._unrecorded(missed, DOOR_OUT_OF_REACH)
         call_id = uuid.uuid4().hex
         waiting = _Pending()
+        cleaned = name.strip() if isinstance(name, str) else ""
         with self._lock:
             self.pending[call_id] = waiting
         call = ToolCall(
@@ -191,17 +225,23 @@ class InProcessDoor:
         def enter() -> None:
             try:
                 waiting.outcome = self.door.enter(call)
+                self._record_reached(cleaned, expected_trial=waiting.trial)
             finally:
+                if waiting.timed_out:
+                    self._forget(call_id)
                 waiting.finished.set()
                 waiting.decided.set()
 
         threading.Thread(target=enter, daemon=True).start()
-        if not waiting.decided.wait(DECIDE_SECONDS) or (waiting.ran is False and waiting.outcome is None):
+        decided = waiting.decided.wait(DECIDE_SECONDS)
+        if not decided or (waiting.ran is False and waiting.outcome is None):
             # Undecided in time: the tool runs as it would without a door, never failed by it, and the trial's
             # evidence says a call went unrecorded.
-            self._forget(call_id)
+            waiting.timed_out = True
             self._unrecorded(call, "the world's door did not decide in time")
             return {"run": True, "id": "", "door": "undecided"}
+        # Record reached once enter() decided and refreshed door.trial(), fenced on waiting.trial.
+        self._record_reached(cleaned, expected_trial=waiting.trial)
         if waiting.ran:
             return {"run": True, "id": call_id}
         self._forget(call_id)
@@ -216,7 +256,9 @@ class InProcessDoor:
         """Marks a call of the agent's that ran without the door recording what it did."""
         self.door.record(call, Outcome("unrecorded", 0, reason=why, refusal_code=EVIDENCE_INCOMPLETE))
 
-    def end(self, call_id: str, ok: bool, result: Any, error: str = "") -> dict[str, Any]:
+    def end(
+        self, call_id: str, ok: bool, result: Any, error: str = "", sqlstate: str = ""
+    ) -> dict[str, Any]:
         """What the door made of a call the agent ran: `lost` with the delay when the scenario's fault loses its
         answer."""
         with self._lock:
@@ -230,7 +272,12 @@ class InProcessDoor:
             if answered
             else Executed(200, result)
             if ok
-            else Executed(400, result, error=str(error or "the tool raised")[:2000])
+            else Executed(
+                400,
+                result,
+                error=str(error or "the tool raised")[:2000],
+                sqlstate=str(sqlstate or "").strip().upper(),
+            )
         )
         waiting.ended.set()
         waiting.finished.wait(DECIDE_SECONDS)
@@ -243,6 +290,40 @@ class InProcessDoor:
     def _forget(self, call_id: str) -> None:
         with self._lock:
             self.pending.pop(call_id, None)
+
+    def _sync_trial_locked(self, has_trial: bool, current: Any) -> bool:
+        if has_trial and (current is None or current != self._reached_trial):
+            self._reached_tools.clear()
+            self._reached_trial = current
+        return not has_trial or current is not None
+
+    def _record_reached(self, name: str, *, expected_trial: Any = None) -> Any:
+        trial_fn = getattr(self.door, "trial", None)
+        has_trial, current = callable(trial_fn), trial_fn() if callable(trial_fn) else None
+        if has_trial and expected_trial is not None and current != expected_trial:
+            return None
+        with self._lock:
+            if self._sync_trial_locked(has_trial, current) and name in self._bound_tools:
+                self._reached_tools.add(name)
+        return current
+
+    def receipt(self, *, called: Any = None) -> dict[str, Any]:
+        """Per-trial run receipt: trial_known, bound, reached, and called bound tools unreached."""
+        trial_fn = getattr(self.door, "trial", None)
+        has_trial = callable(trial_fn)
+        if has_trial and callable(faults_fn := getattr(self.door, "faults", None)):
+            try:
+                faults_fn()
+            except Exception:  # noqa: BLE001 - keep marker if faults unreadable
+                pass
+        current = trial_fn() if has_trial else None
+        known = not has_trial or current is not None
+        with self._lock:
+            self._sync_trial_locked(has_trial, current)
+            reached = set(self._reached_tools) if known else set()
+        called_set = clean_tool_names(called) if known and called is not None else set()
+        return {"trial_known": known, "bound": sorted(self._bound_tools), "reached": sorted(reached),
+                "unreached": sorted((self._bound_tools & called_set) - reached) if known else []}
 
 
 def _int_or_zero(value: Any) -> int:
@@ -376,8 +457,17 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args: object) -> None:
         return
 
+    def _active_door(self) -> InProcessDoor:
+        return getattr(self.server, "door", None) or _door()
+
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
-        self._reply(200 if self.path == "/health" else 404, {})
+        parsed = urlparse(self.path)
+        if parsed.path == "/health":
+            self._reply(200, {})
+        elif parsed.path == "/receipt":
+            self._reply(200, self._active_door().receipt(called=parse_qs(parsed.query).get("called", [None])[0]))
+        else:
+            self._reply(404, {})
 
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
         size = int(self.headers.get("content-length") or 0)
@@ -386,6 +476,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             body = {}
         body = body if isinstance(body, dict) else {}
+        active = self._active_door()
         if self.path == "/begin":
             call_execution_id = (
                 (self.headers.get(CALL_EXECUTION_ID_HEADER) or "").strip()
@@ -394,7 +485,7 @@ class Handler(BaseHTTPRequestHandler):
             )
             self._reply(
                 200,
-                _door().begin(
+                active.begin(
                     str(body.get("name") or "unknown"),
                     body.get("arguments"),
                     str(body.get("action") or ""),
@@ -403,8 +494,16 @@ class Handler(BaseHTTPRequestHandler):
                 ),
             )
         elif self.path == "/end":
-            self._reply(200, _door().end(str(body.get("id") or ""), bool(body.get("ok")), body.get("result"),
-                                         str(body.get("error") or "")))
+            self._reply(
+                200,
+                active.end(
+                    str(body.get("id") or ""),
+                    bool(body.get("ok")),
+                    body.get("result"),
+                    str(body.get("error") or ""),
+                    str(body.get("sqlstate") or ""),
+                ),
+            )
         elif self.path == "/worker_deadline":
             self._reply(200, worker_remaining(str(body.get("worker") or "")))
         elif self.path == "/worker_stop":

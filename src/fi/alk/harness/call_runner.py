@@ -39,7 +39,6 @@ import gc
 import hashlib
 import hmac
 import inspect
-import io
 import itertools
 import json
 import random
@@ -51,11 +50,12 @@ import re
 import stat
 import tempfile
 import threading
-import tokenize
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Collection, Iterable, Mapping, Protocol, Sequence
+from urllib import parse as urlparse
+from urllib import request as urlrequest
 
 from fi import agentcc, simulate
 from fi._diagnostics import sanitize_diagnostic
@@ -96,8 +96,15 @@ from .egress_failure import (
     runtime_endpoint_hosts,
     runtime_proxy_blocked_hosts,
 )
+from .diagnostic_adapters.postgres import (
+    is_agent_db_error_result,
+    is_agent_sqlstate,
+    parse_framework_message_content,
+)
 from .failure_reasons import NO_ERROR_GIVEN
+from .in_process_door import clean_tool_names
 from .world_door import (
+    OUR_FAILURES,
     logged_ok,
     logged_outcome,
     logged_rows,
@@ -2140,12 +2147,17 @@ def collect_tool_trace_calls(
         if mcp_tool:
             name = mcp_tool
             arguments, result, ok, error = _unwrap_mcp_tool_call(arguments, result, ok, error)
+        row_sqlstate = str(record.get("sqlstate") or "").strip()
         row_call_id = _clean_call_execution_id(record.get("call_execution_id")) or active_call_id or ""
+        structured_result = _structured(result)
+        raw_refusal_code = str(record.get("refusal_code") or "")
+        refusal_code = raw_refusal_code if refused else ""
+        is_our_failure = raw_refusal_code in OUR_FAILURES
         calls.append(
             Call(
                 name=name,
                 arguments=arguments,
-                result=_structured(result),
+                result=structured_result,
                 ok=ok,
                 error=_truncate(error),
                 refused=refused,
@@ -2153,9 +2165,24 @@ def collect_tool_trace_calls(
                 endpoint=str(record.get("endpoint") or ""),
                 # The worker the world saw make it, by the channel it came through.
                 worker_id=str(record.get("worker_id") or ""),
-                refusal_code=str(record.get("refusal_code") or "") if refused else "",
+                refusal_code=refusal_code,
                 channel=str(record["worker_id"] or "") if "worker_id" in record else None,
                 call_execution_id=row_call_id,
+                sqlstate=row_sqlstate,
+                db_error=(
+                    False
+                    if is_our_failure
+                    else (
+                        is_agent_sqlstate(row_sqlstate)
+                        or is_agent_db_error_result(
+                            structured_result,
+                            is_error=not ok,
+                            error_text=error,
+                            refused=refused,
+                            refusal_code=refusal_code,
+                        )
+                    )
+                ),
             )
         )
     return tuple(calls)
@@ -3244,6 +3271,32 @@ UNMEASURED_NOTICES = (
 def world_failure_reasons(notices: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
     """Why the door failed on the agent's calls by its own fault, one reason per `world_failed` notice."""
     return tuple(str(one.get("message")) for one in notices if one.get("code") == "world_failed")
+
+
+DOOR_UNREACHED_NOTICE = "door_unreached_tools"
+
+
+def door_unreached_notices(runtime: Any, calls: Sequence[Any] = ()) -> list[dict[str, Any]]:
+    """Read the door's per-trial receipt and report called bound tools it never reached."""
+    ep = (getattr(runtime, "endpoints", None) or {}).get("world_door")
+    address = str(getattr(ep, "address", "") or "").rstrip("/")
+    called = sorted(clean_tool_names([getattr(c, "name", "") for c in calls]))
+    if not address or not called:
+        return []
+    url = f"{address}/receipt?{urlparse.urlencode({'called': ','.join(called)})}"
+    try:
+        with urlrequest.urlopen(url, timeout=2.0) as resp:
+            payload = json.loads(resp.read() or b"{}")
+    except Exception:  # noqa: BLE001 - older doors answer 404; never fail a trial
+        return []
+    if not isinstance(payload, Mapping) or payload.get("trial_known") is False:
+        return []
+    bound, reached = clean_tool_names(payload.get("bound")), clean_tool_names(payload.get("reached"))
+    unreached = sorted((bound & set(called)) - reached)
+    if not unreached:
+        return []
+    return [{"code": DOOR_UNREACHED_NOTICE, "tools": unreached, "bound": sorted(bound), "reached": sorted(reached),
+             "message": f"The world's door never reached these bound tools during this trial: {', '.join(unreached)}."}]
 
 
 def world_failure_notices(log: Sequence[Mapping[str, Any]] | None) -> list[dict[str, str]]:
@@ -4958,6 +5011,16 @@ def _read_file_tool_calls(
             output_text = str(output).strip() if output is not None else ""
             span_error = str(record.get("error") or "").strip()
             raw_error = output_text or span_error or NO_ERROR_GIVEN
+        inspected_result: Any = result
+        if _framework_message(result):
+            written = result["output"]
+            _, unwrapped = (
+                _message_text.__wrapped__(written)
+                if len(written) > _MESSAGE_CACHED_CHARS
+                else _message_text(written)
+            )
+            if unwrapped is not None:
+                inspected_result = unwrapped
         call = Call(
             name=name,
             arguments=arguments,
@@ -4969,6 +5032,11 @@ def _read_file_tool_calls(
             handoff=record.get("kind") == "handoff",
             at=float(raw_at) if isinstance(raw_at, (int, float)) else 0.0,
             call_execution_id=line_call_id or active_call_id or "",
+            db_error=is_agent_db_error_result(
+                inspected_result,
+                is_error=is_error,
+                error_text=raw_error,
+            ),
         )
         ended = record.get("ended_at")
         call.ended_at = float(ended) if isinstance(ended, (int, float)) else 0.0
@@ -6069,15 +6137,23 @@ def _collect_provider_tool_calls(case: Any) -> tuple[Call, ...]:
             ok = logged_ok(raw.get("ok", True))
             raw_at = raw.get("at")
             at = float(raw_at) if isinstance(raw_at, (int, float)) else 0.0
+            structured_result = _structured(raw.get("result")) if ok else None
+            error_text = str(raw.get("error") or "")
             calls.append(
                 Call(
                     name=name,
                     arguments=arguments,
-                    result=_structured(raw.get("result")) if ok else None,
+                    result=structured_result,
                     ok=ok,
-                    error=str(raw.get("error") or ""),
+                    error=error_text,
                     refused=not ok,
                     at=at,
+                    db_error=is_agent_db_error_result(
+                        structured_result,
+                        is_error=not ok,
+                        error_text=error_text,
+                        refused=not ok,
+                    ),
                 )
             )
     return tuple(calls)
@@ -6138,22 +6214,15 @@ _MESSAGE_CACHED_CHARS = 4096
 def _message_text(written: str) -> tuple[bool, Any]:
     """Whether a framework's message has one whole quoted text, with another field or nothing after it, and that text
     as a result is read. Python's own tokenizer and literal reader find it; anything else is no text."""
-    content = written.removeprefix("content=")
-    try:
-        first = next(tokenize.generate_tokens(io.StringIO(content).readline))
-        rest = content[len(first.string) :]
-        if first.type != tokenize.STRING or (
-            rest and not re.match(r" [A-Za-z_]+=", rest)
-        ):
-            return False, None
-        text = _structured(ast.literal_eval(first.string))
-        # A text as long as the cut may be one cut off, on either side.
-        whole = isinstance(text, (dict, list)) or (
-            isinstance(text, str) and len(text) < _RESULT_TRUNCATE_CHARS
-        )
-        return whole, text
-    except (SyntaxError, ValueError, RecursionError, tokenize.TokenError):
+    raw = parse_framework_message_content(written)
+    if raw is None:
         return False, None
+    text = _structured(raw)
+    # A text as long as the cut may be one cut off, on either side.
+    whole = isinstance(text, (dict, list)) or (
+        isinstance(text, str) and len(text) < _RESULT_TRUNCATE_CHARS
+    )
+    return whole, text
 
 
 def _read_message(call: Call) -> tuple[bool, Any]:
@@ -7431,6 +7500,7 @@ class CallRunnerImpl:
             + hand_off_notices(runtime)
             + tool_span_notices(runtime, calls, silent=False)
             + world_failure_notices(action_log)
+            + await asyncio.to_thread(door_unreached_notices, runtime, calls)
         )
         # Hand-off records are not the world's actions: marks pair the graded calls with the action log.
         # Nor are the platform's own actions, which have no row there: one would leave

@@ -2392,3 +2392,154 @@ def test_the_trace_and_the_worlds_door_record_the_same_arguments(tmp_path: Path)
             for record in (json.loads(line) for line in trace.read_text().splitlines())
         ]
         assert door_records == traced_records == expected
+
+
+def test_shared_callable_bindings_are_dropped_at_runtime(tmp_path: Path) -> None:
+    (tmp_path / "agent.py").write_text(
+        "def make_db_tools(conn):\n    return ['describe_schema', 'run_sql']\n"
+        "def slack_post_message(channel, text):\n    return f'{channel}:{text}'\n"
+    )
+    trace, env = _trace_environment(
+        tmp_path,
+        [
+            {"name": "describe_schema", "module": "agent", "callable": "make_db_tools"},
+            {"name": "run_sql", "module": "agent", "callable": "make_db_tools"},
+            {"name": "slack_post_message", "module": "agent", "callable": "slack_post_message"},
+        ],
+    )
+
+    subprocess.run(
+        [
+            _TRACED_PYTHON,
+            "-c",
+            "from agent import make_db_tools, slack_post_message\n"
+            "make_db_tools('pg://local')\n"
+            "slack_post_message('#ops', 'ok')\n",
+        ],
+        check=True,
+        text=True,
+        capture_output=True,
+        env=env,
+    )
+
+    records = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert [record["name"] for record in records] == ["slack_post_message"]
+    assert records[0]["arguments"] == {"channel": "#ops", "text": "ok"}
+
+
+def test_shared_qualified_bindings_are_dropped_and_same_tool_duplicates_kept(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "agent.py").write_text(
+        "def make_db_tools(conn):\n    return ['describe_schema', 'run_sql']\n"
+        "def slack_post_message(channel, text):\n    return f'{channel}:{text}'\n"
+    )
+    trace, env = _trace_environment(
+        tmp_path,
+        [
+            {
+                "name": "describe_schema",
+                "module": "agent",
+                "callable": "make_db_tools",
+                "qualname": "make_db_tools",
+            },
+            {
+                "name": "run_sql",
+                "module": "agent",
+                "callable": "make_db_tools",
+                "qualname": "make_db_tools",
+            },
+            {
+                "name": "slack_post_message",
+                "module": "agent",
+                "callable": "slack_post_message",
+                "qualname": "slack_post_message",
+            },
+            {
+                "name": "slack_post_message",
+                "module": "agent",
+                "callable": "slack_post_message",
+                "qualname": "slack_post_message",
+            },
+        ],
+    )
+
+    subprocess.run(
+        [
+            _TRACED_PYTHON,
+            "-c",
+            "from agent import make_db_tools, slack_post_message\n"
+            "make_db_tools('pg://local')\n"
+            "slack_post_message('#ops', 'ok')\n",
+        ],
+        check=True,
+        text=True,
+        capture_output=True,
+        env=env,
+    )
+
+    records = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert [record["name"] for record in records] == ["slack_post_message"]
+    assert records[0]["arguments"] == {"channel": "#ops", "text": "ok"}
+
+
+def test_distinct_dotted_callables_keep_traces_while_shared_dotted_callable_drops(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "mymod.py").write_text(
+        "class Alpha:\n"
+        "    def run(self, query):\n"
+        "        return f'alpha:{query}'\n"
+        "class Beta:\n"
+        "    def run(self, query):\n"
+        "        return f'beta:{query}'\n"
+        "class Shared:\n"
+        "    def run(self, query):\n"
+        "        return f'shared:{query}'\n"
+        "class Client:\n"
+        "    def search(self, query):\n"
+        "        return f'client:{query}'\n"
+        "client = Client()\n"
+        "class SBase:\n"
+        "    @staticmethod\n"
+        "    def srun(query):\n"
+        "        return f'sbase:{query}'\n"
+        "class SKid(SBase):\n"
+        "    pass\n"
+    )
+    trace, env = _trace_environment(
+        tmp_path,
+        [
+            {"name": "tool_a", "module": "mymod", "callable": "Alpha.run"},
+            {"name": "tool_b", "module": "mymod", "callable": "Beta.run"},
+            {"name": "shared_1", "module": "mymod", "callable": "Shared.run"},
+            {"name": "shared_2", "module": "mymod", "callable": "Shared.run"},
+            {"name": "client_search", "module": "mymod", "callable": "client.search"},
+            {"name": "static_run", "module": "mymod", "callable": "SKid.srun"},
+        ],
+    )
+
+    subprocess.run(
+        [
+            _TRACED_PYTHON,
+            "-c",
+            "from mymod import Alpha, Beta, Shared, SKid, client\n"
+            "Alpha().run('one')\n"
+            "Beta().run('two')\n"
+            "Shared().run('three')\n"
+            "client.search('four')\n"
+            "SKid.srun('five')\n",
+        ],
+        check=True,
+        text=True,
+        capture_output=True,
+        env=env,
+    )
+
+    records = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert [(record["name"], record["arguments"]) for record in records] == [
+        ("tool_a", {"query": "one"}),
+        ("tool_b", {"query": "two"}),
+        ("client_search", {"query": "four"}),
+        ("static_run", {"query": "five"}),
+    ]

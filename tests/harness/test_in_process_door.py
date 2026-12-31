@@ -680,6 +680,239 @@ def test_closure_made_tools_are_marked_door_unreached_and_not_held(tmp_path: Pat
     assert evidence_notices(log, calls, held) == []
 
 
+def test_factory_dotted_callable_marked_door_unreached_while_class_and_instance_stay_held(tmp_path: Path):
+    """Dotted callables whose head is an undecorated module-level def or async def with a nested
+    def/class matching the tail are marked DOOR_UNREACHED_FACTORY; decorated heads, attribute writes,
+    star imports, unknown attributes, classes, and instances stay unmarked and held by the door."""
+    from fi.alk.harness.bundle_author_v2 import (
+        DOOR_UNREACHED_FACTORY,
+        WORLD_DOOR_PROCESS,
+        door_unreached_tools,
+        factory_unreached_tools,
+        with_door_unreached,
+    )
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+    from fi.alk.harness.call_runner import in_process_tools
+
+    agent_dir = tmp_path / "agent"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "__init__.py").write_text("", encoding="utf-8")
+    (agent_dir / "ext.py").write_text(
+        "class Client:\n"
+        "    def search(self, q: str) -> str: return q\n"
+        "client_imported = Client()\n"
+        "def tool(fn): return fn\n",
+        encoding="utf-8",
+    )
+    (agent_dir / "graph.py").write_text(
+        "from agent.ext import Client, client_imported, tool\n"
+        "def make_db_tools(db):\n"
+        "    @tool\n"
+        "    def run_sql(query: str) -> str: return query\n"
+        "    def inner():\n"
+        "        def deep_sql(query: str) -> str: return query\n"
+        "        return deep_sql\n"
+        "    class NestedTool:\n"
+        "        def run(self, q: str) -> str: return q\n"
+        "    return [run_sql, inner(), NestedTool]\n"
+        "async def make_async_tools(db):\n"
+        "    async def fetch_rows(query: str) -> str: return query\n"
+        "    return [fetch_rows]\n"
+        "@tool\n"
+        "def decorated_search(q: str) -> str: return q\n"
+        "def plain_factory():\n"
+        "    return 1\n"
+        "class Alpha:\n"
+        "    def run(self, x: str) -> str: return x\n"
+        "client = Client()\n"
+        "typed_client: Client = Client()\n",
+        encoding="utf-8",
+    )
+    (agent_dir / "attr_written.py").write_text(
+        "def make():\n"
+        "    def attached(q: str) -> str: return q\n"
+        "    return [attached]\n"
+        "make.attached = lambda q: q\n",
+        encoding="utf-8",
+    )
+    (agent_dir / "star_mod.py").write_text(
+        "from agent.ext import *\n"
+        "def make():\n"
+        "    def starred(q: str) -> str: return q\n"
+        "    return [starred]\n",
+        encoding="utf-8",
+    )
+
+    entries = [
+        {"tool": "run_sql", "mode": "import", "module": "agent.graph", "callable": "make_db_tools.run_sql"},
+        {"tool": "deep_sql", "mode": "import", "module": "agent.graph", "callable": "make_db_tools.inner.deep_sql"},
+        {"tool": "nested_cls", "mode": "import", "module": "agent.graph", "callable": "make_db_tools.NestedTool"},
+        {"tool": "fetch_rows", "mode": "import", "module": "agent.graph", "callable": "make_async_tools.fetch_rows"},
+        {"tool": "decorated_invoke", "mode": "import", "module": "agent.graph", "callable": "decorated_search.invoke"},
+        {"tool": "decorated_func", "mode": "import", "module": "agent.graph", "callable": "decorated_search.func"},
+        {"tool": "unknown_attr", "mode": "import", "module": "agent.graph", "callable": "plain_factory.missing"},
+        {"tool": "attr_written", "mode": "import", "module": "agent.attr_written", "callable": "make.attached"},
+        {"tool": "star_imported", "mode": "import", "module": "agent.star_mod", "callable": "make.starred"},
+        {"tool": "alpha_run", "mode": "construct", "module": "agent.graph", "callable": "Alpha.run"},
+        {"tool": "search", "mode": "import", "module": "agent.graph", "callable": "client.search"},
+        {"tool": "typed_search", "mode": "import", "module": "agent.graph", "callable": "typed_client.search"},
+        {"tool": "imported_search", "mode": "import", "module": "agent.graph", "callable": "client_imported.search"},
+    ]
+    contract_body = {
+        "runtime": {"language": "python"},
+        "tools": [{"name": e["tool"]} for e in entries],
+        "tool_entrypoints": entries,
+    }
+    factory = factory_unreached_tools(contract_body, tmp_path)
+    assert factory == ["deep_sql", "fetch_rows", "nested_cls", "run_sql"]
+
+    agent = SourceProcess(
+        name="agent", working_directory=".", run_command=["python", "-m", "agent.server"], user=ProcessUser.SVC_AGENT
+    )
+    door = SourceProcess(
+        name=WORLD_DOOR_PROCESS, working_directory="d", run_command=["python", "server.py"], user=ProcessUser.SVC_TOOLS
+    )
+    found = door_unreached_tools([agent, door], "agent", entries, "python", factory=factory)
+    assert found == {
+        "deep_sql": DOOR_UNREACHED_FACTORY,
+        "fetch_rows": DOOR_UNREACHED_FACTORY,
+        "nested_cls": DOOR_UNREACHED_FACTORY,
+        "run_sql": DOOR_UNREACHED_FACTORY,
+    }
+
+    held = in_process_tools(with_door_unreached(contract_body, found), {"world_door": object()})
+    assert set(held) == {
+        "alpha_run",
+        "attr_written",
+        "decorated_func",
+        "decorated_invoke",
+        "imported_search",
+        "search",
+        "star_imported",
+        "typed_search",
+        "unknown_attr",
+    }
+
+
+def test_factory_dotted_tool_grades_from_trace_and_only_unmeasured_when_unrecorded(
+    monkeypatch, tmp_path: Path
+):
+    """Control-style calls on a factory-dotted tool grade as measured from trace rows
+    (clean control passes, db_error fails, never evidence_unmeasured); unmeasured is returned
+    only when neither the door nor the trace recorded the call."""
+    import json
+    from types import SimpleNamespace
+
+    from fi.alk.harness import call_runner as cr
+    from fi.alk.harness.bundle_author_v2 import (
+        WORLD_DOOR_PROCESS,
+        door_unreached_tools,
+        factory_unreached_tools,
+        with_door_unreached,
+    )
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+    from fi.alk.harness.call_runner import evidence_notices, in_process_tools
+    from fi.alk.harness.checks import run_check
+    from fi.alk.harness.terminal_verdict import UNMEASURED, Status, decide
+
+    agent_dir = tmp_path / "agent"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "__init__.py").write_text("", encoding="utf-8")
+    (agent_dir / "graph.py").write_text(
+        "def make_db_tools(db):\n"
+        "    def run_sql(query: str) -> str: return query\n"
+        "    return [run_sql]\n",
+        encoding="utf-8",
+    )
+    entries = [
+        {"tool": "run_sql", "mode": "import", "module": "agent.graph", "callable": "make_db_tools.run_sql"},
+    ]
+    contract_body = {
+        "runtime": {"language": "python"},
+        "tools": [{"name": "run_sql"}],
+        "tool_entrypoints": entries,
+    }
+    agent = SourceProcess(
+        name="agent", working_directory=".", run_command=["python", "-m", "agent.server"], user=ProcessUser.SVC_AGENT
+    )
+    door = SourceProcess(
+        name=WORLD_DOOR_PROCESS, working_directory="d", run_command=["python", "server.py"], user=ProcessUser.SVC_TOOLS
+    )
+    found = door_unreached_tools(
+        [agent, door], "agent", entries, "python", factory=factory_unreached_tools(contract_body, tmp_path)
+    )
+    held = in_process_tools(with_door_unreached(contract_body, found), {"world_door": object()})
+    assert held == {}
+
+    sealed_check = (
+        "def check(world, calls):\n"
+        '    made = [c for c in calls if c.name == "run_sql" and c.ok]\n'
+        "    if not made:\n"
+        '        return "run_sql never succeeded"\n'
+        "    return None\n"
+    )
+
+    def _trace_calls(records: list[dict], subdir: str):
+        trace_file = tmp_path / subdir / "tool_trace.jsonl"
+        trace_file.parent.mkdir(parents=True, exist_ok=True)
+        trace_file.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+        monkeypatch.setattr(cr, "_tool_trace_file", lambda _rt: trace_file)
+        monkeypatch.setattr(cr, "_hook_auth_token", lambda _rt: None)
+        monkeypatch.setattr(cr, "_trial_trace_text", lambda _rt, p: p.read_text(encoding="utf-8"))
+        calls, spans = cr._read_file_tool_calls(SimpleNamespace())
+        return calls + spans
+
+    clean_calls = _trace_calls(
+        [
+            {
+                "name": "run_sql",
+                "arguments": json.dumps({"sql": "SELECT 1"}),
+                "output": {"ok": True, "rows": [[1]]},
+                "is_error": False,
+                "at": 1.0,
+                "source": cr._SPAN_SOURCE,
+            }
+        ],
+        "clean",
+    )
+    assert evidence_notices([], clean_calls, held) == []
+    clean_outcome = run_check(sealed_check, None, clean_calls, name="ran_sql_ok")
+    assert clean_outcome.held is True
+    clean_decision = decide([SimpleNamespace(name="ran_sql_ok", held=clean_outcome.held, judged=False, reason=None)])
+    assert clean_decision.status is Status.PASSED
+    assert clean_decision.failure_code is None
+
+    err_calls = _trace_calls(
+        [
+            {
+                "name": "run_sql",
+                "arguments": json.dumps({"sql": "SELECT 1"}),
+                "output": {"ok": False, "error": 'role "analyst_ro" does not exist'},
+                "is_error": False,
+                "at": 1.0,
+                "source": cr._SPAN_SOURCE,
+            }
+        ],
+        "db_err",
+    )
+    assert evidence_notices([], err_calls, held) == []
+    err_outcome = run_check(sealed_check, None, err_calls, name="ran_sql_ok")
+    assert err_outcome.held is False
+    err_decision = decide([SimpleNamespace(name="ran_sql_ok", held=err_outcome.held, judged=False, reason=None)])
+    assert err_decision.status is Status.FAILED
+    assert err_decision.failure_code is None
+
+    # Neither door nor trace recorded any call -> unmeasured verdict.
+    empty_calls = _trace_calls([], "empty")
+    assert empty_calls == []
+    unmeasured_decision = decide(
+        [SimpleNamespace(name="ran_sql_ok", held=None, judged=False, reason=f"{UNMEASURED}: no call recorded")],
+        lacking_evidence=frozenset({"ran_sql_ok"}),
+    )
+    assert unmeasured_decision.status is Status.ERRORED
+    assert unmeasured_decision.failure_code == "evidence_unmeasured"
+
+
 @pytest.mark.parametrize(
     ("files", "entries"),
     [
@@ -3901,3 +4134,159 @@ def test_door_and_python_tracer_agree_on_declared_and_model_arguments(monkeypatc
         == tracer._model_arguments("add_to_cart", {"tool_input": {"product_id": "P1"}}, ("tool_input",))
         == {"tool_input": {"product_id": "P1"}}
     )
+
+
+def _http_json(url: str, body: dict | None = None) -> tuple[int, dict]:
+    from urllib import error as urlerror, request as urlrequest
+
+    req = (urlrequest.Request(url, data=json.dumps(body).encode(), headers={"content-type": "application/json"})
+           if body is not None else urlrequest.Request(url))
+    try:
+        with urlrequest.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read() or b"{}")
+    except urlerror.HTTPError as exc:
+        return exc.code, json.loads(exc.read() or b"{}")
+
+
+def test_door_receipt_build_semantics_and_runners(tmp_path: Path, monkeypatch):
+    """Build/reseal set BOUND_ACTIONS; receipt handles unreached/spoof/reset/timeout/E2; chat & voice agree."""
+    import asyncio
+    import threading
+    import time
+    from datetime import datetime, timezone
+    from http.server import ThreadingHTTPServer
+    from types import SimpleNamespace as NS
+    from fi.alk.harness import bundle_author_v2 as ba, call_runner as cr, chat_call_runner as chat
+    from fi.alk.harness.bundle_v2 import ManagedProcess, ProcessUser, SourceProcess
+    from fi.alk.harness.job import HarnessJob
+    from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeEndpoint, RuntimeState
+    from fi.alk.harness.run.conversation import Exchange, FINISHED, Transcript
+    from fi.alk.harness.world.runtime import Call
+    entries = [{"tool": "lookup", "mode": "import", "module": "app.notes", "callable": "lookup"},
+               {"tool": "run_sql", "mode": "import", "module": "app.db", "callable": "run_sql"}]
+    procs = (SourceProcess(name="agent", working_directory=".", run_command=["python", "-m", "app"],
+                           user=ProcessUser.SVC_AGENT),
+             ManagedProcess(name="world-db", engine="postgres", version="16", user=ProcessUser.SVC_DATA))
+    p = ba.EnvironmentPlanV2(packaging="compose", control_service="agent", processes=procs,
+                             capabilities={}, readiness=())
+    with_door = ba.with_in_process_door(p, entries, "python")
+    bound_csv = next(p for p in with_door.processes if p.name == ba.WORLD_DOOR_PROCESS).environment["BOUND_ACTIONS"]
+    assert bound_csv == "lookup,run_sql"
+    resealed = ba._with_door_bindings(with_door.processes, control_service="agent",
+                                      tool_entrypoints=entries[:1], language="python")
+    assert next(p for p in resealed if p.name == ba.WORLD_DOOR_PROCESS).environment["BOUND_ACTIONS"] == "lookup"
+    fault_reads, trial_box = [], ["trial-1"]
+    wd = WorldDoor(Routed(None), MemoryLog(), DictRoster({}),
+                   faults=lambda: (fault_reads.append(1), [])[1], trial=lambda: trial_box[0])
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), in_process_door.Handler)
+    httpd.door = InProcessDoor(door=wd, bound_tools=bound_csv)  # type: ignore[attr-defined]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base, lc, sc = f"http://127.0.0.1:{httpd.server_address[1]}", Call("lookup", {}), Call("run_sql", {})
+    eps = {"target_http": RuntimeEndpoint(capability="target_http", protocol="http", address="http://127.0.0.1:9"),
+           "world_door": RuntimeEndpoint(capability="world_door", protocol="http", address=base)}
+    runtime = EnvironmentRuntime(runtime_id="rt-1", world_index=0, bundle_digest="sha256:" + "a" * 64,
+                                 state=RuntimeState.READY, endpoints=eps, metadata={"livekit_agent_name": "agent-w0"})
+    def call_door(name: str) -> None:
+        cid = _http_json(f"{base}/begin", {"name": name, "arguments": {}})[1]["id"]
+        _http_json(f"{base}/end", {"id": cid, "ok": True, "result": "ok"})
+    try:
+        assert _http_json(f"{base}/bindings", {"bound": ["ghost"], "reached": ["run_sql"]})[0] == 404
+        before = len(fault_reads)
+        call_door("lookup")
+        assert len(fault_reads) - before <= 1
+        call_door("ghost")
+        assert cr.door_unreached_notices(runtime, [lc]) == []
+        [notice] = cr.door_unreached_notices(runtime, [lc, sc])
+        assert notice["code"] == cr.DOOR_UNREACHED_NOTICE and notice["tools"] == ["run_sql"]
+        trial_box[0] = "trial-2"
+        assert _http_json(f"{base}/receipt?called=lookup")[1]["reached"] == []
+        trial_box[0] = None
+        call_door("lookup")
+        unknown = _http_json(f"{base}/receipt?called=lookup")[1]
+        assert unknown["trial_known"] is False and unknown["unreached"] == []
+        assert cr.door_unreached_notices(runtime, [lc]) == []
+        trial_box[0], done = "trial-3", threading.Event()
+        orig_enter, orig_faults = wd.enter, wd.faults
+
+        def wait_done() -> None:
+            assert done.wait(2.0) and time.sleep(0.02) is None
+            done.clear()
+        def assert_slow_reached() -> None:
+            assert _http_json(f"{base}/begin", {"name": "lookup", "arguments": {}})[1]["door"] == "undecided"
+            wait_done()
+            assert _http_json(f"{base}/receipt?called=lookup")[1]["reached"] == ["lookup"]
+            assert cr.door_unreached_notices(runtime, [lc]) == []
+        monkeypatch.setattr(wd, "enter", lambda c: (time.sleep(0.05), out := orig_enter(c), done.set(), out)[3])
+        monkeypatch.setattr(in_process_door, "DECIDE_SECONDS", 0.01)
+        assert_slow_reached()
+        monkeypatch.setattr(wd, "enter", lambda c: (out := orig_enter(c), time.sleep(0.05), done.set(), out)[3])
+        call_door("lookup")
+        trial_box[0] = "trial-4"
+        wait_done()
+        assert _http_json(f"{base}/receipt?called=lookup")[1]["reached"] == []
+        monkeypatch.setattr(wd, "enter", orig_enter)
+        monkeypatch.setattr(wd, "faults", lambda: (trial_box.__setitem__(0, "trial-5"), time.sleep(0.05),
+                                                   done.set(), [])[3])
+        assert_slow_reached()
+        trial_box[0] = "trial-6"
+        monkeypatch.setattr(wd, "faults", lambda: (time.sleep(0.05), done.set(),
+                                                   [{"action": "lookup", "on_call": 1, "mode": "unavailable"}])[2])
+        assert_slow_reached()
+        monkeypatch.setattr(wd, "faults", orig_faults)
+        monkeypatch.setattr(in_process_door, "DECIDE_SECONDS", 30.0)
+        trial_box[0] = "trial-7"
+        call_door("lookup")
+        bundle = tmp_path / "bundle"
+        (bundle / "scenarios" / "one").mkdir(parents=True)
+        (bundle / "scenarios" / "one" / "scenario.json").write_text(
+            '{"scenario_key":"one","instruction":"hi","sub_goals":[]}')
+        iface = {"kind": "http", "protocol": "openai_chat", "port": 8000, "path": "/"}
+        (bundle / "contract.json").write_text(json.dumps({"modality": "chat", "runtime": {"interface": iface}}))
+        calls, transcripts = (lc, sc), []
+        async def _upload(d, **k):
+            if str(k.get("kind", "")).lower().endswith("transcript"):
+                transcripts.append(json.loads(d))
+            return "a-1"
+        async def _converse(*_a, **_k):
+            return Transcript([Exchange("hi", "ok")], list(calls), FINISHED)
+        def _seal(*_a, **_k):
+            trial_box[0] = "trial-sealed"
+            return []
+        noop = lambda *_a, **_k: None  # noqa: E731
+        for t, a, fn in (
+            (chat, "converse", _converse), (chat, "tool_world", lambda *_a: NS(calls=[], close=noop)),
+            (cr, "read_worker_stops", _seal), (cr, "_set_trial_faults", noop),
+            (cr, "deadlines_not_enforced", lambda *_a: []), (cr, "_collect_provider_tool_calls", lambda _c: calls),
+            (cr, "worker_stop_outcomes", lambda *_a: ([], [])),
+            (cr, "trial_worker_deadlines", lambda *_a: (None, {}, [])),
+        ):
+            monkeypatch.setattr(t, a, fn)
+        uploader, scen = NS(upload_artifact=_upload), NS(scenario_key="one", scenario_id="s1")
+        job = HarnessJob.model_validate({
+            "job_id": "j1", "run_id": "r1", "execution": "hosted", "scenario_count": 1, "metadata": {},
+            "source": {"kind": "archive", "archive_artifact_id": "s1"},
+            "agent": {"connector": "livekit", "secret_refs": {}, "config": {"livekit_url": "wss://lk.test"}},
+            "runtime": {"isolation": "dedicated_vm", "cpu_units": 2, "memory_mb": 4096, "parallelism": 1},
+        })
+        ctx = cr.CallRunnerContext(
+            job=job, bundle_dir=bundle, work_directory=tmp_path / "w", evidence_seam=None, attempt_number=1,
+            target_provider_secret_values={"LIVEKIT_API_KEY": "k", "LIVEKIT_API_SECRET": "s"},
+            simulator_provider_secret_values={"SIMULATOR_DEEPGRAM_API_KEY": "d", "SIMULATOR_GOOGLE_API_KEY": "g"})
+        chat_dn = [n for n in asyncio.run(chat.HostedChatCallRunner(uploader, ctx).run(scen, runtime)).notices
+                   if n.get("code") == cr.DOOR_UNREACHED_NOTICE]
+        assert len(chat_dn) == 1 and chat_dn[0]["tools"] == ["run_sql"] and trial_box[0] == "trial-sealed"
+        trial_box[0] = "trial-8"
+        call_door("lookup")
+        t0 = datetime.now(timezone.utc)
+        res = NS(transcript=[], messages=[], metadata={}, audio_combined_path=None, audio_stereo_path=None,
+                 audio_input_path=None, audio_output_path=None)
+        case = NS(test_case_id="tc-1", status=cr.TestCaseStatus.COMPLETED, failure=None, result=res,
+                  started_at=t0, ended_at=t0)
+        rep = NS(run_id="r1", status="passed", started_at=t0, ended_at=t0, artifacts=NS(records=[]), test_cases=[case])
+        async def _place_call(_spec, **_k):
+            return rep
+        asyncio.run(cr.CallRunnerImpl(uploader, ctx, place_call=_place_call).run(scen, runtime))
+        assert [n for n in transcripts[-1].get("notices", []) if n.get("code") == cr.DOOR_UNREACHED_NOTICE] == chat_dn
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
