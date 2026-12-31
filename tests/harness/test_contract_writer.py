@@ -2098,6 +2098,11 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ): (1, _READS + " (the certificate)"),
     (
         "fi.alk.harness.authoring_runtime_validation",
+        "_promote_data_store",
+        "_source_schema_paths",
+    ): (2, _READS + " (lists the source schema files before and after a role repair; writes nothing)"),
+    (
+        "fi.alk.harness.authoring_runtime_validation",
         "_validate_and_repair",
         "adapt",
     ): (2, _READS + " (kit-adapt.json ledger, not contract.json)"),
