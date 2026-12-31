@@ -37,6 +37,8 @@ from fi.alk.envkit.certify import (
     _HARBOR_SOLUTION_PY_SCRIPTS,
     _HARBOR_SOLUTION_SCRIPTS,
 )
+from fi.alk.harness.backends.files import secret_text
+from fi.alk.harness.public_material import SECRET_CONTENT_PATTERNS
 
 from . import register
 from ._rows import MAX_IMPORT_TASKS, allocate_split_budgets, is_split_not_found
@@ -90,6 +92,7 @@ _VALID_SPLITS: Final[frozenset[str]] = frozenset({"train", "validation", "test"}
 MAX_FILE_BYTES: Final[int] = 64 * 1024 * 1024  # 64 MiB per file
 MAX_TOTAL_BYTES: Final[int] = 200 * 1024 * 1024  # 200 MiB total unpacked
 MAX_MEMBERS: Final[int] = 20_000
+_HARBOR_SAMPLE_MAX_ITEMS: Final[int] = 2_000
 _READ_CHUNK_BYTES: Final[int] = 65_536
 
 ENV_HUB_REGISTRY_MIRROR_VAR: Final[str] = "ENV_HUB_REGISTRY_MIRROR"
@@ -711,6 +714,7 @@ def _resolve_pinned_image(
     task_id: str,
     source_label: str,
     mirror: str,
+    fetcher: Fetcher | None = None,
 ) -> tuple[str, str, str]:
     """Resolve an OCI image reference to ``(pinned_ref, repo_key, digest)`` or fail closed."""
     cleaned = raw_image.strip()
@@ -741,6 +745,19 @@ def _resolve_pinned_image(
             or ref.oci_digests.get(cleaned.lower())
             or ref.oci_digests.get(stripped.lower())
         )
+        if digest is None:
+            resolver = getattr(fetcher, "resolve_oci_digest", None)
+            if callable(resolver):
+                try:
+                    resolved = resolver(cleaned, mirror=mirror)
+                except (UpstreamImportError, ValueError, OSError) as exc:
+                    raise UpstreamImportError(
+                        ImportErrorCode.DIGEST_REQUIRED,
+                        f"Unpinned container image {cleaned!r} in task {task_id!r} ({source_label}) could not be resolved to an immutable '@sha256:<64hex>' digest: {exc}",
+                        "Pin the image in task.toml/Dockerfile or supply its digest via UpstreamRef.oci_digests.",
+                    ) from exc
+                if isinstance(resolved, str) and OCI_DIGEST_RE.fullmatch(resolved.strip()):
+                    digest = resolved.strip()
         if digest is None:
             raise UpstreamImportError(
                 ImportErrorCode.DIGEST_REQUIRED,
@@ -781,6 +798,7 @@ def _pin_dockerfile(
     source_label: str,
     mirror: str,
     recorded_digests: dict[str, str],
+    fetcher: Fetcher | None = None,
 ) -> str:
     """Validate and pin every external ``FROM``, ``COPY --from=``, and ``RUN --mount=...,from=`` image."""
     lines = dockerfile_text.splitlines()
@@ -798,6 +816,7 @@ def _pin_dockerfile(
             task_id=task_id,
             source_label=f"{source_label} (COPY --from)",
             mirror=mirror,
+            fetcher=fetcher,
         )
         _record_oci_digest(recorded_digests, repo_key, digest)
         quote = m.group("quote")
@@ -813,6 +832,7 @@ def _pin_dockerfile(
             task_id=task_id,
             source_label=f"{source_label} (RUN --mount from)",
             mirror=mirror,
+            fetcher=fetcher,
         )
         _record_oci_digest(recorded_digests, repo_key, digest)
         quote = m.group("quote")
@@ -848,6 +868,7 @@ def _pin_dockerfile(
                         task_id=task_id,
                         source_label=source_label,
                         mirror=mirror,
+                        fetcher=fetcher,
                     )
                     _record_oci_digest(recorded_digests, repo_key, digest)
                     rewritten = f"{match.group('prefix')}{pinned_ref}{suffix}"
@@ -884,6 +905,7 @@ def _pin_compose_file(
     source_label: str,
     mirror: str,
     recorded_digests: dict[str, str],
+    fetcher: Fetcher | None = None,
 ) -> str:
     """Validate and pin every ``image:`` entry in a Docker Compose YAML file."""
     try:
@@ -913,6 +935,7 @@ def _pin_compose_file(
             task_id=task_id,
             source_label=source_label,
             mirror=mirror,
+            fetcher=fetcher,
         )
         _record_oci_digest(recorded_digests, repo_key, digest)
         resolved_by_raw[raw_img.strip()] = pinned_ref
@@ -1627,6 +1650,29 @@ def _build_and_validate_pin(
     return pin_payload
 
 
+def _find_secret_fixture_file(raw_task: _RawHarborTask) -> str | None:
+    """Return the first file path in ``raw_task`` matching envkit's secret content patterns."""
+    for rel, content in sorted(raw_task.files.items()):
+        if not content:
+            continue
+        name = PurePosixPath(rel).name
+        if (
+            name in env_files.SKIPPED_FILE_NAMES
+            or name.endswith(env_files.SKIPPED_FILE_SUFFIXES)
+            or name in env_files.STRIPPED_FILE_NAMES
+            or secret_text(f"tasks/{raw_task.task_id}/{rel}")
+        ):
+            continue
+        payload = (
+            _masked_toml(content.decode("utf-8", errors="replace")).encode("utf-8")
+            if rel == "task.toml"
+            else content
+        )
+        if any(pattern.search(payload) for pattern in SECRET_CONTENT_PATTERNS):
+            return rel
+    return None
+
+
 def _verify_no_withheld_leaks(selection: env_files.FileSelection) -> None:
     """Verify no Harbor withheld directory leaks into public/environment/preview sets."""
     for group_name, entries in (
@@ -1794,7 +1840,18 @@ class HarborImporter:
                 "Select the importer matching ref.ecosystem.",
             )
 
-        raw_file_entries = list(fetcher.list_files(ref))
+        sampled_tree = False
+        try:
+            raw_file_entries = list(fetcher.list_files(ref))
+        except UpstreamImportError as exc:
+            list_sample = getattr(fetcher, "list_files_sample", None)
+            if exc.code is ImportErrorCode.SIZE_LIMIT and callable(list_sample):
+                raw_file_entries = list(
+                    list_sample(ref, max_items=_HARBOR_SAMPLE_MAX_ITEMS)
+                )
+                sampled_tree = True
+            else:
+                raise
         validated_file_entries: list[tuple[str, int]] = []
         for raw_path, size in raw_file_entries:
             clean_path = _validate_archive_path(raw_path)
@@ -1814,6 +1871,19 @@ class HarborImporter:
             [path for path, _ in validated_file_entries],
             ref.subpath,
         )
+        if sampled_tree and task_roots:
+            # Drop any trailing partial task directory truncated mid-task by sample_limit.
+            all_paths = tuple(file_size_map.keys())
+            task_roots = [
+                root
+                for root in task_roots
+                if f"{root}/task.toml" in file_size_map
+                and (
+                    f"{root}/instruction.md" in file_size_map
+                    or f"{root}/prompt.txt" in file_size_map
+                )
+                and any(p.startswith(f"{root}/tests/") for p in all_paths)
+            ]
         if task_roots:
             raw_tasks, truncated = _load_file_tree_tasks(
                 ref, fetcher, validated_file_entries, task_roots
@@ -1831,20 +1901,70 @@ class HarborImporter:
                 "Ensure the repository contains 'tasks/<id>/task.toml' or packed Harbor archive rows.",
             )
 
-        # Deterministic C7 splits.
-        split_map = _assign_splits(raw_tasks, preserve_row_splits=preserve_row_splits)
-        split_counts = {
-            "train": sum(1 for split in split_map.values() if split == "train"),
-            "test": sum(1 for split in split_map.values() if split == "test"),
-            "validation": sum(1 for split in split_map.values() if split == "validation"),
-        }
+        # Quarantine individual leaky tasks (environment/<withheld_dir>/) on multi-task repos,
+        # while keeping fail-closed PATH_UNSAFE when 1 task or all tasks are leaky.
+        quarantine_notes: list[str] = []
+        clean_raw_tasks: list[_RawHarborTask] = []
+        first_leaky_error: UpstreamImportError | None = None
+        for raw_task in raw_tasks:
+            leaky_rel: str | None = None
+            for rel in sorted(raw_task.files):
+                parts = PurePosixPath(rel).parts
+                if (
+                    len(parts) >= 2
+                    and parts[0].lower() == "environment"
+                    and parts[1].lower() in HARBOR_WITHHELD_DIRS
+                ):
+                    leaky_rel = rel
+                    break
+            if leaky_rel is not None:
+                err = UpstreamImportError(
+                    ImportErrorCode.PATH_UNSAFE,
+                    f"Withheld directory path {leaky_rel!r} is not allowed under environment/ in task {raw_task.task_id!r}.",
+                    "Place tests/, solution/, verifier/, and steps/ at the task root, not under environment/.",
+                )
+                if len(raw_tasks) == 1:
+                    raise err
+                if first_leaky_error is None:
+                    first_leaky_error = err
+                quarantine_notes.append(
+                    f"Skipped task {raw_task.task_id!r}: contains withheld directory under environment/ ({leaky_rel!r})."
+                )
+                continue
+            clean_raw_tasks.append(raw_task)
+
+        if not clean_raw_tasks:
+            assert first_leaky_error is not None
+            raise first_leaky_error
+
+        # Quarantine individual tasks containing secret-like fixture patterns on multi-task repos,
+        # while keeping 1-task and all-secret repos failing closed via env_files.select().
+        if len(clean_raw_tasks) > 1:
+            non_secret_tasks: list[_RawHarborTask] = []
+            secret_notes: list[str] = []
+            for raw_task in clean_raw_tasks:
+                secret_rel = _find_secret_fixture_file(raw_task)
+                if secret_rel is not None:
+                    secret_notes.append(
+                        f"Skipped task {raw_task.task_id!r}: contains secret-like fixture pattern in {secret_rel!r}."
+                    )
+                    continue
+                non_secret_tasks.append(raw_task)
+            if non_secret_tasks and secret_notes:
+                clean_raw_tasks = non_secret_tasks
+                quarantine_notes.extend(secret_notes)
+
+        # Deterministic C7 splits computed over surviving clean tasks.
+        split_map = _assign_splits(
+            clean_raw_tasks, preserve_row_splits=preserve_row_splits
+        )
 
         mirror = os.environ.get(ENV_HUB_REGISTRY_MIRROR_VAR, "").strip()
         recorded_digests: dict[str, str] = {}
         materialized_tasks: list[_MaterializedTask] = []
         has_steps_files = False
 
-        for raw_task in raw_tasks:
+        for raw_task in clean_raw_tasks:
             task_id = raw_task.task_id
             assigned_split = split_map[task_id]
             task_files: dict[str, bytes] = {}
@@ -1885,6 +2005,7 @@ class HarborImporter:
                     task_id=task_id,
                     source_label="task.toml [environment].docker_image",
                     mirror=mirror,
+                    fetcher=fetcher,
                 )
                 _record_oci_digest(recorded_digests, repo_key, digest)
                 if pinned_ref != raw_img.strip():
@@ -1937,6 +2058,7 @@ class HarborImporter:
                             source_label=rel,
                             mirror=mirror,
                             recorded_digests=recorded_digests,
+                            fetcher=fetcher,
                         )
                         content = pinned_df.encode("utf-8")
                     elif basename_lower in _COMPOSE_FILENAMES:
@@ -1947,6 +2069,7 @@ class HarborImporter:
                             source_label=rel,
                             mirror=mirror,
                             recorded_digests=recorded_digests,
+                            fetcher=fetcher,
                         )
                         content = pinned_compose.encode("utf-8")
                 task_files[rel] = content
@@ -1959,9 +2082,21 @@ class HarborImporter:
                 )
             )
 
+        split_counts = {
+            "train": sum(1 for task in materialized_tasks if task.split == "train"),
+            "test": sum(1 for task in materialized_tasks if task.split == "test"),
+            "validation": sum(
+                1 for task in materialized_tasks if task.split == "validation"
+            ),
+        }
+
         withheld_globs = ["tasks/*/steps/**"] if has_steps_files else []
         certifiable, cert_notes = _evaluate_certifiable(materialized_tasks)
-        all_notes: list[str] = list(cert_notes)
+        all_notes: list[str] = [*quarantine_notes, *cert_notes]
+        if sampled_tree:
+            all_notes.append(
+                f"Upstream file tree exceeded MAX_FILES; sampled the first {_HARBOR_SAMPLE_MAX_ITEMS:,} files and dropped any partial task directories."
+            )
         if truncated:
             all_notes.append(
                 f"Upstream dataset truncated to {MAX_IMPORT_TASKS} tasks to satisfy "

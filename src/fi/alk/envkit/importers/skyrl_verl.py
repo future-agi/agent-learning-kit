@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, ClassVar, Final, Literal
 
 from fi.alk.envkit.manifest import EnvDomain, EnvModality
+from fi.alk.envkit.views import MIN_LEAK_ANSWER_LENGTH, scan_texts_for_leaks
 
 from . import register
 from ._rows import (
@@ -17,6 +18,7 @@ from ._rows import (
     ScorerKind,
     allocate_split_budgets,
     build_license_resolution,
+    build_reference_answer,
     extract_prompt_text,
     extract_raw_license,
     is_gzip_blob,
@@ -24,6 +26,7 @@ from ._rows import (
     materialize_row_package,
     normalize_split,
     parse_json_value,
+    score_response,
     withhold_dict,
 )
 from .contracts import (
@@ -150,6 +153,7 @@ _WITHHELD_TOP_COLS: Final[frozenset[str]] = (
     HIDE
     | frozenset(
         {
+            "conversations",
             "reward_model",
             "reward_spec",
             "extra_info",
@@ -162,6 +166,14 @@ _WITHHELD_TOP_COLS: Final[frozenset[str]] = (
             "public_test_cases",
         }
     )
+)
+_SOLUTION_BLOCK_RE: Final[re.Pattern[str]] = re.compile(
+    r"<\|begin_of_solution\|>(.*?)(?:<\|end_of_solution\|>|\Z)",
+    re.DOTALL | re.IGNORECASE,
+)
+_THOUGHT_BLOCK_RE: Final[re.Pattern[str]] = re.compile(
+    r"<\|begin_of_thought\|>.*?<\|end_of_thought\|>",
+    re.DOTALL | re.IGNORECASE,
 )
 
 
@@ -199,7 +211,9 @@ def match(probe: UpstreamProbe) -> float:
     has_framework_tag = bool(
         tags & {"skyrl", "library:skyrl", "verl", "library:verl"}
     )
-    if (has_env_class_tag or has_framework_tag) and (not cols or "prompt" in cols):
+    if (has_env_class_tag or has_framework_tag) and (
+        not cols or "prompt" in cols or "conversations" in cols
+    ):
         return 0.95
     return 0.0
 
@@ -318,6 +332,106 @@ def _route_row_scorer(
         False,
         f"Unrecognized data_source={data_source!r} / env_class={env_class!r} requires a custom reward function (not certifiable).",
     )
+
+
+def _extract_last_boxed_text(text: str) -> str | None:
+    if not text:
+        return None
+    idx = max(text.rfind("\\boxed{"), text.rfind("\\fbox{"))
+    if idx < 0:
+        return None
+    brace_start = text.find("{", idx)
+    if brace_start < 0:
+        return None
+    depth = 0
+    for pos in range(brace_start, len(text)):
+        ch = text[pos]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[brace_start + 1 : pos]
+    return None
+
+
+def _extract_sharegpt_conversation(
+    row: Mapping[str, Any],
+) -> tuple[str, str | None, ScorerKind | None]:
+    """Extract ``(prompt, ground_truth, scorer_kind)`` from ShareGPT ``conversations`` rows."""
+    convs = parse_json_value(row.get("conversations"))
+    if not isinstance(convs, list):
+        return "", None, None
+
+    raw_system = row.get("system")
+    system_prompt = (
+        raw_system.strip()
+        if isinstance(raw_system, str) and raw_system.strip()
+        else None
+    )
+    parsed_turns: list[tuple[str, str]] = []
+    for item in convs:
+        item = parse_json_value(item)
+        if not isinstance(item, Mapping):
+            continue
+        role = str(item.get("from") or item.get("role") or "").strip().lower()
+        raw_val = item.get("value") if "value" in item else item.get("content")
+        text = (
+            raw_val.strip()
+            if isinstance(raw_val, str)
+            else extract_prompt_text(raw_val).strip()
+        )
+        if not text:
+            continue
+        if role == "system" and system_prompt is None:
+            system_prompt = text
+        elif role in ("user", "human"):
+            parsed_turns.append(("user", text))
+        elif role in ("assistant", "gpt"):
+            parsed_turns.append(("assistant", text))
+
+    # Find the final assistant turn (target answer) and build prompt from all prior turns.
+    last_asst_idx: int | None = None
+    for idx in range(len(parsed_turns) - 1, -1, -1):
+        if parsed_turns[idx][0] == "assistant":
+            last_asst_idx = idx
+            break
+
+    if last_asst_idx is None:
+        prompt_turns = parsed_turns
+        assistant_text = None
+    else:
+        prompt_turns = parsed_turns[:last_asst_idx]
+        assistant_text = parsed_turns[last_asst_idx][1]
+
+    if not any(role == "user" for role, _ in prompt_turns):
+        return "", None, None
+
+    if len(prompt_turns) == 1:
+        prompt_text = extract_prompt_text(prompt_turns[0][1], system_prompt=system_prompt)
+    else:
+        msg_objs = [{"role": role, "content": text} for role, text in prompt_turns]
+        prompt_text = extract_prompt_text(msg_objs, system_prompt=system_prompt)
+    if not assistant_text:
+        return prompt_text, None, None
+
+    sol_match = _SOLUTION_BLOCK_RE.search(assistant_text)
+    if sol_match is not None:
+        sol_body = sol_match.group(1).strip()
+        boxed = _extract_last_boxed_text(sol_body)
+        if boxed is not None and boxed.strip():
+            return prompt_text, boxed.strip(), ScorerKind.BOXED_MATH
+        if sol_body:
+            return prompt_text, sol_body, ScorerKind.EXACT_MATCH
+        return prompt_text, None, None
+
+    cleaned_asst = _THOUGHT_BLOCK_RE.sub("", assistant_text).strip()
+    boxed = _extract_last_boxed_text(cleaned_asst)
+    if boxed is not None and boxed.strip():
+        return prompt_text, boxed.strip(), ScorerKind.BOXED_MATH
+    if cleaned_asst:
+        return prompt_text, cleaned_asst, ScorerKind.EXACT_MATCH
+    return prompt_text, None, None
 
 
 def _row_task_id(row: Mapping[str, Any], fallback: str) -> str:
@@ -457,10 +571,30 @@ class SkyRlVerlImporter:
                 f"ALK certification limit (MAX_PACKAGE_TASKS={MAX_IMPORT_TASKS})."
             )
 
+        skipped_sharegpt_empty = 0
+        skipped_sharegpt_leaking = 0
+
         for idx, (split_name, row) in enumerate(fetched_rows):
-            raw_prompt = row.get("prompt") if row.get("prompt") is not None else row.get("raw_prompt")
+            raw_prompt = (
+                row.get("prompt")
+                if row.get("prompt") is not None
+                else (
+                    row.get("raw_prompt")
+                    if row.get("raw_prompt") is not None
+                    else row.get("question")
+                )
+            )
             prompt_text = extract_prompt_text(raw_prompt)
+            sharegpt_mode = False
+            sharegpt_gt: str | None = None
+            sharegpt_scorer: ScorerKind | None = None
+            if not prompt_text and row.get("conversations") is not None:
+                prompt_text, sharegpt_gt, sharegpt_scorer = _extract_sharegpt_conversation(row)
+                sharegpt_mode = True
             if not prompt_text:
+                if sharegpt_mode:
+                    skipped_sharegpt_empty += 1
+                    continue
                 raise UpstreamImportError(
                     ImportErrorCode.FORMAT_UNRECOGNIZED,
                     f"SkyRL/verl row {idx} in {ref.repo!r} has an empty 'prompt'.",
@@ -468,27 +602,72 @@ class SkyRlVerlImporter:
                 )
 
             row_skyrl = dataset_is_skyrl or is_skyrl(list(row.keys()), active_probe.tags)
-            gt, withheld_reward = _extract_ground_truth(row, skyrl=row_skyrl)
             data_source = str(row.get("data_source") or "").strip()
             env_class = str(row.get("env_class") or fallback_env_class).strip()
             row_has_blob = _contains_blob(row)
 
-            scorer_kind, row_certifiable, note = _route_row_scorer(
-                data_source=data_source,
-                env_class=env_class,
-                has_blob=row_has_blob,
-                ground_truth=gt,
-            )
+            if sharegpt_mode:
+                if not sharegpt_gt or sharegpt_scorer is None:
+                    skipped_sharegpt_empty += 1
+                    continue
+                if len(sharegpt_gt) >= MIN_LEAK_ANSWER_LENGTH and (
+                    sharegpt_gt.casefold() in prompt_text.casefold()
+                    or bool(
+                        scan_texts_for_leaks(
+                            {"prompt": prompt_text},
+                            held_out_answers=[sharegpt_gt],
+                            min_answer_length=MIN_LEAK_ANSWER_LENGTH,
+                        ).hits
+                    )
+                ):
+                    skipped_sharegpt_leaking += 1
+                    continue
+                ref_ans = build_reference_answer(sharegpt_gt, sharegpt_scorer.value)
+                ref_ok, _ = score_response(ref_ans, sharegpt_gt, sharegpt_scorer.value)
+                if not ref_ok:
+                    skipped_sharegpt_empty += 1
+                    continue
+                gt: Any = sharegpt_gt
+                withheld_reward: dict[str, Any] = {}
+                if row_has_blob:
+                    scorer_kind, row_certifiable, note = _route_row_scorer(
+                        data_source=data_source,
+                        env_class=env_class,
+                        has_blob=True,
+                        ground_truth=gt,
+                    )
+                else:
+                    scorer_kind = sharegpt_scorer
+                    row_certifiable = True
+                    note = None
+            else:
+                gt, withheld_reward = _extract_ground_truth(row, skyrl=row_skyrl)
+                scorer_kind, row_certifiable, note = _route_row_scorer(
+                    data_source=data_source,
+                    env_class=env_class,
+                    has_blob=row_has_blob,
+                    ground_truth=gt,
+                )
             if not row_certifiable:
                 all_certifiable = False
             if note:
                 extra_notes.append(note)
 
-            # Strip ALL reward/extra_info/HIDE/ANSWER/BLOB fields strictly out of public metadata.
+            # Strip ALL reward/extra_info/HIDE/ANSWER/BLOB/conversations fields strictly out of public metadata.
             rest_row = {
                 k: v
                 for k, v in row.items()
-                if k not in ("prompt", "raw_prompt", "reward_model", "reward_spec", "extra_info")
+                if k
+                not in (
+                    "prompt",
+                    "raw_prompt",
+                    "question",
+                    "conversations",
+                    "system",
+                    "reward_model",
+                    "reward_spec",
+                    "extra_info",
+                )
             }
             clean_meta, withheld_other, _ = withhold_dict(
                 rest_row,
@@ -519,6 +698,15 @@ class SkyRlVerlImporter:
                     metadata=safe_meta,
                     private_extra=private_extra,
                 )
+            )
+
+        if skipped_sharegpt_empty:
+            extra_notes.append(
+                f"Skipped {skipped_sharegpt_empty} ShareGPT conversation row(s) with empty prompt or assistant answer."
+            )
+        if skipped_sharegpt_leaking:
+            extra_notes.append(
+                f"Skipped {skipped_sharegpt_leaking} self-leaking ShareGPT row(s) where the prompt contained the answer verbatim."
             )
 
         scorer_kinds = {t.scorer_kind for t in tasks}

@@ -802,3 +802,138 @@ def test_mimo_refuses_non_empty_dest_without_deleting_existing_files(
     assert exc_info.value.code is ImportErrorCode.PATH_UNSAFE
     assert precious.is_file()
     assert precious.read_text(encoding="utf-8") == "DO_NOT_DELETE"
+
+
+def test_mimo_materialize_falls_back_to_top_level_or_sample_on_list_files_size_limit(
+    tmp_path: Path,
+) -> None:
+    """Large HF repos (>20k files) fall back to list_top_level_files() or list_files_sample()."""
+
+    class TopLevelFallbackFetcher(FakeFetcher):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.top_level_called = False
+
+        def list_files(self, ref: UpstreamRef) -> Sequence[tuple[str, int]]:
+            raise UpstreamImportError(
+                ImportErrorCode.SIZE_LIMIT,
+                "Upstream file count exceeded MAX_FILES (20000).",
+            )
+
+        def list_top_level_files(self, ref: UpstreamRef) -> tuple[tuple[str, int], ...]:
+            self.top_level_called = True
+            return (("code.parquet", 1024), ("music.parquet", 512))
+
+    class SampleOnlyFallbackFetcher(FakeFetcher):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.sample_called_with: int | None = None
+
+        def list_files(self, ref: UpstreamRef) -> Sequence[tuple[str, int]]:
+            raise UpstreamImportError(
+                ImportErrorCode.SIZE_LIMIT,
+                "Upstream file count exceeded MAX_FILES (20000).",
+            )
+
+        def list_files_sample(
+            self, ref: UpstreamRef, *, max_items: int = 500
+        ) -> Sequence[tuple[str, int]]:
+            self.sample_called_with = max_items
+            return (("code.parquet", 1024),)
+
+    ref = _make_ref(subpath="code")
+    rows = [_code_row("large-repo-task-000001", f"{CODE_TAG_1}:latest")]
+
+    f_top = TopLevelFallbackFetcher(rows_by_split={"code": rows})
+    res_top = MiMoImporter().materialize(
+        ref,
+        tmp_path / "mimo_top_level",
+        fetcher=f_top,
+        probe=UpstreamProbe(ref=ref, card_license="MIT"),
+    )
+    assert f_top.top_level_called is True
+    assert res_top.manifest.splits.train == 1
+
+    f_sample = SampleOnlyFallbackFetcher(rows_by_split={"code": rows})
+    res_sample = MiMoImporter().materialize(
+        ref,
+        tmp_path / "mimo_sample",
+        fetcher=f_sample,
+        probe=UpstreamProbe(ref=ref, card_license="MIT"),
+    )
+    assert f_sample.sample_called_with == 1000
+    assert res_sample.manifest.splits.train == 1
+
+
+def test_mimo_domain_named_top_level_parquets_and_oci_digest_resolver(
+    tmp_path: Path,
+) -> None:
+    """Top-level <domain>.parquet files route read_rows(ref, dom) with source_split==dom
+    and unpinned MiMo image tags fall back to fetcher.resolve_oci_digest."""
+    resolved_digest = "sha256:" + "d" * 64
+
+    class DomainParquetAndOciFetcher(FakeFetcher):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.requested_splits: list[str] = []
+            self.resolved_images: list[str] = []
+
+        def list_files(self, ref: UpstreamRef) -> Sequence[tuple[str, int]]:
+            raise UpstreamImportError(
+                ImportErrorCode.SIZE_LIMIT,
+                "Upstream file count exceeded MAX_FILES (20000).",
+            )
+
+        def list_top_level_files(self, ref: UpstreamRef) -> tuple[tuple[str, int], ...]:
+            return (
+                ("code.parquet", 2048),
+                ("cyber.parquet", 1024),
+                ("webdev.parquet", 1024),
+            )
+
+        def read_rows(
+            self, ref: UpstreamRef, split: str, *, limit: int | None = None
+        ) -> Iterator[Mapping[str, Any]]:
+            self.requested_splits.append(split)
+            return super().read_rows(ref, split, limit=limit)
+
+        def resolve_oci_digest(self, raw_image: str, *, mirror: str = "") -> str:
+            del mirror
+            self.resolved_images.append(raw_image)
+            return resolved_digest
+
+    # Row omits explicit ability/data_source so domain inference relies on source_split == dom!
+    minimal_code_row = {
+        "prompt": [{"role": "user", "content": "Fix decimal rounding bug."}],
+        "extra_info": {
+            "instance_json": json.dumps(
+                {
+                    "instance_id": "mimo-code-minimal-1",
+                    "docker_image": "unpinned-custom-code-tag:v2",
+                    "cwd": "/testbed",
+                    "gold_patch": "diff --git a/a.py b/a.py\n+ok = True\n",
+                    "test_patch": "diff --git a/t.py b/t.py\n+assert True\n",
+                    "test_command": "pytest",
+                }
+            )
+        },
+    }
+    fetcher = DomainParquetAndOciFetcher(
+        rows_by_split={
+            "code": [minimal_code_row],
+            "cyber": [_cyber_row()],
+            "webdev": [_webdev_row()],
+        }
+    )
+    ref = _make_ref(MIMO_CANONICAL_REPO)
+    probe = UpstreamProbe(ref=ref, card_license="MIT")
+
+    dest = tmp_path / "mimo_domain_parquets"
+    res = MiMoImporter().materialize(ref, dest, fetcher=fetcher, probe=probe)
+    assert fetcher.requested_splits == ["code", "cyber", "webdev"]
+    assert fetcher.resolved_images == [f"{MIMO_IMAGE_REPO}:unpinned-custom-code-tag"]
+    assert res.manifest.splits.train + res.manifest.splits.test == 3
+    assert res.pin["oci_digests"][f"{MIMO_IMAGE_REPO}:unpinned-custom-code-tag"] == resolved_digest
+    assert res.certifiable is True
+
+

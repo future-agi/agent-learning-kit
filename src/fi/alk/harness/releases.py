@@ -3162,6 +3162,21 @@ def _stdio_server_settings(
     return found
 
 
+def _disable_interface_include_tools(runtime: Mapping[str, Any]) -> dict[str, Any]:
+    """Force ``runtime.interface.include_tools = False`` for benchmark-composed code agents.
+
+    Benchmark and ``env_package_world`` bundles run against ``ObservationWorld`` (whose
+    ``handle_tool_call`` raises) and route tool calls in-process through ALK's world door
+    to ``benchmark_mcp_proxy``, so the chat runner must not attach external tool schemas
+    to requests sent to the agent.
+    """
+    updated = dict(runtime)
+    interface = updated.get("interface")
+    if isinstance(interface, Mapping):
+        updated["interface"] = {**interface, "include_tools": False}
+    return updated
+
+
 def _code_agent_process(
     source: Path,
     job: Any,
@@ -3270,8 +3285,34 @@ def _code_agent_process(
             }
         )
     else:
-        bound = in_process_door_bindings(entrypoints, language)
-        own = in_process_callables(entrypoints, language)
+        bound = list(in_process_door_bindings(entrypoints, language))
+        own = list(in_process_callables(entrypoints, language))
+        if str(language or "python").strip().lower() in {"", "python", "py"}:
+            from .contract import ToolEntry
+            from .tool_certification import traced_framework_tool_bindings
+
+            seen_own = {(item["name"], item["module"], item["callable"]) for item in own}
+            framework_bindings: list[dict[str, str]] = []
+            for raw_entry in entrypoints:
+                if not isinstance(raw_entry, Mapping):
+                    continue
+                try:
+                    parsed_entry = ToolEntry.model_validate(raw_entry)
+                except ValueError:
+                    continue
+                for resolved in traced_framework_tool_bindings(parsed_entry, source):
+                    key = (resolved["name"], resolved["module"], resolved["callable"])
+                    if key not in seen_own:
+                        seen_own.add(key)
+                        own.append(resolved)
+                        framework_bindings.append(resolved)
+            if framework_bindings:
+                all_shared = tools_sharing_a_callable(own)
+                bound = [
+                    item
+                    for item in (*bound, *framework_bindings)
+                    if item["name"] not in all_shared
+                ]
         # Tools served by a stdio server the agent's `.mcp.json` starts: the server is swapped for
         # the world's stand-in at spawn (`mcp_stdio_plan`), so the door is not put in front of them.
         # The planner is told every tool the agent runs itself, a door-unbound one included.
@@ -3510,6 +3551,7 @@ def _compose_benchmark_bundle(
         seal_bundle_v2,
     )
     from .job import HarnessJob
+    from .privilege import ISOLATION_ENV
     from .provider_import import ProviderImportSpec
     from .provider_lifecycle import ProviderType
     from .release_tool_server import BINDING_FILE
@@ -3661,7 +3703,7 @@ def _compose_benchmark_bundle(
         )
     if (
         code_agent is not None
-        and os.environ.get("ALK_PROCESS_ISOLATION", "").strip().lower() != "required"
+        and os.environ.get(ISOLATION_ENV) != "required"
     ):
         raise ReleaseError(
             "compose_unsupported",
@@ -3812,6 +3854,11 @@ def _compose_benchmark_bundle(
         if not declared_agent_tools and entrypoint_tool_names:
             declared_agent_tools = sorted(entrypoint_tool_names)
         zero_tool_agent = not declared_agent_tools
+        if isinstance(code_agent.get("runtime"), Mapping):
+            code_agent = {
+                **code_agent,
+                "runtime": _disable_interface_include_tools(code_agent["runtime"]),
+            }
         agent_process, agent_capabilities, agent_readiness = _code_agent_process(
             Path(source),  # type: ignore[arg-type]
             job,

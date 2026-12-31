@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar, Final
 
 import jsonschema
@@ -28,6 +29,7 @@ from fi.alk.envkit.importers.contracts import (
     Fetcher,
     ImportErrorCode,
     ImportResult,
+    SourceKind,
     StorageTier,
     UpstreamImportError,
     UpstreamProbe,
@@ -45,6 +47,7 @@ from fi.alk.envkit.importers.vendor.nemo_gym import (
 )
 from fi.alk.envkit.manifest import EnvDomain, EnvPackageManifest, load_manifest
 from fi.alk.envkit.refs import validate_name
+from fi.alk.envkit.views import MIN_LEAK_ANSWER_LENGTH, scan_texts_for_leaks
 
 __all__ = [
     "LLM_JUDGE_NOTE",
@@ -55,6 +58,19 @@ __all__ = [
 
 LLM_JUDGE_NOTE: Final[str] = (
     "LLM-judge verifier cannot be certified deterministically without egress"
+)
+CODE_EXEC_NOTE: Final[str] = (
+    "Code-execution unit-test verifier requires a sandboxed code runner; cannot be certified deterministically without a reference solution"
+)
+_GITHUB_DATA_SUFFIXES: Final[tuple[str, ...]] = (".jsonl", ".ndjson", ".parquet")
+_GITHUB_EXCLUDED_BASENAME_SUBSTRS: Final[tuple[str, ...]] = (
+    "rollout",
+    "metrics",
+    "materialized_inputs",
+    "trajectory",
+)
+_GITHUB_EXCLUDED_BASENAMES: Final[frozenset[str]] = frozenset(
+    {"package.json", "tsconfig.json"}
 )
 _MAX_IMPORT_TASKS: Final[int] = MAX_IMPORT_TASKS
 _VENDOR_VERIFIER_PATH: Final[Path] = (
@@ -394,7 +410,7 @@ def _extract_public_conversation(
     if isinstance(instructions, str) and instructions.strip():
         messages.append({"role": "system", "content": instructions.strip()})
 
-    raw_input = rcp_dict.get("input")
+    raw_input = _parse_json_maybe(rcp_dict.get("input"))
     if raw_input is None:
         raw_input = _parse_json_maybe(row.get("messages"))
     if raw_input is None:
@@ -635,6 +651,33 @@ def _extract_explicit_reference_solution(
     return None
 
 
+def _has_code_unit_tests(
+    row: Mapping[str, Any],
+    hidden: Mapping[str, Any],
+) -> bool:
+    for key in ("unit_tests", "test_cases"):
+        if row.get(key) not in (None, "", [], {}):
+            return True
+        if hidden.get(key) not in (None, "", [], {}):
+            return True
+    for dotted_key, val in hidden.items():
+        if val in (None, "", [], {}):
+            continue
+        leaf = dotted_key.rsplit(".", 1)[-1].lower()
+        if leaf in ("unit_tests", "test_cases"):
+            return True
+        if isinstance(val, Mapping):
+            for nested_k in ("unit_tests", "test_cases"):
+                if val.get(nested_k) not in (None, "", [], {}):
+                    return True
+    vm = _parse_json_maybe(row.get("verifier_metadata"))
+    if isinstance(vm, Mapping):
+        for nested_k in ("unit_tests", "test_cases"):
+            if vm.get(nested_k) not in (None, "", [], {}):
+                return True
+    return False
+
+
 def _build_task_verification_spec(
     row: Mapping[str, Any],
     hidden: Mapping[str, Any],
@@ -745,6 +788,14 @@ def _build_task_verification_spec(
         }
         return spec, True, ""
 
+    # 5. Unit-test code-generation tasks (e.g. NeMo Gym resources_servers/code_gen).
+    if _has_code_unit_tests(row, hidden):
+        return (
+            {"mode": "code"},
+            False,
+            CODE_EXEC_NOTE,
+        )
+
     return (
         {"mode": "judge"},
         False,
@@ -758,14 +809,14 @@ def _infer_domain(
     probe: UpstreamProbe | None,
 ) -> EnvDomain:
     haystack = " ".join(
-        [ref.repo, *(probe.tags if probe is not None else ())]
+        [ref.repo, ref.subpath, *(probe.tags if probe is not None else ())]
     ).lower()
     if "action" in modes or "tool" in haystack:
         return EnvDomain.TOOL_USE
+    if "code" in modes or "code" in haystack or "swe" in haystack:
+        return EnvDomain.CODING
     if "math" in modes or _MATH_HINT_RE.search(haystack):
         return EnvDomain.MATH
-    if "code" in haystack or "swe" in haystack:
-        return EnvDomain.CODING
     if "if" in modes or _IF_HINT_RE.search(haystack):
         return EnvDomain.REASONING
     if "mcq" in modes or "science" in haystack or "gpqa" in haystack:
@@ -782,6 +833,127 @@ def _normalize_split_name(raw_split: str) -> str:
     if lowered in ("test", "eval", "evaluation"):
         return "test"
     return "train"
+
+
+def _is_candidate_github_data_file(rel_path: str) -> bool:
+    posix = PurePosixPath(rel_path)
+    basename_lower = posix.name.lower()
+    if basename_lower in _GITHUB_EXCLUDED_BASENAMES or basename_lower.endswith(".lock"):
+        return False
+    if not basename_lower.endswith(_GITHUB_DATA_SUFFIXES):
+        return False
+    return not any(tok in basename_lower for tok in _GITHUB_EXCLUDED_BASENAME_SUBSTRS)
+
+
+def _select_github_data_files(
+    files: Sequence[tuple[str, int]],
+    subpath: str,
+) -> list[str]:
+    paths = [path for path, _size in files]
+    if subpath:
+        prefix = f"{subpath}/"
+        scoped = [path for path in paths if path.startswith(prefix)]
+        if scoped:
+            paths = scoped
+
+    candidates = [path for path in paths if _is_candidate_github_data_file(path)]
+    if not candidates:
+        return []
+
+    def _in_data_dir(path: str) -> bool:
+        parts = [p.lower() for p in PurePosixPath(path).parts[:-1]]
+        return "data" in parts
+
+    in_data = [path for path in candidates if _in_data_dir(path)]
+    pool = in_data if in_data else candidates
+
+    def _sort_key(path: str) -> tuple[int, str]:
+        name = PurePosixPath(path).name.lower()
+        if name in ("example.jsonl", "example.ndjson"):
+            return (0, path)
+        if name.endswith((".jsonl", ".ndjson")):
+            return (1, path)
+        return (2, path)
+
+    return sorted(pool, key=_sort_key)
+
+
+def _split_for_github_filename(rel_path: str) -> str:
+    stem = PurePosixPath(rel_path).stem.lower()
+    if "test" in stem or "eval" in stem:
+        return "test"
+    if "val" in stem or "dev" in stem:
+        return "validation"
+    return "train"
+
+
+def _read_github_data_file_rows(
+    ref: UpstreamRef,
+    fetcher: Fetcher,
+    rel_path: str,
+    *,
+    max_rows: int,
+) -> tuple[list[Mapping[str, Any]], bool]:
+    raw = fetcher.read_bytes(ref, rel_path)
+    lower = rel_path.lower()
+    rows: list[Mapping[str, Any]] = []
+    truncated = False
+
+    if lower.endswith((".jsonl", ".ndjson")):
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise UpstreamImportError(
+                ImportErrorCode.FORMAT_UNRECOGNIZED,
+                f"Invalid UTF-8 in GitHub data file {rel_path!r}: {exc}",
+                "Verify the upstream JSONL file is valid UTF-8.",
+            ) from exc
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise UpstreamImportError(
+                    ImportErrorCode.FORMAT_UNRECOGNIZED,
+                    f"Invalid JSONL row in {rel_path!r}: {exc}",
+                    "Verify the upstream JSONL file format.",
+                ) from exc
+            if not isinstance(obj, Mapping):
+                continue
+            if len(rows) >= max_rows:
+                truncated = True
+                break
+            rows.append(dict(obj))
+        return rows, truncated
+
+    if lower.endswith(".parquet"):
+        try:
+            import pyarrow.parquet as pq
+        except ImportError as exc:
+            raise UpstreamImportError(
+                ImportErrorCode.FORMAT_UNRECOGNIZED,
+                "pyarrow is required to read Parquet upstream files.",
+                "Install pyarrow and retry.",
+            ) from exc
+        try:
+            parquet_file = pq.ParquetFile(io.BytesIO(raw))
+            for batch in parquet_file.iter_batches(batch_size=min(max(max_rows, 1), 512)):
+                for row in batch.to_pylist():
+                    if not isinstance(row, Mapping):
+                        continue
+                    if len(rows) >= max_rows:
+                        truncated = True
+                        return rows, truncated
+                    rows.append(dict(row))
+        except Exception as exc:  # noqa: BLE001
+            raise UpstreamImportError(
+                ImportErrorCode.FORMAT_UNRECOGNIZED,
+                f"Invalid Parquet file {rel_path!r}: {exc}",
+                "Verify the upstream Parquet file format.",
+            ) from exc
+    return rows, truncated
 
 
 def _fetch_all_rows(
@@ -852,6 +1024,26 @@ def _fetch_all_rows(
         by_split[target_split].extend(rows)
         total_loaded += len(rows)
 
+    if total_loaded == 0 and ref.source_kind is SourceKind.GITHUB:
+        listed_files = fetcher.list_files(ref)
+        candidate_files = _select_github_data_files(listed_files, ref.subpath)
+        for rel_path in candidate_files:
+            remaining = MAX_IMPORT_TASKS - total_loaded
+            if remaining <= 0:
+                more_rows, _ = _read_github_data_file_rows(ref, fetcher, rel_path, max_rows=1)
+                if more_rows:
+                    truncated = True
+                break
+            file_rows, file_truncated = _read_github_data_file_rows(
+                ref, fetcher, rel_path, max_rows=remaining
+            )
+            if file_truncated:
+                truncated = True
+            if file_rows:
+                target_split = _split_for_github_filename(rel_path)
+                by_split[target_split].extend(file_rows)
+                total_loaded += len(file_rows)
+
     if total_loaded == 0:
         raise UpstreamImportError(
             ImportErrorCode.FORMAT_UNRECOGNIZED,
@@ -880,6 +1072,38 @@ def _fetch_all_rows(
     return by_split, truncated
 
 
+def _is_self_leaking_row(
+    spec: Mapping[str, Any],
+    prompt: str,
+    public_data: Mapping[str, Any],
+) -> bool:
+    """Return True if a withheld answer/ref_solution (>=12 chars) appears in prompt or public_data."""
+    needles: list[str] = []
+    for key in ("expected_answer", "ref_solution"):
+        val = spec.get(key)
+        if isinstance(val, str):
+            cleaned = val.strip()
+            if len(cleaned) >= MIN_LEAK_ANSWER_LENGTH:
+                needles.append(cleaned)
+    if not needles:
+        return False
+    serialized_data = json.dumps(
+        sanitize_json_value(dict(public_data)),
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    prompt_cf = prompt.casefold()
+    data_cf = serialized_data.casefold()
+    if any(n.casefold() in prompt_cf or n.casefold() in data_cf for n in needles):
+        return True
+    scan = scan_texts_for_leaks(
+        {"prompt": prompt, "data": serialized_data},
+        held_out_answers=needles,
+        min_answer_length=MIN_LEAK_ANSWER_LENGTH,
+    )
+    return bool(scan.hits)
+
+
 def _make_unique_task_id(
     row: Mapping[str, Any],
     split: str,
@@ -887,7 +1111,7 @@ def _make_unique_task_id(
     seen: set[str],
 ) -> str:
     raw_id = None
-    for key in ("task_id", "id", "uuid", "question_id", "query_id"):
+    for key in ("task_id", "id", "uuid", "question_id", "query_id", "hash_id"):
         val = row.get(key)
         if isinstance(val, (str, int)) and not isinstance(val, bool) and str(val).strip():
             raw_id = re.sub(r"[^A-Za-z0-9._-]+", "-", str(val).strip()).strip("-")[:48]
@@ -1075,6 +1299,13 @@ class Verifier(EvidenceVerifier):
                 world_state=world_state,
                 components={{}},
                 reason="LLM-judge verifier cannot be certified deterministically without egress",
+            )
+        if spec.get("mode") == "code":
+            return Evidence(
+                passed=None,
+                world_state=world_state,
+                components={{}},
+                reason="Code-execution unit-test verifier requires a sandboxed code runner",
             )
 
         answer, tool_calls = _extract_submission(run)
@@ -1291,10 +1522,7 @@ class NemoGymImporter:
         answers_map: dict[str, dict[str, Any]] = {}
 
         seen_ids: set[str] = set()
-        modes_seen: set[str] = set()
-        notes: list[str] = []
-        certifiable = True
-        has_judge_task = False
+        candidates: list[dict[str, Any]] = []
 
         for split_name in ("train", "validation", "test"):
             rows = by_split[split_name]
@@ -1323,15 +1551,9 @@ class NemoGymImporter:
                     probe=probe,
                 )
                 mode = str(spec.get("mode") or "exact")
-                modes_seen.add(mode)
+                self_check_fail_note: str | None = None
 
-                if not row_deterministic:
-                    certifiable = False
-                    if mode == "judge":
-                        has_judge_task = True
-                    if row_note and row_note not in notes:
-                        notes.append(row_note)
-                else:
+                if row_deterministic:
                     # Self-check that reference solution actually passes deterministic verifier.
                     check_spec = dict(spec)
                     if mode == "mcq" and options is not None:
@@ -1371,10 +1593,9 @@ class NemoGymImporter:
                             str(spec.get("ref_solution") or ""), check_spec
                         )
                     if check_res.passed is not True:
-                        certifiable = False
-                        fail_note = f"Deterministic reference self-check failed for task {task_id!r}"
-                        if fail_note not in notes:
-                            notes.append(fail_note)
+                        self_check_fail_note = (
+                            f"Deterministic reference self-check failed for task {task_id!r}"
+                        )
 
                 public_data: dict[str, Any] = {"messages": messages}
                 if tools:
@@ -1384,25 +1605,89 @@ class NemoGymImporter:
                 if safe_meta:
                     public_data["metadata"] = safe_meta
 
-                public_task_entry = {
-                    "id": task_id,
-                    "split": split_name,
-                    "prompt": prompt,
-                    "data": public_data,
-                    "max_turns": 10,
-                }
-                if split_name == "train":
-                    public_train.append(public_task_entry)
-                elif split_name == "test":
-                    held_test.append(public_task_entry)
-                else:
-                    held_validation.append(public_task_entry)
+                self_leaking = _is_self_leaking_row(spec, prompt, public_data)
+                candidates.append(
+                    {
+                        "task_id": task_id,
+                        "split": split_name,
+                        "entry": {
+                            "id": task_id,
+                            "split": split_name,
+                            "prompt": prompt,
+                            "data": public_data,
+                            "max_turns": 10,
+                        },
+                        "answer_record": {
+                            "split": split_name,
+                            "spec": spec,
+                            "withheld_fields": hidden_cols,
+                        },
+                        "mode": mode,
+                        "row_deterministic": row_deterministic,
+                        "row_note": row_note,
+                        "self_check_fail_note": self_check_fail_note,
+                        "self_leaking": self_leaking,
+                    }
+                )
 
-                answers_map[task_id] = {
-                    "split": split_name,
-                    "spec": spec,
-                    "withheld_fields": hidden_cols,
-                }
+        notes: list[str] = []
+        valid_candidates = [c for c in candidates if not c["self_leaking"]]
+        if valid_candidates and len(valid_candidates) < len(candidates):
+            skipped_leaking = len(candidates) - len(valid_candidates)
+            surviving = valid_candidates
+            notes.append(
+                f"Skipped {skipped_leaking} self-leaking upstream row(s) where the prompt contained the answer verbatim"
+            )
+        else:
+            surviving = candidates
+
+        modes_seen: set[str] = set()
+        certifiable = True
+        has_judge_task = False
+
+        for item in surviving:
+            split_name = item["split"]
+            task_id = item["task_id"]
+            mode = item["mode"]
+            modes_seen.add(mode)
+            if not item["row_deterministic"]:
+                certifiable = False
+                if mode == "judge":
+                    has_judge_task = True
+                if item["row_note"] and item["row_note"] not in notes:
+                    notes.append(item["row_note"])
+            elif item["self_check_fail_note"]:
+                certifiable = False
+                if item["self_check_fail_note"] not in notes:
+                    notes.append(item["self_check_fail_note"])
+
+            if split_name == "train":
+                public_train.append(item["entry"])
+            elif split_name == "test":
+                held_test.append(item["entry"])
+            else:
+                held_validation.append(item["entry"])
+
+            answers_map[task_id] = item["answer_record"]
+
+        if public_train and not held_test and not held_validation and len(public_train) >= 2:
+            test_count = max(1, len(public_train) // 5)
+            scored = sorted(
+                range(len(public_train)),
+                key=lambda idx: hashlib.sha256(
+                    f"{ref.revision}:{public_train[idx]['id']}".encode("utf-8")
+                ).hexdigest(),
+            )
+            test_indices = set(scored[:test_count])
+            new_train: list[dict[str, Any]] = []
+            for idx, entry in enumerate(public_train):
+                if idx in test_indices:
+                    entry["split"] = "test"
+                    answers_map[entry["id"]]["split"] = "test"
+                    held_test.append(entry)
+                else:
+                    new_train.append(entry)
+            public_train = new_train
 
         if has_judge_task and LLM_JUDGE_NOTE not in notes:
             notes.insert(0, LLM_JUDGE_NOTE)
@@ -1421,7 +1706,12 @@ class NemoGymImporter:
 
         domain = _infer_domain(modes_seen, ref, probe)
         modalities = ("text", "tool")
-        title = _sanitize_title(f"NeMo Gym {ref.repo.split('/', 1)[1]}")
+        title_raw = (
+            f"NeMo Gym {ref.repo.split('/', 1)[1]} ({ref.subpath})"
+            if ref.subpath
+            else f"NeMo Gym {ref.repo.split('/', 1)[1]}"
+        )
+        title = _sanitize_title(title_raw)
         summary = _sanitize_summary(
             f"Imported NVIDIA NeMo Gym dataset {ref.repo}@{ref.revision[:12]}."
         )

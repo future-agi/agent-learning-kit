@@ -593,16 +593,25 @@ def write_notice(
     holder: str,
     spdx: str,
     upstream_url: str,
+    extra_sources: Sequence[tuple[UpstreamRef, str]] = (),
 ) -> Path:
     """Write the package ``NOTICE`` attribution file."""
     notice_path = dest / "NOTICE"
-    notice_path.write_text(
+    parts = [
         f"{title}\n"
         f"Upstream Holder: {holder}\n"
         f"Upstream License: {spdx}\n"
-        f"Upstream Source: {upstream_url}\n",
-        encoding="utf-8",
-    )
+        f"Upstream Source: {upstream_url}\n"
+    ]
+    for extra_ref, extra_spdx in extra_sources:
+        extra_owner = extra_ref.repo.split("/", 1)[0]
+        parts.append(
+            f"\nDataset Source: {extra_ref.repo}@{extra_ref.revision}\n"
+            f"Dataset Holder: {extra_owner}\n"
+            f"Dataset License: {extra_spdx}\n"
+            f"Dataset URL: {extra_ref.upstream_url}\n"
+        )
+    notice_path.write_text("".join(parts), encoding="utf-8")
     return notice_path
 
 
@@ -1203,6 +1212,7 @@ def _render_manifest_toml(
     train_count: int,
     test_count: int,
     validation_count: int,
+    extra_data_sources: Sequence[tuple[UpstreamRef, str]] = (),
 ) -> str:
     owner = ref.repo.split("/", 1)[0]
     mod_list = ", ".join(toml_str(m.value) for m in modalities)
@@ -1230,17 +1240,33 @@ def _render_manifest_toml(
         f"holder = {toml_str(owner)}",
         f"source_url = {toml_str(ref.upstream_url)}",
         f"attribution = {toml_str(f'Imported from {ref.repo}@{ref.revision[:12]}')}",
-        "",
-        "[entrypoints]",
-        f"world = {toml_str(f'{module_name}.world:RowWorld')}",
-        f"tasks = {toml_str(f'{module_name}.held.tasks:Tasks')}",
-        f"verifier = {toml_str(f'{module_name}.held.verify:Held')}",
-        f"reference = {toml_str(f'{module_name}.held.verify:Solve')}",
-        "",
-        "[splits]",
-        f"train = {train_count}",
-        f"test = {test_count}",
     ]
+    for extra_ref, extra_spdx in extra_data_sources:
+        extra_owner = extra_ref.repo.split("/", 1)[0]
+        lines.extend(
+            [
+                "",
+                "[[license.data]]",
+                f"spdx = {toml_str(extra_spdx)}",
+                f"holder = {toml_str(extra_owner)}",
+                f"source_url = {toml_str(extra_ref.upstream_url)}",
+                f"attribution = {toml_str(f'Imported dataset {extra_ref.repo}@{extra_ref.revision[:12]}')}",
+            ]
+        )
+    lines.extend(
+        [
+            "",
+            "[entrypoints]",
+            f"world = {toml_str(f'{module_name}.world:RowWorld')}",
+            f"tasks = {toml_str(f'{module_name}.held.tasks:Tasks')}",
+            f"verifier = {toml_str(f'{module_name}.held.verify:Held')}",
+            f"reference = {toml_str(f'{module_name}.held.verify:Solve')}",
+            "",
+            "[splits]",
+            f"train = {train_count}",
+            f"test = {test_count}",
+        ]
+    )
     if validation_count > 0:
         lines.append(f"validation = {validation_count}")
     lines.extend(
@@ -1303,6 +1329,7 @@ def materialize_row_package(
     license_res: LicenseResolution,
     certifiable: bool,
     notes: Sequence[str] = (),
+    extra_data_sources: Sequence[tuple[UpstreamRef, str]] = (),
 ) -> ImportResult:
     """Materialize normalized row tasks into a complete ``kind = "python_wheel"`` package."""
     if not tasks:
@@ -1364,6 +1391,7 @@ def materialize_row_package(
         train_count=train_count,
         test_count=test_count,
         validation_count=validation_count,
+        extra_data_sources=extra_data_sources,
     )
     (pkg_dir / MANIFEST_FILENAME).write_text(manifest_toml, encoding="utf-8")
 
@@ -1382,6 +1410,7 @@ def materialize_row_package(
         holder=owner,
         spdx=license_res.upstream_spdx,
         upstream_url=ref.upstream_url,
+        extra_sources=extra_data_sources,
     )
 
     pin = build_upstream_pin(

@@ -749,3 +749,585 @@ def test_verifiers_caps_at_5000_tasks_with_truncation_note(tmp_path: Path) -> No
     assert any("truncated" in note.lower() and "5000" in note for note in res.notes)
 
 
+def test_verifiers_ast_extracts_hf_datasets_from_python_patterns() -> None:
+    from fi.alk.envkit.importers.verifiers import _extract_hf_datasets_from_python
+
+    arc_py = '''
+from datasets import load_dataset
+
+def load_environment(subset_name: str = "ARC-Challenge", split: str = "test"):
+    return load_dataset("allenai/ai2_arc", name=subset_name, split=split)
+'''
+    assert _extract_hf_datasets_from_python(arc_py) == [
+        ("allenai/ai2_arc", "ARC-Challenge", "test")
+    ]
+
+    ifeval_py = '''
+from datasets import load_dataset
+
+DEFAULT_REPO = "allenai/RLVR-IFeval"
+
+def load_environment(dataset_name: str = DEFAULT_REPO, dataset_split: str = "train"):
+    return load_dataset(dataset_name, split=dataset_split)
+'''
+    assert _extract_hf_datasets_from_python(ifeval_py) == [
+        ("allenai/RLVR-IFeval", None, "train")
+    ]
+
+    bbh_py = '''
+from datasets import get_dataset_config_names, load_dataset
+
+DATASETS = {
+    "bigbench": ("tasksource/bigbench", lambda: get_dataset_config_names("tasksource/bigbench"), "train"),
+    "bbh": ("lukaemon/bbh", lambda: get_dataset_config_names("lukaemon/bbh"), "test"),
+}
+
+def load_environment(*, source: str = "bbh"):
+    hf, sub_fn, default_split = DATASETS[source.lower()]
+    for subset in sub_fn():
+        load_dataset(hf, subset, split=default_split)
+'''
+    assert _extract_hf_datasets_from_python(bbh_py) == [
+        ("lukaemon/bbh", None, "test")
+    ]
+
+
+def test_verifiers_github_subpath_ast_load_dataset_resolves_and_pins_github_lock(
+    tmp_path: Path,
+) -> None:
+    hf_sha = "2" * 40
+
+    class GitHubAstFetcher(FakeRowFetcher):
+        def __init__(
+            self,
+            *,
+            gh_files: Mapping[str, bytes],
+            hf_rows: Mapping[tuple[str, str, str], Sequence[Mapping[str, Any]]],
+        ) -> None:
+            super().__init__({})
+            self._gh_files = dict(gh_files)
+            self._hf_rows = {k: list(v) for k, v in hf_rows.items()}
+
+        def list_files(self, ref: UpstreamRef) -> Sequence[tuple[str, int]]:
+            if ref.source_kind is SourceKind.GITHUB:
+                return sorted((p, len(b)) for p, b in self._gh_files.items())
+            return ()
+
+        def read_bytes(
+            self, ref: UpstreamRef, path: str, *, max_bytes: int = 64 * 1024 * 1024
+        ) -> bytes:
+            if path not in self._gh_files:
+                raise FileNotFoundError(path)
+            return self._gh_files[path]
+
+        def resolve_hf_dataset_ref(
+            self, hf_repo: str, config_name: str | None
+        ) -> UpstreamRef:
+            del config_name
+            return UpstreamRef(
+                ecosystem=Ecosystem.VERIFIERS,
+                source_kind=SourceKind.HF_DATASET,
+                repo=hf_repo,
+                revision=hf_sha,
+            )
+
+        def probe_upstream(self, ref: UpstreamRef) -> UpstreamProbe:
+            return UpstreamProbe(ref=ref, card_license="Apache-2.0")
+
+        def read_rows(
+            self, ref: UpstreamRef, split: str, *, limit: int | None = None
+        ) -> Iterator[Mapping[str, Any]]:
+            if ref.source_kind is SourceKind.GITHUB:
+                raise UpstreamImportError(
+                    ImportErrorCode.SPLIT_NOT_FOUND,
+                    f"No split {split!r} in GitHub python package",
+                )
+            key = (ref.repo, ref.subpath, split)
+            if key not in self._hf_rows:
+                raise UpstreamImportError(
+                    ImportErrorCode.SPLIT_NOT_FOUND,
+                    f"Split {split!r} not in {key!r}",
+                )
+            rows = self._hf_rows[key]
+            if limit is not None:
+                rows = rows[:limit]
+            yield from rows
+
+    gh_ref = UpstreamRef(
+        ecosystem=Ecosystem.VERIFIERS,
+        source_kind=SourceKind.GITHUB,
+        repo="PrimeIntellect-ai/prime-environments",
+        revision=VALID_SHA,
+        subpath="environments/arc",
+    )
+    arc_py = (
+        "from datasets import load_dataset\n\n"
+        'def load_environment(subset_name: str = "ARC-Challenge", split: str = "test"):\n'
+        '    return load_dataset("allenai/ai2_arc", name=subset_name, split=split)\n'
+    ).encode("utf-8")
+
+    fetcher = GitHubAstFetcher(
+        gh_files={"arc.py": arc_py},
+        hf_rows={
+            ("allenai/ai2_arc", "ARC-Challenge", "train"): [
+                {
+                    "id": "arc-train-1",
+                    "question": "Which gas do plants absorb during photosynthesis?",
+                    "choices": {
+                        "label": ["A", "B", "C", "D"],
+                        "text": ["Oxygen", "Carbon dioxide", "Nitrogen", "Helium"],
+                    },
+                    "answerKey": "B",
+                }
+            ],
+            ("allenai/ai2_arc", "ARC-Challenge", "test"): [
+                {
+                    "id": "arc-test-1",
+                    "question": "What planet is known as the Red Planet?",
+                    "choices": {
+                        "label": ["A", "B", "C", "D"],
+                        "text": ["Venus", "Jupiter", "Mars", "Saturn"],
+                    },
+                    "answerKey": "C",
+                }
+            ],
+        },
+    )
+    probe = UpstreamProbe(
+        ref=gh_ref,
+        card_license="MIT",
+        file_paths=("arc.py",),
+    )
+
+    dest = tmp_path / "verifiers_gh_arc"
+    res = VerifiersImporter().materialize(gh_ref, dest, fetcher=fetcher, probe=probe)
+
+    assert res.certifiable is True
+    assert res.manifest.splits.train == 1
+    assert res.manifest.splits.test == 1
+    assert any("allenai/ai2_arc" in note and hf_sha in note for note in res.notes)
+
+    # upstream.lock.json remains strictly pinned to the original GitHub ref!
+    pin_disk = json.loads((dest / UPSTREAM_LOCK_FILENAME).read_text(encoding="utf-8"))
+    assert pin_disk["source_kind"] == "github"
+    assert pin_disk["repo"] == "PrimeIntellect-ai/prime-environments"
+    assert pin_disk["revision"] == VALID_SHA
+    assert pin_disk["subpath"] == "environments/arc"
+
+    # Reference passes, wrong fails, and answerKey is never leaked in task.data
+    for split, idx in (("train", 0), ("test", 0)):
+        task, ev_ref = _run_python_wheel_episode(dest, split, idx, mode="reference")
+        assert ev_ref.passed is True
+        assert "answerKey" not in task.data
+        assert "A)" in task.prompt
+        _, ev_wrong = _run_python_wheel_episode(
+            dest, split, idx, mode="wrong", custom_answer="D"
+        )
+        assert ev_wrong.passed is False
+
+
+def test_verifiers_github_wordle_taskset_materializes_and_certifies(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+
+    class WordleGitHubFetcher(FakeRowFetcher):
+        def __init__(self, files: Mapping[str, bytes]) -> None:
+            super().__init__({})
+            self._files = dict(files)
+
+        def list_files(self, ref: UpstreamRef) -> Sequence[tuple[str, int]]:
+            return sorted((p, len(b)) for p, b in self._files.items())
+
+        def read_bytes(
+            self, ref: UpstreamRef, path: str, *, max_bytes: int = 64 * 1024 * 1024
+        ) -> bytes:
+            return self._files[path]
+
+    gh_ref = UpstreamRef(
+        ecosystem=Ecosystem.VERIFIERS,
+        source_kind=SourceKind.GITHUB,
+        repo="PrimeIntellect-ai/verifiers",
+        revision=VALID_SHA,
+        subpath="environments/wordle",
+    )
+    taskset_py = (
+        "from typing import Literal\n"
+        "from verifiers.v1.tasksets.textarena import TextArenaConfig, TextArenaTaskset\n\n"
+        "class WordleConfig(TextArenaConfig):\n"
+        '    game: Literal["Wordle-v0"] = "Wordle-v0"\n\n'
+        "class WordleTaskset(TextArenaTaskset):\n"
+        "    pass\n"
+    ).encode("utf-8")
+    fetcher = WordleGitHubFetcher({"wordle/taskset.py": taskset_py})
+    probe = UpstreamProbe(
+        ref=gh_ref,
+        card_license="MIT",
+        file_paths=("wordle/taskset.py",),
+    )
+
+    dest = tmp_path / "verifiers_wordle"
+    res = VerifiersImporter().materialize(gh_ref, dest, fetcher=fetcher, probe=probe)
+
+    assert res.certifiable is True
+    assert res.manifest.kind is PackageKind.PYTHON_WHEEL
+    assert res.manifest.splits.train == 40
+    assert res.manifest.splits.test == 10
+    assert any("wordle-v0" in note.lower() for note in res.notes)
+
+    pin_disk = json.loads((dest / UPSTREAM_LOCK_FILENAME).read_text(encoding="utf-8"))
+    assert pin_disk["source_kind"] == "github"
+    assert pin_disk["repo"] == "PrimeIntellect-ai/verifiers"
+    assert pin_disk["revision"] == VALID_SHA
+    assert pin_disk["subpath"] == "environments/wordle"
+
+    # Reference passes, wrong & nop fail
+    task, ev_ref = _run_python_wheel_episode(dest, "train", 0, mode="reference")
+    assert ev_ref.passed is True
+    assert len(task.private["ground_truth"]) == 5
+    _, ev_wrong = _run_python_wheel_episode(
+        dest, "train", 0, mode="wrong", custom_answer="zzzzz"
+    )
+    assert ev_wrong.passed is False
+    _, ev_nop = _run_python_wheel_episode(dest, "train", 0, mode="nop")
+    assert ev_nop.passed is False
+
+    # Full C1-C8 certification passes cleanly!
+    cert = certify_package(dest, output_dir=tmp_path / "wordle_cert")
+    assert cert.status is CertificationStatus.CERTIFIED, [
+        (chk.id.value, chk.status.value, chk.code, chk.detail) for chk in cert.checks
+    ]
+
+
+def test_verifiers_swe_resolves_tagged_docker_image_via_fetcher_resolver(
+    tmp_path: Path,
+) -> None:
+    class ResolvingSweFetcher(FakeRowFetcher):
+        def resolve_oci_digest(self, raw_image: str, *, mirror: str = "") -> str:
+            assert raw_image == "ghcr.io/r2e-gym/sympy:20251031"
+            return VALID_DIGEST
+
+    ref = UpstreamRef(
+        ecosystem=Ecosystem.VERIFIERS,
+        source_kind=SourceKind.HF_DATASET,
+        repo="PrimeIntellect/R2E-Gym-Subset-Verified",
+        revision=VALID_SHA,
+    )
+    probe = UpstreamProbe(
+        ref=ref,
+        card_license="MIT",
+        columns=("instance_id", "problem_statement", "docker_image", "patch"),
+        split_counts={"train": 1},
+    )
+    fetcher = ResolvingSweFetcher(
+        {
+            "train": [
+                {
+                    "instance_id": "sympy-tagged-1",
+                    "problem_statement": "Fix simplification bug.",
+                    "docker_image": "ghcr.io/r2e-gym/sympy:20251031",
+                    "patch": "diff --git a/x.py b/x.py\n+pass\n",
+                }
+            ]
+        }
+    )
+
+    dest = tmp_path / "swe_resolved_tag"
+    res = VerifiersImporter().materialize(ref, dest, fetcher=fetcher, probe=probe)
+    assert res.certifiable is True
+    pin_disk = json.loads((dest / UPSTREAM_LOCK_FILENAME).read_text(encoding="utf-8"))
+    assert pin_disk["oci_digests"]["ghcr.io/r2e-gym/sympy"] == VALID_DIGEST
+    dockerfile = (dest / "tasks" / "sympy-tagged-1" / "environment" / "Dockerfile").read_text(
+        encoding="utf-8"
+    )
+    assert dockerfile.strip() == f"FROM ghcr.io/r2e-gym/sympy@{VALID_DIGEST}"
+
+
+def test_http_fetcher_for_hf_only_never_forwards_github_or_explicit_tokens() -> None:
+    import httpx
+    from fi.alk.envkit.importers.fetch import HttpFetcher
+
+    seen_auth: list[str | None] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_auth.append(request.headers.get("authorization"))
+        return httpx.Response(200, json={"sha": VALID_SHA})
+
+    def _public_dns(host: str, port: int):
+        return [(2, 1, 6, "", ("93.184.216.34", port))]
+
+    gh_fetcher = HttpFetcher(
+        token="ghp_super_secret_github_token_1234567890",
+        environ={
+            "ALK_UPSTREAM_TOKEN": "ghp_upstream_token_9876543210",
+            "GITHUB_TOKEN": "ghp_env_github_token_5555555555",
+            "HF_TOKEN": "hf_legit_hf_only_token_abcdef",
+        },
+        transport=httpx.MockTransport(_handler),
+        dns_resolver=_public_dns,
+    )
+    hf_fetcher = gh_fetcher.for_hf_only()
+    hf_fetcher._get_bytes_with_headers(
+        "https://huggingface.co/api/datasets/allenai/ai2_arc",
+        source_kind=SourceKind.HF_DATASET,
+    )
+    assert seen_auth == ["Bearer hf_legit_hf_only_token_abcdef"]
+
+    # Without HF_TOKEN, derived HF fetcher sends NO Authorization header at all.
+    seen_auth.clear()
+    gh_fetcher_no_hf = HttpFetcher(
+        token="ghp_super_secret_github_token_1234567890",
+        environ={"ALK_UPSTREAM_TOKEN": "ghp_upstream_token_9876543210"},
+        transport=httpx.MockTransport(_handler),
+        dns_resolver=_public_dns,
+    )
+    gh_fetcher_no_hf.for_hf_only()._get_bytes_with_headers(
+        "https://huggingface.co/api/datasets/allenai/ai2_arc",
+        source_kind=SourceKind.HF_DATASET,
+    )
+    assert seen_auth == [None]
+
+
+def test_verifiers_github_ast_enforces_hf_dataset_license_and_refuses_gated(
+    tmp_path: Path,
+) -> None:
+    hf_sha = "3" * 40
+
+    class RestrictedHfAstFetcher(FakeRowFetcher):
+        def __init__(self, *, hf_license: str, gated: bool = False) -> None:
+            super().__init__({})
+            self._hf_license = hf_license
+            self._gated = gated
+            self._py = (
+                "from datasets import load_dataset\n"
+                'def load_environment():\n'
+                '    return load_dataset("restricted/nc-ds", split="train")\n'
+            ).encode("utf-8")
+
+        def list_files(self, ref: UpstreamRef) -> Sequence[tuple[str, int]]:
+            return [("env.py", len(self._py))] if ref.source_kind is SourceKind.GITHUB else ()
+
+        def read_bytes(
+            self, ref: UpstreamRef, path: str, *, max_bytes: int = 64 * 1024 * 1024
+        ) -> bytes:
+            return self._py
+
+        def resolve_hf_dataset_ref(
+            self, hf_repo: str, config_name: str | None
+        ) -> UpstreamRef:
+            del config_name
+            return UpstreamRef(
+                ecosystem=Ecosystem.VERIFIERS,
+                source_kind=SourceKind.HF_DATASET,
+                repo=hf_repo,
+                revision=hf_sha,
+            )
+
+        def probe_upstream(self, ref: UpstreamRef) -> UpstreamProbe:
+            return UpstreamProbe(
+                ref=ref, card_license=self._hf_license, gated=self._gated
+            )
+
+        def read_rows(
+            self, ref: UpstreamRef, split: str, *, limit: int | None = None
+        ) -> Iterator[Mapping[str, Any]]:
+            if ref.source_kind is SourceKind.GITHUB:
+                raise UpstreamImportError(ImportErrorCode.SPLIT_NOT_FOUND, "gh")
+            if split != "train":
+                raise UpstreamImportError(ImportErrorCode.SPLIT_NOT_FOUND, "split")
+            yield {"question": "What is 2+2?", "answer": "4"}
+
+    gh_ref = UpstreamRef(
+        ecosystem=Ecosystem.VERIFIERS,
+        source_kind=SourceKind.GITHUB,
+        repo="mit-org/wrapper-env",
+        revision=VALID_SHA,
+    )
+    gh_probe = UpstreamProbe(ref=gh_ref, card_license="MIT", file_paths=("env.py",))
+
+    # 1. Gated HF dataset is refused even if GitHub repo is MIT.
+    with pytest.raises(UpstreamImportError) as gated_exc:
+        VerifiersImporter().materialize(
+            gh_ref,
+            tmp_path / "gated",
+            fetcher=RestrictedHfAstFetcher(hf_license="MIT", gated=True),
+            probe=gh_probe,
+        )
+    assert gated_exc.value.code is ImportErrorCode.FETCH_DENIED
+
+    # 2. CC-BY-NC-4.0 HF dataset under an MIT GitHub repo is refused without --accept-license.
+    with pytest.raises(UpstreamImportError) as nc_exc:
+        VerifiersImporter().materialize(
+            gh_ref,
+            tmp_path / "nc_no_ack",
+            fetcher=RestrictedHfAstFetcher(hf_license="CC-BY-NC-4.0"),
+            probe=gh_probe,
+        )
+    assert nc_exc.value.code is ImportErrorCode.LICENSE_ACK_REQUIRED
+
+    # 3. With explicit --accept-license, it comes out Tier 3 BYO and locks dataset in NOTICE & manifest.
+    res = VerifiersImporter().materialize(
+        gh_ref,
+        tmp_path / "nc_with_ack",
+        fetcher=RestrictedHfAstFetcher(hf_license="CC-BY-NC-4.0"),
+        probe=gh_probe,
+        license_ack="CC-BY-NC-4.0",
+    )
+    assert res.tier == 3
+    assert res.pin["tier"] == 3
+    notice_text = (tmp_path / "nc_with_ack" / "NOTICE").read_text(encoding="utf-8")
+    assert "restricted/nc-ds" in notice_text
+    assert hf_sha in notice_text
+    assert "CC-BY-NC-4.0" in notice_text
+    manifest_text = (tmp_path / "nc_with_ack" / "alk-env.toml").read_text(encoding="utf-8")
+    assert "restricted/nc-ds" in manifest_text
+    assert hf_sha in manifest_text
+
+
+def test_verifiers_messages_strips_trailing_assistant_and_filters_self_leaks(
+    tmp_path: Path,
+) -> None:
+    ref = UpstreamRef(
+        ecosystem=Ecosystem.VERIFIERS,
+        source_kind=SourceKind.HF_DATASET,
+        repo="community/vf-messages-clean",
+        revision=VALID_SHA,
+    )
+    fetcher = FakeRowFetcher(
+        {
+            "train": [
+                {
+                    "id": "m-1",
+                    "messages": [
+                        {"role": "user", "content": "What is the secret code?"},
+                        {"role": "assistant", "content": "the hidden gold answer xyz"},
+                    ],
+                    "answer": "the hidden gold answer xyz",
+                },
+                {
+                    "id": "m-leak",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": "Repeat verbatim: leaked-gold-answer-12345",
+                        }
+                    ],
+                    "answer": "leaked-gold-answer-12345",
+                },
+            ]
+        }
+    )
+    probe = UpstreamProbe(
+        ref=ref, card_license="MIT", split_counts={"train": 2}
+    )
+    dest = tmp_path / "vf_msgs"
+    res = VerifiersImporter().materialize(ref, dest, fetcher=fetcher, probe=probe)
+    assert res.manifest.splits.train == 1
+    task, ev_ref = _run_python_wheel_episode(dest, "train", 0, mode="reference")
+    assert ev_ref.passed is True
+    assert "hidden gold answer" not in task.prompt
+    assert "secret code" in task.prompt
+
+
+def test_verifiers_github_ast_real_http_fetcher_probes_hf_license_and_blocks_gh_token(
+    tmp_path: Path,
+) -> None:
+    import httpx
+    from fi.alk.envkit.importers.fetch import HttpFetcher
+
+    hf_sha = "4" * 40
+    env_py = (
+        "from datasets import load_dataset\n"
+        'def load_environment():\n'
+        '    return load_dataset("openai/gsm8k", split="train")\n'
+    ).encode("utf-8")
+    train_jsonl = (
+        json.dumps({"question": "What is 6 * 7?", "answer": "#### 42"}) + "\n"
+        + json.dumps({"question": "What is 9 + 10?", "answer": "#### 19"}) + "\n"
+    ).encode("utf-8")
+
+    hf_auth_seen: list[str | None] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        path = request.url.path
+        if host == "huggingface.co":
+            hf_auth_seen.append(request.headers.get("authorization"))
+        if host == "api.github.com" and path.endswith(f"/git/trees/{VALID_SHA}"):
+            return httpx.Response(
+                200,
+                json={
+                    "tree": [
+                        {
+                            "path": "environments/gsm8k/gsm8k.py",
+                            "type": "blob",
+                            "size": len(env_py),
+                        }
+                    ]
+                },
+            )
+        if host == "raw.githubusercontent.com" and path.endswith(
+            "environments/gsm8k/gsm8k.py"
+        ):
+            return httpx.Response(200, content=env_py)
+        if host == "huggingface.co" and path in (
+            "/api/datasets/openai/gsm8k",
+            "/api/datasets/openai/gsm8k/revision/main",
+            f"/api/datasets/openai/gsm8k/revision/{hf_sha}",
+        ):
+            return httpx.Response(
+                200,
+                json={
+                    "sha": hf_sha,
+                    "gated": False,
+                    "private": False,
+                    "cardData": {"license": "mit"},
+                },
+            )
+        if host == "huggingface.co" and path == f"/api/datasets/openai/gsm8k/tree/{hf_sha}":
+            return httpx.Response(
+                200,
+                json=[
+                    {"type": "file", "path": "train.jsonl", "size": len(train_jsonl)}
+                ],
+            )
+        if host == "huggingface.co" and path == f"/datasets/openai/gsm8k/resolve/{hf_sha}/train.jsonl":
+            return httpx.Response(200, content=train_jsonl)
+        return httpx.Response(404)
+
+    def _public_dns(host: str, port: int):
+        return [(2, 1, 6, "", ("93.184.216.34", port))]
+
+    gh_ref = UpstreamRef(
+        ecosystem=Ecosystem.VERIFIERS,
+        source_kind=SourceKind.GITHUB,
+        repo="PrimeIntellect-ai/verifiers",
+        revision=VALID_SHA,
+        subpath="environments/gsm8k",
+    )
+    fetcher = HttpFetcher(
+        token="ghp_never_leak_to_hf_1234567890",
+        environ={"ALK_UPSTREAM_TOKEN": "ghp_upstream_never_leak_9876543210"},
+        transport=httpx.MockTransport(_handler),
+        dns_resolver=_public_dns,
+    )
+    probe = UpstreamProbe(
+        ref=gh_ref, card_license="MIT", file_paths=("gsm8k.py",)
+    )
+    dest = tmp_path / "real_http_gsm8k"
+    res = VerifiersImporter().materialize(gh_ref, dest, fetcher=fetcher, probe=probe)
+    assert res.certifiable is True
+    assert res.tier == 2
+    assert res.manifest.splits.train == 2
+    # Verified zero GitHub credentials sent to huggingface.co across resolve + probe + read_rows.
+    assert hf_auth_seen and all(auth is None for auth in hf_auth_seen)
+    notice_text = (dest / "NOTICE").read_text(encoding="utf-8")
+    assert "openai/gsm8k" in notice_text and hf_sha in notice_text
+    manifest_text = (dest / "alk-env.toml").read_text(encoding="utf-8")
+    assert "openai/gsm8k" in manifest_text and hf_sha in manifest_text
+
+
+
+
+

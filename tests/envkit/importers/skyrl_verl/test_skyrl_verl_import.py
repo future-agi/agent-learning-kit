@@ -734,3 +734,106 @@ def test_skyrl_verl_caps_at_5000_tasks_with_truncation_note(tmp_path: Path) -> N
     assert any("truncated" in note.lower() and "5000" in note for note in res.notes)
 
 
+def test_skyrl_verl_sharegpt_conversations_format_withholding_and_certify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+    ref = UpstreamRef(
+        ecosystem=Ecosystem.SKYRL_VERL,
+        source_kind=SourceKind.HF_DATASET,
+        repo="NovaSky-AI/Sky-T1_data_17k",
+        revision=VALID_SHA,
+    )
+    leaked_ans = "alpha_beta_gamma_12345"
+    fetcher = FakeRowFetcher(
+        {
+            "train": [
+                {
+                    "system": "Think step by step and box your final answer.",
+                    "conversations": [
+                        {"from": "user", "value": "What is 6 * 7?"},
+                        {
+                            "from": "assistant",
+                            "value": (
+                                "<|begin_of_thought|>CANARY_SHAREGPT_THOUGHT_999<|end_of_thought|>"
+                                "<|begin_of_solution|>The product is \\boxed{42}.<|end_of_solution|>"
+                            ),
+                        },
+                    ],
+                },
+                {
+                    "conversations": [
+                        {"from": "human", "value": "Compute 3/4 + 1/4."},
+                        {"from": "gpt", "value": "Adding the fractions yields \\boxed{1}."},
+                    ],
+                },
+                {
+                    "conversations": [
+                        {"from": "user", "value": f"Repeat the token {leaked_ans} exactly."},
+                        {
+                            "from": "assistant",
+                            "value": f"<|begin_of_solution|>\\boxed{{{leaked_ans}}}<|end_of_solution|>",
+                        },
+                    ],
+                },
+                {
+                    "conversations": [
+                        {"from": "user", "value": "Empty assistant answer row."},
+                        {"from": "assistant", "value": "   "},
+                    ],
+                },
+            ],
+            "test": [
+                {
+                    "system": "Solve concisely.",
+                    "conversations": [
+                        {"from": "user", "value": "Name the largest ocean on Earth."},
+                        {
+                            "from": "assistant",
+                            "value": "<|begin_of_solution|>Pacific Ocean<|end_of_solution|>",
+                        },
+                    ],
+                }
+            ],
+        }
+    )
+    probe = UpstreamProbe(
+        ref=ref,
+        card_license="Apache-2.0",
+        tags=("skyrl",),
+        columns=("system", "conversations"),
+        split_counts={"train": 4, "test": 1},
+    )
+    assert get_importer(Ecosystem.SKYRL_VERL).detect(probe) == 0.95
+
+    dest = tmp_path / "sky_t1_pkg"
+    res = get_importer(Ecosystem.SKYRL_VERL).materialize(
+        ref, dest, fetcher=fetcher, probe=probe
+    )
+    assert res.certifiable is True
+    assert res.manifest.splits.train == 2
+    assert res.manifest.splits.test == 1
+    assert any("self-leaking" in note.lower() for note in res.notes)
+    assert any("empty" in note.lower() for note in res.notes)
+
+    _assert_no_canary_in_env_files_or_archive(
+        dest, tmp_path / "packed_sky_t1", [b"CANARY_SHAREGPT_THOUGHT_999", b"Pacific Ocean"]
+    )
+
+    for split, idx in (("train", 0), ("train", 1), ("test", 0)):
+        task, ev_ref = _run_python_wheel_episode(dest, split, idx, mode="reference")
+        assert ev_ref.passed is True
+        assert "conversations" not in task.data
+        assert "system" not in task.data
+        _, ev_wrong = _run_python_wheel_episode(
+            dest, split, idx, mode="wrong", custom_answer="\\boxed{-999}"
+        )
+        assert ev_wrong.passed is False
+
+    cert = certify_package(dest, output_dir=tmp_path / "cert_sky_t1")
+    assert cert.status is CertificationStatus.CERTIFIED, [
+        (chk.id.value, chk.status.value, chk.code, chk.detail) for chk in cert.checks
+    ]
+
+
+

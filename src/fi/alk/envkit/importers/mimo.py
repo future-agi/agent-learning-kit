@@ -424,6 +424,7 @@ def resolve_pinned_image(
     ref_digests: Mapping[str, str],
     image_lock: Mapping[str, str] | None = None,
     mirror: str | None = None,
+    fetcher: Fetcher | None = None,
 ) -> _PinnedImage:
     """Resolve a task's container image strictly to an immutable ``@sha256:<64hex>`` ref."""
     lock = load_image_lock() if image_lock is None else image_lock
@@ -498,6 +499,27 @@ def resolve_pinned_image(
             digest = ref_digests[repo_only]
             canonical_repo = repo_only
             lock_key = cleaned
+
+    if digest is None:
+        resolver = getattr(fetcher, "resolve_oci_digest", None)
+        if callable(resolver):
+            resolve_target = f"{MIMO_IMAGE_REPO}:{tag}" if tag is not None else cleaned
+            active_mirror = (
+                os.environ.get(MIRROR_ENV_VAR, "") if mirror is None else mirror
+            ).strip()
+            try:
+                resolved = resolver(resolve_target, mirror=active_mirror)
+            except (UpstreamImportError, ValueError, OSError) as exc:
+                raise UpstreamImportError(
+                    ImportErrorCode.DIGEST_REQUIRED,
+                    f"Unpinned image {cleaned!r} for task {task_id!r} could not be resolved to an immutable @sha256 digest: {exc}",
+                    "Pin the image digest in UpstreamRef.oci_digests or refresh mimo_templates/images.lock.json.",
+                ) from exc
+            if isinstance(resolved, str) and OCI_DIGEST_RE.fullmatch(resolved.strip()):
+                digest = resolved.strip()
+                if tag is None:
+                    canonical_repo = cleaned.rsplit(":", 1)[0]
+                    lock_key = cleaned
 
     if digest is None or not OCI_DIGEST_RE.fullmatch(digest):
         raise UpstreamImportError(
@@ -1081,6 +1103,7 @@ def _build_harbor_task(
         raw_image=raw_image,
         ref_digests=ref.oci_digests,
         image_lock=image_lock,
+        fetcher=fetcher,
     )
 
     task_files: dict[str, bytes] = {}
@@ -1555,27 +1578,79 @@ def _assign_deterministic_splits(
     return assignments, counts
 
 
+def _discover_domain_parquet_splits(
+    ref: UpstreamRef,
+    probe: UpstreamProbe | None,
+    repo_files: Mapping[str, int],
+) -> list[str]:
+    """Detect top-level ``<domain>.parquet`` (or ``<domain>/train.parquet``) splits when no standard splits exist."""
+    if probe is not None and any(
+        s.lower() in ("train", "validation", "test") and count > 0
+        for s, count in probe.split_counts.items()
+    ):
+        return []
+    if probe is not None and probe.split_counts:
+        return []
+
+    candidate_paths: list[str] = list(repo_files.keys())
+    if not candidate_paths and probe is not None:
+        candidate_paths = list(probe.file_paths)
+    if not candidate_paths:
+        return []
+
+    lower_paths = {p.lower() for p in candidate_paths}
+    lower_names = {PurePosixPath(p).name.lower() for p in candidate_paths}
+    matched = [
+        dom
+        for dom in _KNOWN_DOMAINS
+        if f"{dom}.parquet" in lower_paths
+        or f"{dom}/train.parquet" in lower_paths
+        or (ref.subpath and f"{dom}.parquet" in lower_names)
+    ]
+    if not matched:
+        return []
+
+    if ref.subpath:
+        sub_norm = ref.subpath.strip("/").lower()
+        sub_stem = (
+            PurePosixPath(sub_norm).stem if sub_norm.endswith(".parquet") else sub_norm
+        )
+        if sub_stem in matched:
+            return [sub_stem]
+    return matched
+
+
+_MAX_MIMO_HARBOR_TASKS: Final[int] = 1_500
+
+
 def _collect_rows(
     ref: UpstreamRef,
     fetcher: Fetcher,
     probe: UpstreamProbe | None,
+    *,
+    repo_files: Mapping[str, int] | None = None,
 ) -> tuple[list[_NormalizedRow], bool]:
-    probing_defaults = probe is None or not probe.split_counts
+    domain_parquet_splits = _discover_domain_parquet_splits(
+        ref, probe, repo_files or {}
+    )
+    probing_defaults = (probe is None or not probe.split_counts) and not domain_parquet_splits
     splits_to_try: list[str] = []
     split_budgets: dict[str, int] = {}
-    if not probing_defaults:
-        assert probe is not None
+    task_cap = min(MAX_IMPORT_TASKS, _MAX_MIMO_HARBOR_TASKS)
+    if probe is not None and probe.split_counts:
         if ref.subpath and ref.subpath in probe.split_counts:
             splits_to_try = [ref.subpath]
-            split_budgets = {ref.subpath: MAX_IMPORT_TASKS}
+            split_budgets = {ref.subpath: task_cap}
         else:
             preferred = [s for s in ("train", "test", "validation") if s in probe.split_counts]
             others = sorted(s for s in probe.split_counts if s not in preferred)
             splits_to_try = preferred + others
             split_budgets = allocate_split_budgets(
                 {s: probe.split_counts[s] for s in splits_to_try},
-                max_tasks=MAX_IMPORT_TASKS,
+                max_tasks=task_cap,
             )
+    elif domain_parquet_splits:
+        splits_to_try = list(domain_parquet_splits)
     else:
         if ref.subpath and ref.subpath.lower() in _KNOWN_DOMAINS:
             splits_to_try.append(ref.subpath.lower())
@@ -1587,14 +1662,15 @@ def _collect_rows(
     seen_slugs: set[str] = set()
     truncated = False
 
-    def _drain_split(split_name: str) -> int:
+    def _drain_split(split_name: str, *, cap_override: int | None = None) -> int:
         nonlocal truncated
-        remaining = MAX_IMPORT_TASKS - len(normalized)
-        split_cap = (
-            min(remaining, split_budgets[split_name])
-            if split_name in split_budgets
-            else remaining
-        )
+        remaining = task_cap - len(normalized)
+        if cap_override is not None:
+            split_cap = min(remaining, cap_override)
+        elif split_name in split_budgets:
+            split_cap = min(remaining, split_budgets[split_name])
+        else:
+            split_cap = remaining
         if split_cap <= 0:
             if not truncated:
                 try:
@@ -1618,14 +1694,15 @@ def _collect_rows(
             return 0
         except UpstreamImportError as exc:
             if is_split_not_found(exc) or (
-                probing_defaults and exc.code is ImportErrorCode.UPSTREAM_GONE
+                (probing_defaults or bool(domain_parquet_splits))
+                and exc.code is ImportErrorCode.UPSTREAM_GONE
             ):
                 return 0
             raise
 
         def _consume(raw_row: Mapping[str, Any], offset: int) -> bool:
             nonlocal added, truncated
-            if added >= split_cap or len(normalized) >= MAX_IMPORT_TASKS:
+            if added >= split_cap or len(normalized) >= task_cap:
                 truncated = True
                 return False
             item = _normalize_row(
@@ -1651,9 +1728,18 @@ def _collect_rows(
                     break
         return added
 
-    if not probing_defaults:
+    if probe is not None and probe.split_counts:
         for split_name in splits_to_try:
             _drain_split(split_name)
+    elif domain_parquet_splits:
+        for idx, dom_split in enumerate(splits_to_try):
+            splits_left = len(splits_to_try) - idx
+            remaining = task_cap - len(normalized)
+            fair_cap = max(1, (remaining + splits_left - 1) // splits_left) if remaining > 0 else 0
+            _drain_split(dom_split, cap_override=fair_cap)
+        if not normalized:
+            for candidate in ("train", "test", "validation"):
+                _drain_split(candidate)
     else:
         if ref.subpath and ref.subpath.lower() in _KNOWN_DOMAINS:
             _drain_split(ref.subpath.lower())
@@ -1835,15 +1921,32 @@ class MiMoImporter:
             license_ack=license_ack,
         )
 
-        rows, truncated = _collect_rows(ref, fetcher, probe)
-        split_map, split_counts = _assign_deterministic_splits(rows)
-
         try:
             repo_files = {
                 path: size for path, size in fetcher.list_files(ref)
             }
+        except UpstreamImportError as exc:
+            repo_files = {}
+            if exc.code is ImportErrorCode.SIZE_LIMIT:
+                list_top_level = getattr(fetcher, "list_top_level_files", None)
+                list_sample = getattr(fetcher, "list_files_sample", None)
+                try:
+                    if callable(list_top_level):
+                        repo_files = {
+                            path: size for path, size in list_top_level(ref)
+                        }
+                    elif callable(list_sample):
+                        repo_files = {
+                            path: size
+                            for path, size in list_sample(ref, max_items=1000)
+                        }
+                except Exception:
+                    repo_files = {}
         except Exception:
             repo_files = {}
+
+        rows, truncated = _collect_rows(ref, fetcher, probe, repo_files=repo_files)
+        split_map, split_counts = _assign_deterministic_splits(rows)
 
         image_lock = load_image_lock()
         built_tasks: list[_BuiltTask] = []

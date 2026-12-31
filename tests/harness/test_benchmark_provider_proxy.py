@@ -1490,3 +1490,305 @@ def test_benchmark_mcp_proxy_refuses_disallowed_paths_without_contacting_upstrea
         proxy.server_close()
         upstream.shutdown()
         upstream.server_close()
+
+
+def _compose_code_agent_benchmark_inputs(
+    tmp_path: Path,
+    *,
+    interface: dict[str, Any],
+) -> tuple[Path, Path, Path, Path, Path]:
+    tools = [
+        {
+            "name": "get_order_details",
+            "description": "Lookup order",
+            "parameters": {
+                "type": "object",
+                "properties": {"order_id": {"type": "string"}},
+            },
+            "mutates_state": False,
+        }
+    ]
+    releases_root, env_digest, suite_digest = build_benchmark_releases(
+        tmp_path, tools=tools
+    )
+    source_dir = tmp_path / "agent_src"
+    source_dir.mkdir()
+    (source_dir / "agent.py").write_text("from tools import get_order_details\n")
+    (source_dir / "tools.py").write_text("def get_order_details(order_id): return {}\n")
+
+    agent_config = {
+        "name": "code-agent",
+        "tools": [
+            {
+                "name": "get_order_details",
+                "description": "Lookup order",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"order_id": {"type": "string"}},
+                },
+            }
+        ],
+    }
+    agent_ref = {
+        "agent_definition_id": "agent-def-code",
+        "agent_version_id": "agent-ver-code",
+        "configuration_digest": SHA,
+        "connector": "mcp_client",
+        "agent_config_digest": SHA,
+        "provider_target_id": "code-agent",
+        "provider_digest": declared_digest(agent_config),
+    }
+    binding = AgentBindingV1.model_validate(
+        {
+            "schema_version": "futureagi.agent-binding.v1",
+            "digest": "sha256:" + ("0" * 64),
+            "agent": agent_ref,
+            "environment": {"digest": env_digest},
+            "mode": BindingMode.CANONICAL.value,
+        }
+    )
+    binding = binding.model_copy(update={"digest": object_digest(binding)})
+    manifest = seal_run_manifest(
+        {
+            "environment": [{"digest": env_digest, "name": "bench_test"}],
+            "suite": {"digest": suite_digest},
+            "binding": {"digest": binding.digest},
+            "agent": agent_ref,
+            "selection": {"scenario_keys": ["s1"], "trials": 1},
+            "simulator": {"llm": {"provider": "openai", "model": "gpt-test"}},
+            "scorer": {"alk_version": "test"},
+            "runtime": {"provider": "e2b", "image_name": "alk", "image_digest": SHA},
+        }
+    )
+    job = HarnessJob.model_validate(
+        {
+            "job_id": "job-bench-code",
+            "run_id": "run-bench-code",
+            "execution": "hosted",
+            "source": {
+                "kind": "github",
+                "visibility": "public",
+                "repository": "example/code-agent",
+                "ref": "main",
+                "commit_sha": "a" * 40,
+            },
+            "runtime": {"isolation": "dedicated_vm"},
+            "agent": {"connector": "mcp_client", "config": agent_config},
+            "metadata": {
+                "code_agent": {
+                    "runtime": {
+                        "language": "python",
+                        "start_command": ["python", "agent.py"],
+                        "interface": interface,
+                    },
+                    "tool_entrypoints": [
+                        {
+                            "mode": "import",
+                            "tool": "get_order_details",
+                            "module": "tools",
+                            "callable": "get_order_details",
+                        }
+                    ],
+                }
+            },
+        }
+    )
+    work = tmp_path / "code_work"
+    work.mkdir()
+    b_path = work / "binding.json"
+    m_path = work / "manifest.json"
+    j_path = work / "job.json"
+    b_path.write_text(json.dumps(binding.model_dump(mode="json")), encoding="utf-8")
+    m_path.write_text(json.dumps(manifest.model_dump(mode="json")), encoding="utf-8")
+    j_path.write_text(json.dumps(job.model_dump(mode="json")), encoding="utf-8")
+    return releases_root, b_path, m_path, j_path, source_dir
+
+
+@pytest.mark.parametrize(
+    "interface_extra",
+    [
+        {"include_tools": True},
+        {},
+    ],
+    ids=["explicit_true", "omitted_default"],
+)
+def test_benchmark_compose_forces_include_tools_false_for_code_agent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    interface_extra: dict[str, Any],
+) -> None:
+    """A3: benchmark-composed code agents always get include_tools=False in contract.json
+    so ChatTarget never forwards external tools or hits ObservationWorld.handle_tool_call."""
+    import random
+
+    from fi.alk.harness.chat_call_runner import HostedChatTarget
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.world.observation import ObservationWorld
+    from fi.simulate.agent.wrapper import AgentResponse
+
+    monkeypatch.setenv("ALK_PROCESS_ISOLATION", "required")
+    releases_root, b_path, m_path, j_path, source_dir = (
+        _compose_code_agent_benchmark_inputs(
+            tmp_path,
+            interface={
+                "kind": "http",
+                "port": 8080,
+                "health_path": "/health",
+                "path": "/chat",
+                **interface_extra,
+            },
+        )
+    )
+    out_dir = tmp_path / "code_work" / "bundle"
+    compose_bundle(
+        releases_root,
+        binding_path=b_path,
+        manifest_path=m_path,
+        job_path=j_path,
+        output=out_dir,
+        source=source_dir,
+    )
+    contract = AgentContract.model_validate_json(
+        (out_dir / "contract.json").read_text(encoding="utf-8")
+    )
+    assert contract.runtime is not None
+    assert contract.runtime.interface is not None
+    assert contract.runtime.interface.include_tools is False
+
+    seen_tools: list[list[Any]] = []
+
+    class _StubWrapper:
+        async def call(self, agent_input: Any) -> AgentResponse:
+            seen_tools.append(list(agent_input.tools or []))
+            if agent_input.tools:
+                # If external tools were forwarded, an agent might return an unexecuted tool
+                # call which would crash ObservationWorld.handle_tool_call.
+                return AgentResponse(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "call_1",
+                            "function": {
+                                "name": "get_order_details",
+                                "arguments": '{"order_id": "#W1"}',
+                            },
+                        }
+                    ],
+                )
+            return AgentResponse(content="Order #W1 is pending.")
+
+    world = ObservationWorld(0, random.Random(0), {})
+    target = HostedChatTarget(
+        wrapper=_StubWrapper(),
+        contract=contract,
+        world=world,  # type: ignore[arg-type]
+        scenario_key="s1",
+        scenario_id="s1",
+    )
+    reply = asyncio.run(target.say("Check my order #W1"))
+    assert reply == "Order #W1 is pending."
+    assert seen_tools == [[]]
+
+
+@pytest.mark.parametrize(
+    "isolation_value",
+    ["REQUIRED", " required ", "Required", "true", ""],
+)
+def test_benchmark_compose_requires_exact_alk_process_isolation_value(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    isolation_value: str,
+) -> None:
+    """A5: compose-time ALK_PROCESS_ISOLATION check must match privilege.py's exact == 'required'."""
+    from fi.alk.harness.releases import ReleaseError
+
+    monkeypatch.setenv("ALK_PROCESS_ISOLATION", isolation_value)
+    releases_root, b_path, m_path, j_path, source_dir = (
+        _compose_code_agent_benchmark_inputs(
+            tmp_path,
+            interface={
+                "kind": "http",
+                "port": 8080,
+                "health_path": "/health",
+                "path": "/chat",
+                "include_tools": False,
+            },
+        )
+    )
+    with pytest.raises(ReleaseError) as exc_info:
+        compose_bundle(
+            releases_root,
+            binding_path=b_path,
+            manifest_path=m_path,
+            job_path=j_path,
+            output=tmp_path / "code_work" / "bundle",
+            source=source_dir,
+        )
+    assert exc_info.value.code == "compose_unsupported"
+
+
+def test_benchmark_compose_routes_openai_agents_sdk_unreachable_function_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0 regression: OpenAI Agents SDK @function_tool entries marked mode='unreachable'
+    must still be routed into ALK_WORLD_DOOR_BINDINGS during benchmark composition."""
+    monkeypatch.setenv("ALK_PROCESS_ISOLATION", "required")
+    releases_root, b_path, m_path, j_path, source_dir = (
+        _compose_code_agent_benchmark_inputs(
+            tmp_path,
+            interface={
+                "kind": "http",
+                "port": 8080,
+                "health_path": "/health",
+                "path": "/chat",
+                "include_tools": False,
+            },
+        )
+    )
+    (source_dir / "agent.py").write_text(
+        "from agents import Agent, function_tool\n\n"
+        "@function_tool\n"
+        "def get_order_details(order_id: str) -> str:\n"
+        "    raise RuntimeError('unpatched')\n\n"
+        "agent = Agent(name='retail', tools=[get_order_details])\n",
+        encoding="utf-8",
+    )
+    job_doc = json.loads(j_path.read_text(encoding="utf-8"))
+    job_doc["metadata"]["code_agent"]["runtime"]["command"] = [
+        "python",
+        "-m",
+        "agent",
+    ]
+    job_doc["metadata"]["code_agent"]["tool_entrypoints"] = [
+        {
+            "tool": "get_order_details",
+            "mode": "unreachable",
+            "module": "agent",
+            "callable": "get_order_details",
+        }
+    ]
+    j_path.write_text(json.dumps(job_doc), encoding="utf-8")
+
+    out_dir = tmp_path / "code_work" / "bundle"
+    compose_bundle(
+        releases_root,
+        binding_path=b_path,
+        manifest_path=m_path,
+        job_path=j_path,
+        output=out_dir,
+        source=source_dir,
+    )
+    manifest_doc = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    agent_proc = next(
+        proc for proc in manifest_doc["processes"] if proc["name"] == "agent"
+    )
+    door_bindings = json.loads(agent_proc["environment"]["ALK_WORLD_DOOR_BINDINGS"])
+    assert any(
+        item["name"] == "get_order_details"
+        and item["module"] == "agent"
+        and item["callable"] == "get_order_details"
+        for item in door_bindings
+    )
+    assert agent_proc["environment"]["ALK_WORLD_DOOR_ROUTE"] == "mcp"
+    assert "world-mcp" in agent_proc["depends_on"]

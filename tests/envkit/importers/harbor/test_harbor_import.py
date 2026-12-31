@@ -1034,3 +1034,306 @@ def test_harbor_packed_tolerates_split_not_found_and_enforces_task_cap(
     assert any("truncated" in note.lower() for note in res.notes)
 
 
+def test_harbor_resolves_tagged_images_via_fetcher_resolver_and_rejects_without(
+    tmp_path: Path,
+) -> None:
+    class ResolvingFixtureFetcher(FixtureFetcher):
+        def __init__(
+            self,
+            *,
+            files: Mapping[str, bytes | str],
+            resolved_digests: Mapping[str, str],
+        ) -> None:
+            super().__init__(files=files)
+            self._resolved_digests = dict(resolved_digests)
+            self.calls: list[tuple[str, str]] = []
+
+        def resolve_oci_digest(self, raw_image: str, *, mirror: str = "") -> str:
+            self.calls.append((raw_image, mirror))
+            if raw_image in self._resolved_digests:
+                return self._resolved_digests[raw_image]
+            raise UpstreamImportError(
+                ImportErrorCode.DIGEST_REQUIRED,
+                f"Mock registry 404 for {raw_image!r}",
+            )
+
+    ref = _make_ref(
+        repo="harborframework/terminal-bench-2.0",
+        source_kind=SourceKind.GITHUB,
+    )
+    task_files = _sample_harbor_task_files(
+        "sampler",
+        split="train",
+        docker_image="alexgshaw/adaptive-rejection-sampler:20251031",
+        dockerfile="FROM python:3.12-slim\nRUN echo ok\n",
+    )
+    task_files["environment/docker-compose.yml"] = (
+        "services:\n"
+        "  worker:\n"
+        "    image: ghcr.io/org/helper:v1\n"
+    ).encode("utf-8")
+    repo_files = {f"tasks/sampler/{rel}": data for rel, data in task_files.items()}
+    probe = UpstreamProbe(
+        ref=ref,
+        card_license="Apache-2.0",
+        file_paths=tuple(sorted(repo_files.keys())),
+    )
+
+    # 1. FixtureFetcher WITHOUT resolve_oci_digest still fails closed with DIGEST_REQUIRED
+    plain_fetcher = FixtureFetcher(files=repo_files)
+    with pytest.raises(UpstreamImportError) as exc_plain:
+        HarborImporter().materialize(ref, tmp_path / "plain_fail", fetcher=plain_fetcher, probe=probe)
+    assert exc_plain.value.code is ImportErrorCode.DIGEST_REQUIRED
+
+    # 2. Fetcher WITH resolve_oci_digest resolves and rewrites task.toml, Dockerfile, compose, and upstream.lock.json
+    digest_c = "sha256:" + ("c" * 64)
+    resolving_fetcher = ResolvingFixtureFetcher(
+        files=repo_files,
+        resolved_digests={
+            "alexgshaw/adaptive-rejection-sampler:20251031": VALID_DIGEST,
+            "python:3.12-slim": ALT_DIGEST,
+            "ghcr.io/org/helper:v1": digest_c,
+        },
+    )
+    dest = tmp_path / "resolved_ok"
+    res = HarborImporter().materialize(ref, dest, fetcher=resolving_fetcher, probe=probe)
+
+    toml_doc = tomllib.loads((dest / "tasks" / "sampler" / "task.toml").read_text(encoding="utf-8"))
+    assert toml_doc["environment"]["docker_image"] == (
+        f"alexgshaw/adaptive-rejection-sampler@{VALID_DIGEST}"
+    )
+
+    df_text = (dest / "tasks" / "sampler" / "environment" / "Dockerfile").read_text(encoding="utf-8")
+    assert f"FROM python@{ALT_DIGEST}" in df_text
+
+    compose_text = (
+        dest / "tasks" / "sampler" / "environment" / "docker-compose.yml"
+    ).read_text(encoding="utf-8")
+    assert f"ghcr.io/org/helper@{digest_c}" in compose_text
+
+    pin_data = json.loads((dest / UPSTREAM_LOCK_FILENAME).read_text(encoding="utf-8"))
+    assert pin_data["oci_digests"]["alexgshaw/adaptive-rejection-sampler"] == VALID_DIGEST
+    assert pin_data["oci_digests"]["python"] == ALT_DIGEST
+    assert pin_data["oci_digests"]["ghcr.io/org/helper"] == digest_c
+    assert res.certifiable is True
+
+    # 3. Failing resolver still raises DIGEST_REQUIRED
+    failing_fetcher = ResolvingFixtureFetcher(files=repo_files, resolved_digests={})
+    with pytest.raises(UpstreamImportError) as exc_fail:
+        HarborImporter().materialize(ref, tmp_path / "resolver_fail", fetcher=failing_fetcher, probe=probe)
+    assert exc_fail.value.code is ImportErrorCode.DIGEST_REQUIRED
+
+
+def test_harbor_list_files_size_limit_falls_back_to_sample_and_drops_partial_task(
+    tmp_path: Path,
+) -> None:
+    """Large Harbor repos (>20k files) fall back to list_files_sample(max_items=2_000)
+    and drop trailing partial task directories truncated mid-task."""
+
+    class SampleFallbackFetcher(FixtureFetcher):
+        def __init__(self, files: dict[str, bytes]) -> None:
+            super().__init__(files=files)
+            self.sample_max_items: int | None = None
+
+        def list_files(self, ref: UpstreamRef) -> Sequence[tuple[str, int]]:
+            raise UpstreamImportError(
+                ImportErrorCode.SIZE_LIMIT,
+                "Upstream file count exceeded MAX_FILES (20000).",
+            )
+
+        def list_files_sample(
+            self, ref: UpstreamRef, *, max_items: int = 500
+        ) -> Sequence[tuple[str, int]]:
+            self.sample_max_items = max_items
+            return super().list_files(ref)[:max_items]
+
+    ref = _make_ref(repo="FineEnvs/MiMo-V2.6-RL-harbor-code")
+    repo_files: dict[str, bytes] = {
+        "LICENSE": b"Apache License\nVersion 2.0, January 2004\n",
+    }
+    for tid in ("task-001", "task-002"):
+        for rel, data in _sample_harbor_task_files(tid).items():
+            repo_files[f"tasks/{tid}/{rel}"] = data
+    # Trailing partial task truncated mid-task: has task.toml but missing instruction.md / prompt.txt.
+    repo_files["tasks/task-003-partial/task.toml"] = b'version = "1.0"\n'
+    repo_files["tasks/task-003-partial/environment/Dockerfile"] = (
+        f"FROM python@{VALID_DIGEST}\n".encode("utf-8")
+    )
+
+    fetcher = SampleFallbackFetcher(files=repo_files)
+    probe = UpstreamProbe(ref=ref, card_license="Apache-2.0")
+    dest = tmp_path / "sampled_harbor"
+    res = HarborImporter().materialize(ref, dest, fetcher=fetcher, probe=probe)
+
+    assert fetcher.sample_max_items == 2_000
+    assert (dest / "tasks" / "task-001" / "task.toml").is_file()
+    assert (dest / "tasks" / "task-002" / "task.toml").is_file()
+    assert not (dest / "tasks" / "task-003-partial").exists()
+    total = res.manifest.splits.train + res.manifest.splits.test + (res.manifest.splits.validation or 0)
+    assert total == 2
+    assert any("2,000" in note for note in res.notes)
+
+
+def test_harbor_quarantines_leaky_task_in_multi_task_repo_and_fails_closed_for_single_or_all_leaky(
+    tmp_path: Path,
+) -> None:
+    """Multi-task repos quarantine individual tasks with environment/<withheld_dir>/,
+    recomputing C7 split counts over surviving tasks, while 1-task and all-leaky repos
+    still fail closed with PATH_UNSAFE."""
+    ref = _make_ref(
+        repo="harborframework/terminal-bench-2.0",
+        source_kind=SourceKind.GITHUB,
+    )
+    probe = UpstreamProbe(ref=ref, card_license="Apache-2.0")
+
+    # 1. Multi-task repo: 2 clean tasks + 1 leaky task -> quarantines only leaky task
+    multi_files: dict[str, bytes] = {}
+    for tid in ("clean-one", "clean-two"):
+        for rel, data in _sample_harbor_task_files(tid).items():
+            multi_files[f"tasks/{tid}/{rel}"] = data
+    leaky_task = _sample_harbor_task_files(
+        "break-filter-js-from-html",
+        docker_image=f"ghcr.io/only-leaky/img@{ALT_DIGEST}",
+    )
+    leaky_task["environment/tests/test_outputs.py"] = b"assert True\n"
+    for rel, data in leaky_task.items():
+        multi_files[f"tasks/break-filter-js-from-html/{rel}"] = data
+
+    dest_multi = tmp_path / "multi_quarantine"
+    res = HarborImporter().materialize(
+        ref,
+        dest_multi,
+        fetcher=FixtureFetcher(files=multi_files),
+        probe=probe,
+    )
+    assert (dest_multi / "tasks" / "clean-one" / "task.toml").is_file()
+    assert (dest_multi / "tasks" / "clean-two" / "task.toml").is_file()
+    assert not (dest_multi / "tasks" / "break-filter-js-from-html").exists()
+    assert any(
+        "Skipped task 'break-filter-js-from-html': contains withheld directory under environment/ ('environment/tests/test_outputs.py')."
+        == note
+        for note in res.notes
+    )
+    # C7 split counts in alk-env.toml match surviving tasks (2, not 3).
+    assert res.manifest.splits.train + res.manifest.splits.test == 2
+    assert res.manifest.splits.train >= 1
+    assert res.manifest.splits.test >= 1
+    # Orphan OCI digest from quarantined task was NOT recorded in upstream.lock.json.
+    pin_data = json.loads((dest_multi / UPSTREAM_LOCK_FILENAME).read_text(encoding="utf-8"))
+    assert "ghcr.io/only-leaky/img" not in pin_data["oci_digests"]
+
+    # 2. Single-task leaky repo -> STILL fails closed with PATH_UNSAFE
+    single_leaky = {
+        f"tasks/only-leaky/{rel}": data for rel, data in leaky_task.items()
+    }
+    with pytest.raises(UpstreamImportError) as exc_single:
+        HarborImporter().materialize(
+            ref,
+            tmp_path / "single_leaky",
+            fetcher=FixtureFetcher(files=single_leaky),
+            probe=probe,
+        )
+    assert exc_single.value.code is ImportErrorCode.PATH_UNSAFE
+
+    # 3. Multi-task repo where ALL tasks are leaky -> STILL fails closed with PATH_UNSAFE
+    all_leaky: dict[str, bytes] = {}
+    for tid, bad_rel in (
+        ("leaky-a", "environment/tests/test_outputs.py"),
+        ("leaky-b", "environment/solution/solve.sh"),
+    ):
+        tfiles = _sample_harbor_task_files(tid)
+        tfiles[bad_rel] = b"leaked\n"
+        for rel, data in tfiles.items():
+            all_leaky[f"tasks/{tid}/{rel}"] = data
+    with pytest.raises(UpstreamImportError) as exc_all:
+        HarborImporter().materialize(
+            ref,
+            tmp_path / "all_leaky",
+            fetcher=FixtureFetcher(files=all_leaky),
+            probe=probe,
+        )
+    assert exc_all.value.code is ImportErrorCode.PATH_UNSAFE
+
+
+def test_harbor_quarantines_secret_fixture_task_in_multi_task_repo_and_fails_closed_for_single(
+    tmp_path: Path,
+) -> None:
+    """Multi-task Harbor repos quarantine tasks containing secret-like fixture patterns
+    (e.g., sanitize-git-repo), recomputing splits over surviving tasks, while 1-task and
+    all-secret repos still fail closed."""
+    ref = _make_ref(
+        repo="harborframework/terminal-bench-2.0",
+        source_kind=SourceKind.GITHUB,
+    )
+    probe = UpstreamProbe(ref=ref, card_license="Apache-2.0")
+    fake_sk = "sk-" + "a1B2c3D4e5F6g7H8i9J0k1L2"
+
+    # 1. Multi-task repo: 2 clean tasks + 1 secret-fixture task -> quarantines only offending task
+    multi_files: dict[str, bytes] = {}
+    for tid in ("clean-alpha", "clean-beta"):
+        for rel, data in _sample_harbor_task_files(tid).items():
+            multi_files[f"tasks/{tid}/{rel}"] = data
+    secret_task = _sample_harbor_task_files(
+        "sanitize-git-repo",
+        docker_image=f"ghcr.io/only-secret/img@{ALT_DIGEST}",
+    )
+    secret_task["tests/test_outputs.py"] = (
+        f'def test_scrubbed():\n    assert "{fake_sk}" not in open("/app/repo.txt").read()\n'
+    ).encode("utf-8")
+    for rel, data in secret_task.items():
+        multi_files[f"tasks/sanitize-git-repo/{rel}"] = data
+
+    dest_multi = tmp_path / "multi_secret_quarantine"
+    res = HarborImporter().materialize(
+        ref,
+        dest_multi,
+        fetcher=FixtureFetcher(files=multi_files),
+        probe=probe,
+    )
+    assert (dest_multi / "tasks" / "clean-alpha" / "task.toml").is_file()
+    assert (dest_multi / "tasks" / "clean-beta" / "task.toml").is_file()
+    assert not (dest_multi / "tasks" / "sanitize-git-repo").exists()
+    assert any(
+        "Skipped task 'sanitize-git-repo': contains secret-like fixture pattern in 'tests/test_outputs.py'."
+        == note
+        for note in res.notes
+    )
+    assert res.manifest.splits.train + res.manifest.splits.test == 2
+    assert res.manifest.splits.train >= 1
+    assert res.manifest.splits.test >= 1
+    pin_data = json.loads((dest_multi / UPSTREAM_LOCK_FILENAME).read_text(encoding="utf-8"))
+    assert "ghcr.io/only-secret/img" not in pin_data["oci_digests"]
+
+    # 2. Single-task secret repo -> STILL fails closed with INTEGRITY_MISMATCH
+    single_secret = {
+        f"tasks/sanitize-git-repo/{rel}": data for rel, data in secret_task.items()
+    }
+    with pytest.raises(UpstreamImportError) as exc_single:
+        HarborImporter().materialize(
+            ref,
+            tmp_path / "single_secret",
+            fetcher=FixtureFetcher(files=single_secret),
+            probe=probe,
+        )
+    assert exc_single.value.code is ImportErrorCode.INTEGRITY_MISMATCH
+
+    # 3. Multi-task repo where ALL tasks contain secrets -> STILL fails closed
+    all_secret: dict[str, bytes] = {}
+    for tid in ("sec-a", "sec-b"):
+        tfiles = _sample_harbor_task_files(tid)
+        tfiles["tests/test_outputs.py"] = f'TOKEN = "{fake_sk}"\n'.encode("utf-8")
+        for rel, data in tfiles.items():
+            all_secret[f"tasks/{tid}/{rel}"] = data
+    with pytest.raises(UpstreamImportError) as exc_all:
+        HarborImporter().materialize(
+            ref,
+            tmp_path / "all_secret",
+            fetcher=FixtureFetcher(files=all_secret),
+            probe=probe,
+        )
+    assert exc_all.value.code is ImportErrorCode.INTEGRITY_MISMATCH
+
+
+
+
+

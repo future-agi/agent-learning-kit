@@ -856,3 +856,247 @@ def test_nemo_gym_tolerates_split_not_found_and_caps_5000_tasks(tmp_path: Path) 
     assert any("truncated" in note.lower() and "5000" in note for note in res.notes)
 
 
+def test_nemo_gym_github_subpath_data_example_jsonl_math_and_code_gen(
+    tmp_path: Path,
+) -> None:
+    # 1. NVIDIA-NeMo/Gym#resources_servers/math_with_judge -> data/example.jsonl (deterministic math)
+    math_ref = UpstreamRef(
+        ecosystem=Ecosystem.NEMO_GYM,
+        source_kind=SourceKind.GITHUB,
+        repo="NVIDIA-NeMo/Gym",
+        revision=VALID_SHA,
+        subpath="resources_servers/math_with_judge",
+    )
+    math_rows = [
+        {
+            "responses_create_params": {
+                "input": [
+                    {
+                        "role": "user",
+                        "content": "Solve the math problem and put your answer in \\boxed{}: What is 16 + 16?",
+                    }
+                ]
+            },
+            "question": "What is 16 + 16?",
+            "expected_answer": "32",
+        },
+        {
+            "responses_create_params": {
+                "input": [
+                    {
+                        "role": "user",
+                        "content": "Solve the math problem and put your answer in \\boxed{}: What is 7 * 6?",
+                    }
+                ]
+            },
+            "question": "What is 7 * 6?",
+            "expected_answer": "42",
+        },
+    ]
+    math_jsonl = "\n".join(json.dumps(r) for r in math_rows).encode("utf-8")
+    # Excluded files (rollouts/metrics/config/lock) must be ignored.
+    math_files = {
+        "data/example.jsonl": math_jsonl,
+        "data/example_rollouts.jsonl": b'{"bad": true}\n',
+        "data/example_metrics.jsonl": b'{"bad": true}\n',
+        "data/materialized_inputs.jsonl": b'{"bad": true}\n',
+        "data/trajectory.jsonl": b'{"bad": true}\n',
+        "package.json": b'{"name": "ignored"}',
+        "uv.lock": b"lock",
+    }
+    math_fetcher = FakeFetcher(rows_by_split={}, files=math_files)
+    math_probe = UpstreamProbe(
+        ref=math_ref,
+        card_license="Apache-2.0",
+        file_paths=tuple(sorted(math_files.keys())),
+    )
+
+    math_dest = tmp_path / "nemo_gh_math"
+    math_res = NemoGymImporter().materialize(
+        math_ref, math_dest, fetcher=math_fetcher, probe=math_probe
+    )
+    assert math_res.certifiable is True
+    assert math_res.manifest.domain is env_manifest.EnvDomain.MATH
+    assert math_res.manifest.splits.train == 1
+    assert math_res.manifest.splits.test == 1
+    assert math_res.pin["subpath"] == "resources_servers/math_with_judge"
+
+    cert_result = env_certify.certify_package(
+        math_dest,
+        output_dir=tmp_path / "nemo_gh_math_cert",
+        hosted=False,
+        environ={"ALK_HANDLER_ISOLATION": "process"},
+    )
+    assert cert_result.status is env_certify.CertificationStatus.CERTIFIED
+
+    # 2. NVIDIA-NeMo/Gym#resources_servers/code_gen -> data/example.jsonl with unit_tests
+    code_ref = UpstreamRef(
+        ecosystem=Ecosystem.NEMO_GYM,
+        source_kind=SourceKind.GITHUB,
+        repo="NVIDIA-NeMo/Gym",
+        revision=VALID_SHA,
+        subpath="resources_servers/code_gen",
+    )
+    code_rows = [
+        {
+            "responses_create_params": {
+                "input": [
+                    {
+                        "role": "user",
+                        "content": "Write a Python function to reverse a string.",
+                    }
+                ]
+            },
+            "verifier_metadata": {
+                "unit_tests": {
+                    "inputs": ["CANARY_UNIT_TEST_INPUT_123"],
+                    "outputs": ["CANARY_UNIT_TEST_OUTPUT_456"],
+                }
+            },
+            "hash_id": "abc123def456",
+            "dataset": "taco",
+            "source": "codeforces",
+        },
+        {
+            "responses_create_params": {
+                "input": [
+                    {
+                        "role": "user",
+                        "content": "Write a Python function to compute factorial.",
+                    }
+                ]
+            },
+            "verifier_metadata": {
+                "unit_tests": {
+                    "inputs": ["5\n"],
+                    "outputs": ["120\n"],
+                }
+            },
+            "hash_id": "def789ghi012",
+            "dataset": "taco",
+            "source": "codeforces",
+        },
+    ]
+    code_files = {
+        "data/example.jsonl": "\n".join(json.dumps(r) for r in code_rows).encode("utf-8"),
+    }
+    code_fetcher = FakeFetcher(rows_by_split={}, files=code_files)
+    code_probe = UpstreamProbe(
+        ref=code_ref,
+        card_license="Apache-2.0",
+        file_paths=tuple(sorted(code_files.keys())),
+    )
+
+    code_dest = tmp_path / "nemo_gh_code"
+    code_res = NemoGymImporter().materialize(
+        code_ref, code_dest, fetcher=code_fetcher, probe=code_probe
+    )
+    assert code_res.certifiable is False
+    assert code_res.manifest.domain is env_manifest.EnvDomain.CODING
+    assert code_res.manifest.splits.train == 1
+    assert code_res.manifest.splits.test == 1
+    assert LLM_JUDGE_NOTE not in code_res.notes
+    assert any("code-execution" in note.lower() for note in code_res.notes)
+
+    # Verify unit_tests canaries never leak into public environment files
+    selection = env_files.select(code_dest, code_res.manifest)
+    for decision in selection.environment_files:
+        text = decision.source_path.read_text(encoding="utf-8")
+        assert "CANARY_UNIT_TEST_INPUT_123" not in text
+        assert "CANARY_UNIT_TEST_OUTPUT_456" not in text
+
+    # Verifier returns passed=None cleanly for mode="code"
+    assert code_res.manifest.entrypoints is not None
+    tasks_cls = _load_generated_entrypoint(code_dest, code_res.manifest.entrypoints.tasks or "")
+    verifier_cls = _load_generated_entrypoint(code_dest, code_res.manifest.entrypoints.verifier or "")
+    task = tasks_cls().task("train", 0)
+    ev = verifier_cls().verify(
+        FinishedRun(task=task, state={"submitted": True, "answer": "print(1)"}, calls=(), messages=())
+    )
+    assert ev.passed is None
+    assert "code" in ev.reason.lower()
+
+
+def test_nemo_gym_skips_self_leaking_math_rows_and_passes_c5_c7_certification(
+    tmp_path: Path,
+) -> None:
+    ref = _make_ref("nvidia/Nemotron-RL-math-OpenMathReasoning")
+    leaked_expr = "2*x^2 + 5*x - 17"  # >= 12 chars appearing verbatim in prompt
+    rows = {
+        "train": [
+            {
+                "id": "good-1",
+                "agent_ref": {"name": "math_with_code_simple_agent"},
+                "responses_create_params": {
+                    "input": [{"role": "user", "content": "Compute 13 * 17."}]
+                },
+                "expected_answer": "221",
+            },
+            {
+                "id": "self-leak-0199",
+                "agent_ref": {"name": "math_with_code_simple_agent"},
+                "responses_create_params": {
+                    "input": [
+                        {
+                            "role": "user",
+                            "content": f"Verify that the simplified polynomial is {leaked_expr} and write it in \\boxed{{}}.",
+                        }
+                    ]
+                },
+                "expected_answer": leaked_expr,
+            },
+            {
+                "id": "good-2",
+                "agent_ref": {"name": "math_with_code_simple_agent"},
+                "responses_create_params": {
+                    "input": [{"role": "user", "content": "Compute 100 + 234."}]
+                },
+                "expected_answer": "334",
+            },
+        ],
+        "test": [
+            {
+                "id": "good-test-1",
+                "agent_ref": {"name": "math_with_code_simple_agent"},
+                "responses_create_params": {
+                    "input": [{"role": "user", "content": "Compute 9 * 9."}]
+                },
+                "expected_answer": "81",
+            }
+        ],
+    }
+    probe = UpstreamProbe(
+        ref=ref,
+        card_license="cc-by-4.0",
+        tags=("nemo-gym", "math"),
+        columns=("responses_create_params", "expected_answer"),
+        split_counts={"train": 3, "test": 1},
+    )
+    dest = tmp_path / "nemo_self_leak_pkg"
+    res = NemoGymImporter().materialize(
+        ref, dest, fetcher=FakeFetcher(rows_by_split=rows), probe=probe
+    )
+    assert res.certifiable is True
+    assert res.manifest.splits.train == 2
+    assert res.manifest.splits.test == 1
+    assert any(
+        "Skipped 1 self-leaking upstream row(s) where the prompt contained the answer verbatim"
+        in note
+        for note in res.notes
+    )
+
+    cert = env_certify.certify_package(
+        dest,
+        output_dir=tmp_path / "nemo_self_leak_cert",
+        hosted=False,
+        environ={"ALK_HANDLER_ISOLATION": "process"},
+    )
+    assert cert.status is env_certify.CertificationStatus.CERTIFIED, [
+        (chk.id.value, chk.status.value, chk.code, chk.detail)
+        for chk in cert.checks
+        if chk.status is not env_certify.CheckStatus.PASSED
+    ]
+
+
+
+

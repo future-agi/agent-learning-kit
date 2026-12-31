@@ -3717,9 +3717,7 @@ async def run_job(
             candidate_suite = bundle_dir / "suite_release.tar.gz"
             if candidate_suite.is_file():
                 benchmark_suite_path = candidate_suite
-            elif (bundle_dir / "scenarios").is_dir() or (
-                bundle_dir / "user_simulator"
-            ).is_dir():
+            elif (bundle_dir / "verifier").exists():
                 benchmark_suite_path = bundle_dir
             pinned_suite_digest = (
                 getattr(job, "benchmark_suite_digest", None)
