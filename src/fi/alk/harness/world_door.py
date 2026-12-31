@@ -193,7 +193,16 @@ def unwrap_tool_result(result: Any, *, max_depth: int = 4) -> Any:
                 try:
                     parsed = json.loads(stripped)
                 except (ValueError, RecursionError):
-                    parsed = None
+                    try:
+                        parsed = ast.literal_eval(stripped)
+                    except (
+                        ValueError,
+                        SyntaxError,
+                        TypeError,
+                        RecursionError,
+                        MemoryError,
+                    ):
+                        parsed = None
                 if isinstance(parsed, Mapping):
                     current = parsed
                     continue
@@ -203,13 +212,12 @@ def unwrap_tool_result(result: Any, *, max_depth: int = 4) -> Any:
 
 def door_failure(result: Any) -> str | None:
     """The proxy's own failure answer when `result` is it (`{"detail": <code>}`, with anything the agent's tool kept
-    beside it, including wrapped `{"output": ...}`, JSON string, or framework message repr envelopes), else None."""
+    beside it, including wrapped `{"output": ...}`, JSON/Python dict repr string, or framework message repr envelopes),
+    else None."""
     unwrapped = unwrap_tool_result(result)
-    if (
-        isinstance(unwrapped, Mapping)
-        and unwrapped.get("detail") in _DOOR_FAILURE_DETAILS
-    ):
-        return str(unwrapped["detail"])
+    detail = unwrapped.get("detail") if isinstance(unwrapped, Mapping) else None
+    if isinstance(detail, str) and detail in _DOOR_FAILURE_DETAILS:
+        return detail
     return None
 
 

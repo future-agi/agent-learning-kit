@@ -2065,6 +2065,11 @@ def test_door_failure_unwraps_wrapped_nested_and_framework_repr_envelopes():
         "name='run_sql' tool_call_id='call_2'"
     )
     assert world_door.door_failure(double_quoted_repr) == world_door.UPSTREAM_TIMEOUT
+    assert world_door.door_failure("{'detail': 'tool_world_failed'}") == world_door.WORLD_FAILED
+    assert (
+        world_door.door_failure({"output": "{'detail': 'tool_world_failed'}"})
+        == world_door.WORLD_FAILED
+    )
 
     # Bounded unwrapping: nesting past max_depth stops cleanly without raising.
     deep: dict[str, object] = {"detail": world_door.WORLD_FAILED}
@@ -2072,13 +2077,17 @@ def test_door_failure_unwraps_wrapped_nested_and_framework_repr_envelopes():
         deep = {"output": deep}
     assert world_door.door_failure(deep) is None
 
-    # Plain success payloads remain None.
+    # Plain success payloads (including non-string/unhashable detail values) remain None.
     for benign in (
         {"ok": True, "rows": [{"id": 1}]},
         {"output": {"result": "ok"}},
         {"output": 'content=\'{"ok": true}\' name=\'run_sql\' tool_call_id=\'call_1\''},
         'content=\'{"ok": true}\' name=\'run_sql\' tool_call_id=\'call_1\'',
         {"detail": "some_other_detail"},
+        {"detail": {"reason": "ok"}},
+        {"detail": [{"loc": ["body"], "msg": "bad"}]},
+        {"output": {"detail": {"reason": "ok"}}},
+        '{"detail": [1]}',
         "plain string",
         None,
     ):
@@ -2102,6 +2111,8 @@ def test_wrapped_door_failure_marks_file_trace_and_callback_self_report_failed(m
         {"output": {"output": {"detail": world_door.WORLD_FAILED}}},
         {"output": repr_payload},
         repr_payload,
+        "{'detail': 'tool_world_failed'}",
+        {"output": "{'detail': 'tool_world_failed'}"},
     ]
 
     records = [
@@ -2154,6 +2165,8 @@ def test_plain_success_results_remain_ok_in_file_trace_and_callback_self_report(
         {"ok": True, "rows": [{"id": 1}]},
         {"output": {"result": "ok"}},
         {"output": 'content=\'{"ok": true}\' name=\'run_sql\' tool_call_id=\'call_1\''},
+        {"detail": {"reason": "ok"}},
+        {"detail": [{"loc": ["body"], "msg": "bad"}]},
     ]
 
     records = [
