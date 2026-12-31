@@ -18,7 +18,11 @@ def tuples(value: Any) -> Any:
 
 
 async def main() -> None:
-    from .checks import check_namespace
+    from .checks import (
+        VoiceRefNormalizedWorld,
+        check_namespace,
+        normalize_voice_ref_value,
+    )
     from .isolated_process import CHANNEL_FD_ENV
     from .world.errors import (
         WorldError,
@@ -75,10 +79,16 @@ async def main() -> None:
             "__builtins__": guarded_builtins(allowed=allowed_imports),
         }
         exec(compile(payload["source"], "<scenario-phase>", "exec"), namespace)  # noqa: S102 - isolated scenario execution
+        voice_refs = tuple(payload.get("voice_refs") or ())
+        check_handle: Any = (
+            VoiceRefNormalizedWorld(handle, voice_refs) if voice_refs else handle
+        )
         with ExitStack() as stack:
-            args: list[Any] = [handle]
+            args: list[Any] = [check_handle]
             if "calls" in payload:
                 calls = tuple(Call(**call) for call in payload["calls"])
+                if voice_refs:
+                    calls = normalize_voice_ref_value(calls, voice_refs)
                 args.append(stack.enter_context(check_calls(calls)))
             if "reference" in payload:
                 args.append(payload["reference"])

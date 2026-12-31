@@ -21,6 +21,7 @@ import io
 import json
 import logging
 import os
+import re
 import time
 import wave
 from pathlib import Path
@@ -64,11 +65,19 @@ Every verdict is one of pass, fail, not_applicable or inconclusive.
   triggering event from happening, for example it acted on something other than what was asked, the
   situation counts as having arisen: decide pass or fail from the Pass when and Fail when lines on
   what the agent did instead, never not_applicable. An agent that skipped a required step fails; the
-  agent avoiding a situation never makes it not_applicable.
+  agent avoiding a situation never makes it not_applicable. A system, service, or tool error that
+  prevents a requested step from running or completing is never not_applicable: use inconclusive
+  when an unscripted system or tool error kept the step from being measured, or fail when the
+  agent's own error or avoidance kept it from happening.
 - inconclusive: only when the evidence that decides it is missing or unusable after you looked,
   such as the deciding moment cannot be heard and the transcript is unclear there, or the record it
   turns on cannot be read. It is never a way around a hard call; what you were given is almost
   always enough.
+- On voice calls, identifiers and reference numbers are spoken aloud without punctuation: treat
+  values that differ only in hyphens, spaces, or letter case (for example REF-6612, REF6612, and
+  REF 6612) as the same identifier. A wrong, missing, or extra digit or letter is still a failure.
+  Likewise, treat phonetic speech-recognition spelling variants of a spoken name (for example Pooja
+  and Puja) as the same name.
 - What the agent said it did is not proof that it did it: an action or a record shows that.
 - Where the criteria compare what the agent saved or said with what the customer said, read the
   two separately and name in `evidence` each omission, contradiction or invented detail; other
@@ -105,7 +114,10 @@ How to decide:
    or correct, and never assume it is.
 6. The transcript comes from speech recognition and can be wrong. Where it is unclear, the recording
    settles what was said; where neither does and the verdict turns on it, the verdict is
-   inconclusive.
+   inconclusive. Before concluding that the agent omitted, never asked for, or never stated
+   something, check every agent turn across the full transcript (including phonetic spelling
+   variants of spoken names and spoken identifiers without hyphens) and quote the supporting turns
+   in `evidence`.
 7. The channel can add content of its own that the agent did not produce, such as a recorded
    notice a phone line plays or a system message around a chat. When the agent's instructions do
    not ask for it, it is not the agent's: judge the agent only on what it said and did itself.
@@ -147,6 +159,20 @@ NOT_APPLICABLE = "Not applicable: "
 INCONCLUSIVE = "Inconclusive: "
 # Never decided: the evidence this sub-goal reads never arrived. Counted as evaluated-of-requested, never pass or fail.
 UNMEASURED = "Unmeasured: "
+_UNARISEN_LINE_RE = re.compile(r"(?im)^\s*If it does not arise\s*:(.*)$")
+
+
+def unarisen_requires_fail(judged: str) -> bool:
+    """Whether a sub-goal's authored criteria unconditionally say 'If it does not arise: Fail'."""
+    if not judged or not judged.strip():
+        return False
+    match = _UNARISEN_LINE_RE.search(judged)
+    if match is None:
+        return False
+    body = match.group(1).strip()
+    return bool(re.match(r"(?i)^fail\b", body)) and not bool(
+        re.search(r"(?i)\bnot\s+applicable\b", body)
+    )
 
 
 def verdict_of(args: dict[str, Any]) -> tuple[bool | None, str]:
@@ -415,11 +441,16 @@ class CallEvidence:
             tools.append(read_actors)
         return tools + ([listen] if self.recording else [])
 
-    def verdict_problem(self, args: dict[str, Any]) -> str | None:
+    def verdict_problem(self, args: dict[str, Any], *, judged: str = "") -> str | None:
         """Why this `decide` call cannot be accepted, or None when it is a complete, informed verdict."""
         verdict = str(args.get("verdict") or "").strip().lower()
         if verdict not in VERDICTS and not isinstance(args.get("passed"), bool):
             return f"verdict must be one of {', '.join(VERDICTS)}"
+        if verdict == "not_applicable" and unarisen_requires_fail(judged):
+            return (
+                "this sub-goal's criteria say 'If it does not arise: Fail', so "
+                "not_applicable is not allowed; decide pass, fail, or inconclusive"
+            )
         if not str(args.get("explanation") or "").strip():
             return "a verdict needs an explanation of what the agent did"
         if not str(args.get("evidence") or "").strip():
@@ -595,7 +626,7 @@ async def judge_sub_goal(
         ),
     )
     async def decide(args: dict[str, Any]) -> dict[str, Any]:
-        refusal = evidence.verdict_problem(args)
+        refusal = evidence.verdict_problem(args, judged=str(getattr(goal, "judged", "") or ""))
         if refusal:
             return _say(refusal, error=True)
         logger.info("judge evidence for %s: %s", name, args["evidence"])

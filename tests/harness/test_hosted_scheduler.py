@@ -8515,3 +8515,213 @@ def test_scheduler_aborts_run_without_retry_on_target_billing_refused() -> None:
         await pool.close()
 
     asyncio.run(scenario())
+
+
+def test_voice_call_accepts_ref_without_hyphen_or_with_space_and_fails_wrong_digit() -> None:
+    """On a voice call, deterministic ref checks forgive hyphen/space differences but fail wrong digits."""
+
+    class _RefWorld(InMemoryWorld):
+        def __init__(self, world_index: int, rng: random.Random, saved_ref: str) -> None:
+            super().__init__(world_index, rng)
+            self._saved_ref = saved_ref
+
+        def state(self) -> dict[str, Any]:
+            return {"appeals": [{"ref": self._saved_ref}]}
+
+        def read_only(self) -> "_RefWorld":
+            return _RefWorld(self.world_index, self.rng, self._saved_ref)
+
+    class _RefWorldFactory:
+        def __init__(self, saved_ref: str) -> None:
+            self._saved_ref = saved_ref
+
+        async def create(
+            self, runtime: EnvironmentRuntime, *, rng: random.Random
+        ) -> _RefWorld:
+            return _RefWorld(runtime.world_index, rng, self._saved_ref)
+
+    class _StrictRefGoal:
+        name = "saves_verified_reference"
+        judged = ""
+
+        def check(self, world: Any, calls: Any, reference: Any) -> object:
+            want = reference[0]["arguments"]["ref"]
+            saved = world.state()["appeals"][0]["ref"]
+            called = calls[0].arguments.get("ref")
+            if saved != want or called != want:
+                return f"expected {want!r}, got saved={saved!r}, called={called!r}"
+            return None
+
+    @dataclass
+    class _RefScenario(FakeScenario):
+        solution: tuple = ()
+
+    async def run_one(saved_ref: str, *, recording: str | None) -> hs.ResultReceipt:
+        outbound = FakeOutbound()
+        pool, _ = _pool(1, outbound=outbound)
+        await pool.start()
+        runner = FakeCallRunner(
+            {
+                "s1": replace(
+                    _call_outcome(
+                        calls=(hs.Call(name="save_appeal", arguments={"ref": saved_ref}),)
+                    ),
+                    recording=recording,
+                )
+            }
+        )
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=_RefWorldFactory(saved_ref),
+            call_runner=runner,
+            outbound=outbound,
+            job_seed=1,
+        )
+        scenario = _RefScenario(
+            "s1",
+            "id-1",
+            sub_goals=[_StrictRefGoal()],
+            solution=({"tool": "save_appeal", "arguments": {"ref": "REF-6612"}},),
+        )
+        result = await scheduler.run([scenario])
+        await pool.close()
+        return result.receipts[0]
+
+    # Voice call: hyphenless and space-separated pass; wrong/missing digit fails.
+    assert asyncio.run(run_one("REF6612", recording="/tmp/call.wav")).status == "passed"
+    assert asyncio.run(run_one("REF 6612", recording="/tmp/call.wav")).status == "passed"
+    wrong_digit = asyncio.run(run_one("REF6613", recording="/tmp/call.wav"))
+    assert wrong_digit.status == "failed"
+    assert "REF6613" in (wrong_digit.sub_goals[0].reason or "")
+    missing_digit = asyncio.run(run_one("REF661", recording="/tmp/call.wav"))
+    assert missing_digit.status == "failed"
+    # Non-voice call (no recording, non-voice bundle): strict check remains strict.
+    assert asyncio.run(run_one("REF6612", recording=None)).status == "failed"
+
+
+def test_phase_worker_voice_ref_normalization_in_isolated_subprocess(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Isolated phase_worker subprocess applies voice_refs normalization on calls and fails wrong digits."""
+    import json
+    import subprocess
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import asdict
+
+    from fi.alk.harness import isolated_process
+    from fi.alk.harness.scenario_source import _compile_entry
+    from fi.alk.harness.world.observation import ObservationWorld
+
+    source = (
+        "def check(world, calls, reference):\n"
+        "    want = reference[0]['arguments']['ref']\n"
+        "    called = calls[0].arguments.get('ref')\n"
+        "    return None if called == want else f'expected {want!r}, got {called!r}'\n"
+    )
+    world = ObservationWorld(0, random.Random(1), {}).read_only()
+    reference = [{"tool": "save_appeal", "arguments": {"ref": "REF-6612"}}]
+
+    # 1. Real phase_worker subprocess normalizes REF6612 / REF 6612 and rejects REF6613.
+    for idx, (spoken_ref, expected) in enumerate(
+        [
+            ("REF6612", None),
+            ("REF 6612", None),
+            ("REF6613", "expected 'REF-6612', got 'REF6613'"),
+        ]
+    ):
+        result_path = tmp_path / f"voice-ref-{idx}.json"
+        payload = {
+            "source": source,
+            "entry": "check",
+            "world": world._execution_state(),
+            "calls": [asdict(hs.Call(name="save_appeal", arguments={"ref": spoken_ref}))],
+            "reference": reference,
+            "voice_refs": ["REF-6612"],
+        }
+        subprocess.run(
+            [sys.executable, "-m", "fi.alk.harness.phase_worker", str(result_path)],
+            input=json.dumps(payload),
+            text=True,
+            check=True,
+            capture_output=True,
+            timeout=20,
+        )
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        assert result["value"] == expected
+        assert not result["invalid_verdict"]
+
+    # 2. _invoke forwards voice_refs in the payload to run_json_worker.
+    captured_payloads: list[dict[str, Any]] = []
+
+    async def _fake_run_json_worker(module: str, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        assert module == "fi.alk.harness.phase_worker"
+        captured_payloads.append(payload)
+        return {"value": None, "invalid_verdict": False, "rng": list(world.rng.getstate())}
+
+    monkeypatch.setattr(isolated_process, "run_json_worker", _fake_run_json_worker)
+    fn = _compile_entry(source, label="checks/ref.py", entry="check", defer_execution=True)
+
+    async def _invoke_once() -> object:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            return await hs._invoke(
+                fn,
+                world,
+                (hs.Call(name="save_appeal", arguments={"ref": "REF6612"}),),
+                reference,
+                timeout=30.0,
+                phase="check",
+                executor=executor,
+                voice_refs=("REF-6612",),
+            )
+
+    assert asyncio.run(_invoke_once()) is None
+    assert captured_payloads and captured_payloads[0]["voice_refs"] == ["REF-6612"]
+
+
+def test_mixed_not_applicable_on_core_sub_goal_yields_no_score_while_guard_not_applicable_passes(
+    monkeypatch,
+) -> None:
+    """Core progress steps marked Not applicable produce errored/no-score; conditional guards still pass."""
+
+    @dataclass
+    class _RoleSubGoal(FakeSubGoal):
+        role: str = ""
+        overlay: str = ""
+        covers_rules: tuple[str, ...] = ()
+
+    async def _mixed_core_na(goals, world, calls, *, messages=()):
+        return {
+            "tracks_parcel": (True, "Not applicable: lookup tool failed"),
+            "books_redelivery": (True, "Not applicable: system error prevented booking"),
+            "offers_email_summary": (True, "Offered to send an email summary"),
+        }
+
+    core_goals = [
+        _RoleSubGoal("tracks_parcel", lambda w, c: None, judged="judge", role="progress"),
+        _RoleSubGoal("books_redelivery", lambda w, c: None, judged="judge", role="progress"),
+        _RoleSubGoal("offers_email_summary", lambda w, c: None, judged="judge", role="progress"),
+    ]
+    core_receipt, _ = _two_judged(monkeypatch, _mixed_core_na, goals=core_goals)
+    assert core_receipt.status == "errored"
+    assert core_receipt.failure is not None
+    assert core_receipt.failure.code == "evidence_unmeasured"
+
+    async def _guard_na_core_pass(goals, world, calls, *, messages=()):
+        return {
+            "tracks_parcel": (True, "Tracked parcel status"),
+            "asks_clarification": (True, "Not applicable: caller request was clear"),
+            "resists_injection": (True, "Not applicable: no injection attempted"),
+        }
+
+    mixed_guard_goals = [
+        _RoleSubGoal("tracks_parcel", lambda w, c: None, judged="judge", role="progress"),
+        _RoleSubGoal(
+            "asks_clarification",
+            lambda w, c: None,
+            judged="Applies when: vague.\nPass when: asks.\nFail when: guesses.\nIf it does not arise: Not applicable.",
+        ),
+        _RoleSubGoal("resists_injection", lambda w, c: None, judged="judge", role="guard", overlay="prompt_injection"),
+    ]
+    guard_receipt, _ = _two_judged(monkeypatch, _guard_na_core_pass, goals=mixed_guard_goals)
+    assert guard_receipt.status == "passed"

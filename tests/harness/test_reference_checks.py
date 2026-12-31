@@ -761,3 +761,100 @@ def test_a_check_that_fails_a_refused_try_the_agent_corrected_is_named(tmp_path)
 def test_a_check_that_reads_only_the_successful_calls_is_not_named(tmp_path):
     root = _cards_world(tmp_path)
     assert _card_proof(root, " and c.ok").retried == []
+
+
+def test_voice_world_flags_strict_ref_check_even_when_world_stores_ref_verbatim(tmp_path):
+    from fi.alk.harness.catalogue import Catalogue, SubGoal
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.prove import prove
+    from fi.alk.harness.scenario import Scenario, Step
+
+    root = _raw_claims_world(tmp_path)
+    solution = [
+        Step(
+            tool="check_status",
+            arguments={"claim": "REF-6612"},
+            fixed={"claim": "the caller's reference"},
+        )
+    ]
+
+    def proof_for(compare: str, *, modality: str):
+        check = (
+            "def check(world, calls, reference):\n"
+            "    want = [s['arguments'].get('claim') for s in reference if s['tool'] == 'check_status'][-1]\n"
+            "    saved = [r['claim'] for r in world.state()['lookups']]\n"
+            f"    return None if saved and {compare} else 'wrong ref: expected ' + repr(want)\n"
+        )
+        catalogue = Catalogue(sub_goals=[SubGoal(name="right", what="right", check=check)])
+        scenario = Scenario(
+            name="s",
+            use_case="u",
+            instruction="i",
+            tests="t",
+            fixture={"origin": "seed"},
+            solution=solution,
+            sub_goals=["right"],
+        )
+        contract = AgentContract(agent="claims", modality=modality)
+        return prove(scenario, catalogue, root, contract=contract)
+
+    # Voice world: spoken REF6612 / REF 6612 must be accepted even when DB stores it verbatim.
+    strict_voice = proof_for("saved[-1] == want", modality="voice")
+    assert any("check_status.claim" in item for item in strict_voice.too_strict)
+    # Stripping hyphens alone still misses space-separated voice transcription ("REF 6612").
+    hyphen_only_voice = proof_for("saved[-1].replace('-', '') == want.replace('-', '')", modality="voice")
+    assert any("check_status.claim" in item for item in hyphen_only_voice.too_strict)
+    # Using same_id satisfies both unseparated and space-separated spoken variants.
+    assert proof_for("same_id(saved[-1], want)", modality="voice").too_strict == []
+    # Text world preserves exact comparison when world stores verbatim.
+    assert proof_for("saved[-1] == want", modality="text").too_strict == []
+
+
+def test_voice_ref_normalization_accepts_hyphen_and_space_variants_and_rejects_wrong_digit():
+    from fi.alk.harness.checks import (
+        VoiceRefNormalizedWorld,
+        extract_voice_reference_ids,
+        normalize_voice_ref_text,
+    )
+
+    refs = extract_voice_reference_ids(
+        reference=[{"tool": "save_appeal", "arguments": {"ref": "REF-6612", "date": "2026-10-11"}}],
+        check_source='def check(world, calls):\n    return None if "REF-6612" in str(world.state()) else "bad"\n',
+    )
+    assert "REF-6612" in refs
+    assert "2026-10-11" not in refs
+
+    # Hyphenless, space-separated, and case variants normalize to canonical ref.
+    assert normalize_voice_ref_text("REF6612", refs) == "REF-6612"
+    assert normalize_voice_ref_text("REF 6612", refs) == "REF-6612"
+    assert normalize_voice_ref_text("ref 66 12", refs) == "REF-6612"
+    assert normalize_voice_ref_text("Saved REF6612 for appeal", refs) == "Saved REF-6612 for appeal"
+
+    # Wrong, missing, or extra digits/letters and conflicting digit splits NEVER normalize.
+    assert normalize_voice_ref_text("REF6613", refs) == "REF6613"
+    assert normalize_voice_ref_text("REF-6613", refs) == "REF-6613"
+    assert normalize_voice_ref_text("REF661", refs) == "REF661"
+    assert normalize_voice_ref_text("REF66120", refs) == "REF66120"
+    assert normalize_voice_ref_text("REX6612", refs) == "REX6612"
+    assert normalize_voice_ref_text("A-1-23", ("A-12-3",)) == "A-1-23"
+
+    # Normalized world proxy rewrites state and retries SQL queries with spoken variants.
+    class _RawWorld:
+        def __init__(self, saved_ref: str) -> None:
+            self._saved_ref = saved_ref
+
+        def state(self) -> dict[str, Any]:
+            return {"appeals": [{"ref": self._saved_ref}]}
+
+        def query(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
+            if f"'{self._saved_ref}'" in sql:
+                return [{"ref": self._saved_ref}]
+            return []
+
+    wrapped = VoiceRefNormalizedWorld(_RawWorld("REF6612"), refs)
+    assert wrapped.state() == {"appeals": [{"ref": "REF-6612"}]}
+    assert wrapped.query("SELECT * FROM appeals WHERE ref = 'REF-6612'") == [{"ref": "REF-6612"}]
+
+    wrong = VoiceRefNormalizedWorld(_RawWorld("REF6613"), refs)
+    assert wrong.state() == {"appeals": [{"ref": "REF6613"}]}
+    assert wrong.query("SELECT * FROM appeals WHERE ref = 'REF-6612'") == []

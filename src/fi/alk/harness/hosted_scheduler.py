@@ -58,9 +58,17 @@ from .egress_failure import (
     clear_runtime_proxy_blocked_hosts,
 )
 from .job import FAILURE_CODE_DOMAIN, FailureCause, FailureDomain, HarnessStage, JobSkill
-from .checks import check_reads, reference_of, takes_reference
+from .checks import (
+    VoiceRefNormalizedWorld,
+    check_reads,
+    extract_voice_reference_ids,
+    normalize_voice_ref_value,
+    reference_of,
+    takes_reference,
+)
 from .joint_judge import OFF_SCRIPT, OFF_SCRIPT_CAUSED
 from .judge import INCONCLUSIVE, NOT_APPLICABLE, UNMEASURED, verdict_named
+from .terminal_verdict import core_sub_goals as _core_sub_goals
 from .terminal_verdict import decide as decide_terminal
 from .terminal_verdict import off_script_view
 from .world_door import (
@@ -1283,6 +1291,7 @@ async def _invoke(
     phase: str,
     executor: ThreadPoolExecutor,
     http_events: list[dict[str, Any]] | None = None,
+    voice_refs: Sequence[str] = (),
 ) -> object:
     # R1: a `threading.Event` set as the thread body's first statement — the only way to tell
     # "the phase ran past its budget" (genuine overrun, world half-applied) apart from "the
@@ -1334,6 +1343,8 @@ async def _invoke(
                 payload["calls"] = [asdict(call) for call in args[1]]
             if len(args) > 2:
                 payload["reference"] = args[2]
+            if phase == "check" and voice_refs:
+                payload["voice_refs"] = list(voice_refs)
             result = await run_json_worker(
                 "fi.alk.harness.phase_worker",
                 payload,
@@ -1403,8 +1414,18 @@ async def _invoke(
         with contextlib.ExitStack() as stack:
             phase_args = args
             if phase == "check" and len(args) > 1 and isinstance(args[1], Sequence):
-                calls = stack.enter_context(check_calls(args[1]))
-                phase_args = (args[0], calls, *args[2:])
+                world_arg: Any = (
+                    VoiceRefNormalizedWorld(args[0], voice_refs)
+                    if voice_refs
+                    else args[0]
+                )
+                raw_calls = (
+                    normalize_voice_ref_value(args[1], voice_refs)
+                    if voice_refs
+                    else args[1]
+                )
+                calls = stack.enter_context(check_calls(raw_calls))
+                phase_args = (world_arg, calls, *args[2:])
             result = await loop.run_in_executor(executor, _run, phase_args)
             if inspect.isawaitable(result):
                 from .world.handler_child import (
@@ -1496,6 +1517,7 @@ async def _run_phase(
     executor: ThreadPoolExecutor,
     audit_log: Callable[..., Awaitable[None]] | None = None,
     audit_context: dict[str, Any] | None = None,
+    voice_refs: Sequence[str] = (),
 ) -> _PhaseResult:
     http_events: list[dict[str, Any]] = []
     try:
@@ -1506,6 +1528,7 @@ async def _run_phase(
             phase=phase,
             executor=executor,
             http_events=http_events,
+            voice_refs=voice_refs,
         )
         return _PhaseResult(value, None)
     except _PhaseNeverStarted:
@@ -2678,6 +2701,21 @@ def _resolve_rl_attempt(rl_attempt: int | None) -> int | None:
     return rl_attempt
 
 
+def _bundle_modality(pool: Any) -> str:
+    """Best-effort read of contract.json modality from the pool's bundle directory."""
+    bundle_dir = getattr(pool, "_bundle_dir", None)
+    if bundle_dir is None:
+        return ""
+    contract_path = Path(bundle_dir) / "contract.json"
+    if not contract_path.is_file():
+        return ""
+    try:
+        body = json.loads(contract_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    return str(body.get("modality") or "").strip().lower() if isinstance(body, dict) else ""
+
+
 class HostedScheduler:
     """Drains a job's scenario list across a `WorldPool`, one asyncio task per scenario — lease()
     blocking when the pool is saturated is what caps concurrency at W, so nothing here re-derives
@@ -2711,9 +2749,15 @@ class HostedScheduler:
         judge_max_concurrency: int | None = None,
         pinned_clock: bool = True,
         today: Callable[[], date] | None = None,
+        modality: str | None = None,
     ) -> None:
         self._rl_attempt = _resolve_rl_attempt(rl_attempt)
         self._pool = pool
+        self._modality = (
+            str(modality).strip().lower()
+            if modality is not None
+            else _bundle_modality(pool)
+        )
         self._skills = skills
         self._instrumentation = instrumentation
         self._simulated_sites = (
@@ -2773,6 +2817,14 @@ class HostedScheduler:
         # Each in-flight call's sealed mark: a sealed call is delivering what it kept, and a stop leaves it to finish.
         self._sealed: dict[int, asyncio.Event] = {}
         self._stopped_at: float | None = None
+
+    def _is_voice_call(self, call_outcome: CallOutcome) -> bool:
+        """Whether this trial was a spoken voice call (as opposed to text or text rehearsal)."""
+        if call_outcome.mode == "text_rehearsal":
+            return False
+        return self._modality == "voice" or bool(
+            call_outcome.recording or call_outcome.recording_artifacts
+        )
 
     async def _stop_workers_past_deadline(self, runtime: EnvironmentRuntime) -> None:
         """While one call runs: end the own process of each worker whose deadline in this trial has passed, once, and
@@ -4630,6 +4682,43 @@ class HostedScheduler:
                 continue
             verdict = _classify_check(outcome.value)
             both = bool(goal.judged) and getattr(goal, "both", False)
+            if (
+                not verdict.held
+                and not verdict.broken
+                and (both or not goal.judged)
+                and self._is_voice_call(call_outcome)
+            ):
+                ref_steps = reference_of(getattr(scenario, "solution", None) or ())
+                voice_refs = extract_voice_reference_ids(
+                    reference=ref_steps,
+                    scenario=scenario,
+                    check_source=getattr(goal.check, "_alk_source", ""),
+                    failure_reason=verdict.reason or "",
+                )
+                if voice_refs:
+                    retry_outcome = await _run_phase(
+                        goal.check,
+                        check_handle,
+                        lane,
+                        *(
+                            (ref_steps,)
+                            if takes_reference(goal.check)
+                            else ()
+                        ),
+                        timeout=CHECK_TIMEOUT_SECONDS,
+                        phase="check",
+                        executor=self._executor,
+                        audit_log=audit_log,
+                        audit_context={**audit_context, "check": goal.name},
+                        voice_refs=voice_refs,
+                    )
+                    if (
+                        retry_outcome.failure is None
+                        and retry_outcome.unmeasured is None
+                    ):
+                        retry_verdict = _classify_check(retry_outcome.value)
+                        if retry_verdict.held and not retry_verdict.broken:
+                            verdict = retry_verdict
             if verdict.broken and (both or not goal.judged):
                 if worker:
                     sub_goal_results.append(
@@ -5274,6 +5363,7 @@ class HostedScheduler:
                 if _missing_evidence(goal, call_outcome)
             )
             | lacking_evidence,
+            core_sub_goals=_core_sub_goals(scenario.sub_goals),
         )
         if not decision.graded:
             ungraded_message = decision.operator_detail or decision.failure_detail or ""

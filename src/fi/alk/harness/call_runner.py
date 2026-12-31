@@ -339,6 +339,56 @@ _CONVERSATION_STALL_FAILURE_CODES = frozenset(
     {"conversation_silence_timeout", "conversation_stalled"}
 )
 
+_SENTENCE_SPLIT_RE = re.compile(r"[^.!?]+[.!?]*")
+_TRAILING_ACK_SENTENCE_RE = re.compile(
+    r"(?i)^(?:thank\s+you(?:\s+(?:so|very)\s+much)?|thanks(?:\s+a\s+lot)?|ok(?:ay)?|alright|sure)[.!]?$"
+)
+_DOMAIN_HOLD_NOUN_RE = re.compile(
+    r"(?i)\b(?:(?:a|the|my|our|this|that)\s+hold\b|hold\s+on\s+to\b|hold\s+(?:on\s+)?(?:my|our|the|this|that)\s+(?!line\b))"
+)
+_PUT_YOU_ON_HOLD_RE = re.compile(
+    r"(?i)\b(?:put|putting|place|placing)\s+you\s+on\s+(?:a\s+)?(?:brief\s+|quick\s+|short\s+)?hold\b"
+)
+_HOLD_QUESTION_RE = re.compile(
+    r"(?i)^(?:(?:ok(?:ay)?|alright|sure|great|got\s+it|thanks|thank\s+you)[,.\s]+)*"
+    r"(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:hold(?:\s+the\s+line|\s+on(?!\s+to\b))?|"
+    r"stay\s+on\s+the\s+line|hang\s+on|wait\s+(?:(?:for\s+)?(?:a\s+|one\s+|just\s+a\s+)?(?:sec(?:ond)?|moment|min(?:ute)?|bit)\b|while\s+i\b)|"
+    r"give\s+me\s+(?:just\s+)?a\s+(?:sec(?:ond)?|moment|min(?:ute)?))|"
+    r"would\s+you\s+mind\s+holding(?:\s+the\s+line|\s+on(?!\s+to\b))?)\b[^?]*\?$"
+)
+_CONVERSATIONAL_HOLD_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:put|putting|place|placing)\s+you\s+on\s+(?:a\s+)?(?:brief\s+|quick\s+|short\s+)?hold\b|"
+    r"\bhold\s+(?:the\s+line|on\s+the\s+line|tight)\b|"
+    r"\bhold(?:\s+on)?\s+(?:while\b|(?:for\s+)?(?:a\s+|one\s+|just\s+a\s+)?(?:sec(?:ond)?|moment|min(?:ute)?|bit)\b)|"
+    r"\b(?:hold\s+on|hang\s+on|wait(?:\s+a\s+(?:sec(?:ond)?|moment|min(?:ute)?|bit))?)[,\s]+(?:please[,\s]+)?(?:let\s+me|i(?:'ll|'m\s+going\s+to|\s+will|\s+need\s+to|\s+have\s+to|(?:'m|\s+am)\s+(?:checking|looking|pulling|grabbing|getting|finding)))\b|"
+    r"^(?:(?:ok(?:ay)?|alright|sure|great|got\s+it|thanks|thank\s+you)[,.\s]+)*(?:please\s+|kindly\s+)?hold(?:\s+on)?(?:\s+please)?[.!]?$|"
+    r"\b(?:please\s+|kindly\s+)?stay\s+on\s+the\s+line(?:\s+while\b|\s+for\b|\s+please|[.!]?$)|"
+    r"\b(?:hang\s+on|bear\s+with\s+me)\s+(?:(?:for\s+)?(?:a\s+|one\s+|just\s+a\s+)?(?:sec(?:ond)?|moment|min(?:ute)?|bit)\b|while\b)|"
+    r"\b(?:one|just\s+a|give\s+me\s+(?:just\s+)?a)\s+(?:sec(?:ond)?|moment|min(?:ute)?)\b(?:\s*,?\s*please)?(?:\s*,?\s*(?:while\b|to\b|as\s+i\b)|[.!]?$)|"
+    r"\b(?:i(?:'ll|\s+will)\s+be\s+right\s+back|be\s+right\s+back)\b"
+    r")"
+)
+
+
+def _caller_asked_to_hold(content: str) -> bool:
+    """Whether the caller's final turn asked the agent to hold/wait rather than respond."""
+    sentences = [
+        part.strip() for part in _SENTENCE_SPLIT_RE.findall(content or "") if part.strip()
+    ]
+    while len(sentences) > 1 and _TRAILING_ACK_SENTENCE_RE.fullmatch(sentences[-1]):
+        sentences.pop()
+    if not sentences:
+        return False
+    final = sentences[-1]
+    if _PUT_YOU_ON_HOLD_RE.search(final):
+        return not final.endswith("?") or bool(_HOLD_QUESTION_RE.fullmatch(final))
+    if _DOMAIN_HOLD_NOUN_RE.search(final):
+        return False
+    if final.endswith("?"):
+        return bool(_HOLD_QUESTION_RE.fullmatch(final))
+    return bool(_CONVERSATIONAL_HOLD_RE.search(final))
+
 
 def _stall_attribution(messages: Sequence[Any]) -> tuple[str, str] | None:
     """Who stalled, from the committed transcript's last turn, without guessing."""
@@ -350,6 +400,11 @@ def _stall_attribution(messages: Sequence[Any]) -> tuple[str, str] | None:
     role = str(last.get("role") or "").strip().lower()
     content = str(last.get("content") or "").strip()
     if role in {"user", "caller", "customer"}:
+        if _caller_asked_to_hold(content):
+            return (
+                "simulator_stalled",
+                "Simulated caller asked the target agent to hold and never resumed",
+            )
         return (
             "target_agent_stalled",
             "Target agent produced no response after the caller's final transcribed turn",
