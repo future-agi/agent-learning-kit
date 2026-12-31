@@ -4240,9 +4240,18 @@ class BrowserSession:
                     args.append(extra)
         args.append("about:blank")
 
+        drop = (
+            can_drop_privileges()
+            and browser_uid is not None
+            and browser_gid is not None
+        )
         extra_env: dict[str, str] = {"HOME": str(self.profile_dir)}
         if self._temp_dir is not None:
             extra_env["TMPDIR"] = str(self._temp_dir)
+        if drop:
+            # Never inherit svc-control's 0700 /run/user/<uid> or private TMPDIR into svc-browser.
+            extra_env["XDG_RUNTIME_DIR"] = str(self._temp_dir or self.profile_dir)
+            extra_env.setdefault("TMPDIR", "/tmp")
         if self.display:
             extra_env["DISPLAY"] = self.display
         if self.xauthority:
@@ -4256,11 +4265,6 @@ class BrowserSession:
 
         r_to, w_to = os.pipe()
         r_from, w_from = os.pipe()
-        drop = (
-            can_drop_privileges()
-            and browser_uid is not None
-            and browser_gid is not None
-        )
         popen_kwargs: dict[str, Any] = {
             "env": env,
             "close_fds": True,

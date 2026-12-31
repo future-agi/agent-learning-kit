@@ -648,3 +648,86 @@ def test_bug29_process_runtime_opens_world_dirs_when_running_as_root_without_per
         assert opened == [(work, 1), (work, 1)]
     finally:
         os.umask(prev_umask)
+
+
+def test_browser_session_overrides_foreign_xdg_runtime_dir_when_dropping_privileges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under PER_USER, BrowserSession drops to svc-browser and overrides controller XDG_RUNTIME_DIR."""
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/2000")
+    monkeypatch.setattr(browser_door, "can_drop_privileges", lambda: True)
+    monkeypatch.setattr(
+        browser_door,
+        "_resolve_browser_ugid",
+        lambda _uid, _gid: (2005, 2005),
+    )
+    monkeypatch.setattr(browser_door, "find_chromium", lambda _p=None: "/usr/local/bin/alk-chromium")
+    monkeypatch.setattr(browser_door, "safe_chown", lambda *_a, **_kw: None)
+    monkeypatch.setattr(os, "fchown", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        "fi.alk.harness.user_files.chown_no_follow", lambda *_a, **_kw: None
+    )
+
+    captured_kwargs: dict[str, Any] = {}
+
+    class _StopAfterPopen(RuntimeError):
+        pass
+
+    def fake_popen(_argv, **kwargs):
+        captured_kwargs.update(kwargs)
+        raise _StopAfterPopen("stop")
+
+    monkeypatch.setattr(browser_door.subprocess, "Popen", fake_popen)
+
+    profile_dir = tmp_path / "profile"
+    temp_dir = tmp_path / "alk-browser-tmp"
+    session = browser_door.BrowserSession(
+        tmp_path / "browser-work",
+        uid=2100,
+        gid=2100,
+        profile_dir=profile_dir,
+        temp_dir=temp_dir,
+    )
+    with pytest.raises(_StopAfterPopen):
+        session.start()
+
+    assert captured_kwargs["user"] == 2005
+    assert captured_kwargs["group"] == 2005
+    assert captured_kwargs["umask"] == 0o022
+    assert captured_kwargs["env"]["XDG_RUNTIME_DIR"] == str(temp_dir)
+    assert captured_kwargs["env"]["XDG_RUNTIME_DIR"] != "/run/user/2000"
+    assert captured_kwargs["env"]["TMPDIR"] == str(temp_dir)
+
+    # Desktop-style start (headless=False, dbus_address set, no temp_dir): preserves DBUS while
+    # overriding foreign XDG_RUNTIME_DIR and private TMPDIR.
+    monkeypatch.setenv("TMPDIR", "/run/user/2000/private-tmp")
+    captured_kwargs.clear()
+    desktop_session = browser_door.BrowserSession(
+        tmp_path / "desktop-browser-work",
+        headless=False,
+        display=":99",
+        dbus_address="unix:path=/tmp/fake-dbus/bus",
+        uid=2100,
+        gid=2100,
+    )
+    with pytest.raises(_StopAfterPopen):
+        desktop_session.start()
+
+    assert captured_kwargs["user"] == 2005
+    assert captured_kwargs["env"]["DBUS_SESSION_BUS_ADDRESS"] == "unix:path=/tmp/fake-dbus/bus"
+    assert captured_kwargs["env"]["XDG_RUNTIME_DIR"] == str(desktop_session.profile_dir)
+    assert captured_kwargs["env"]["TMPDIR"] == "/tmp"
+
+    # Local no-drop start keeps the caller's XDG_RUNTIME_DIR intact.
+    captured_kwargs.clear()
+    monkeypatch.setattr(browser_door, "can_drop_privileges", lambda: False)
+    local_session = browser_door.BrowserSession(
+        tmp_path / "local-browser-work",
+        uid=None,
+        gid=None,
+    )
+    with pytest.raises(_StopAfterPopen):
+        local_session.start()
+
+    assert "user" not in captured_kwargs
+    assert captured_kwargs["env"]["XDG_RUNTIME_DIR"] == "/run/user/2000"

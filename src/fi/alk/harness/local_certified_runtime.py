@@ -35,10 +35,11 @@ from .hosted_entrypoint import (
 from .hosted_scheduler import HostedScheduler, ResultReceipt, WorldPool
 from .job import HarnessJob, RuntimeRequirements
 from .runtime import RuntimeProvider, validate_runtime_provider
+from .privilege import IsolationMode, isolation_mode
 from .process_runtime import (
     ProcessRuntimeProvider,
     default_user_resolver,
-    fixed_sandbox_user_resolver,
+    hosted_user_resolution,
 )
 from .scenario_source import _scenarios_for_execution_manifest, load_scenarios
 from .secrets import runtime_configuration_value
@@ -218,16 +219,22 @@ async def run_frozen_bundle(
     else:
         # Validation reads a private copy, so the original handoff still exists here.  The
         # execution provider consumes and unlinks it on first provision, exactly like hosted.
+        user_settings = (
+            hosted_user_resolution()
+            if (
+                isolation_mode() is IsolationMode.PER_USER
+                or os.environ.get("ALK_FIXED_SANDBOX_USER") == "1"
+            )
+            else {
+                "user_resolver": default_user_resolver,
+                "require_declared_user": False,
+            }
+        )
         provider = ProcessRuntimeProvider(
             check_host_engine_binaries=True,
             secrets_path=secrets,
             secret_purpose_map=purposes,
-            user_resolver=(
-                fixed_sandbox_user_resolver
-                if os.environ.get("ALK_FIXED_SANDBOX_USER") == "1"
-                else default_user_resolver
-            ),
-            require_declared_user=False,
+            **user_settings,
             generic_artifact_root=run_root / "generic-harness",
         )
         if manifest.runtime.kind is RuntimeKindV2.COMPOSE:

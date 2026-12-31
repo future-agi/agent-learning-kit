@@ -2788,6 +2788,10 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         4,
         "reads contract.json to detect CUA/live sites; writes generic-harness/procedural-coverage.json, not the contract",
     ),
+    ("fi.alk.harness.solvability", "run_solvability", "_preserve_failure_logs"): (
+        1,
+        "reads contract.json to detect CUA/live sites; copies failure process logs into generic-harness/solvability-logs/, not the contract",
+    ),
     ("fi.alk.harness.tools", "contract_tools.submit_contract", "write_failure_file"): (
         1,
         "writes the stage's failure file, not the contract",

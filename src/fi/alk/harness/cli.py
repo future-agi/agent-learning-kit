@@ -2390,7 +2390,24 @@ async def _inspect_image(args: argparse.Namespace) -> int:
 
 
 async def _solvability(args: argparse.Namespace) -> int:
+    from .privilege import (
+        IsolationUnavailable,
+        disable_dumpable,
+        establish_isolation,
+    )
     from .solvability import run_solvability
+
+    try:
+        establish_isolation()
+    except IsolationUnavailable as exc:
+        print(f"IsolationUnavailable: {exc}", file=sys.stderr, flush=True)
+        return 2
+    try:
+        disable_dumpable()
+    except OSError as exc:
+        logging.getLogger(__name__).warning(
+            "prctl(PR_SET_DUMPABLE, 0) failed: %s", exc
+        )
 
     report = await run_solvability(
         authoring=Path(args.authoring),
