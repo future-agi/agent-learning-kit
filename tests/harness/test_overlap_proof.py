@@ -806,3 +806,55 @@ def test_early_review_readiness_refusal_logs_overlap_off_once(tmp_path, monkeypa
         assert f"{prefix} early runtime readiness failed (missing_credentials)" in out
     else:
         assert prefix not in out
+
+
+@pytest.mark.parametrize("switch", [False, True], ids=["off", "on"])
+def test_early_review_loop_exit_after_single_failure_logs_overlap_off_once(tmp_path, monkeypatch, capsys, switch):
+    """When writers finish during the 30s sleep after a single failed early-review attempt (failures == 1),
+    the loop exits and emits 'overlap live proof: off for this build:' once when enabled, and stays silent off."""
+    import importlib
+    from types import SimpleNamespace
+
+    from fi.alk.harness import authoring_entrypoint, contract as contract_mod, source_data_invariants
+    from fi.alk.harness.world import snapshot
+
+    understand_mod = importlib.import_module("fi.alk.harness.understand")
+
+    if switch:
+        monkeypatch.setenv(overlap_proof.SWITCH_ENV, "1")
+    else:
+        monkeypatch.delenv(overlap_proof.SWITCH_ENV, raising=False)
+
+    output = tmp_path / "output"
+    output.mkdir()
+    done = threading.Event()
+    attempts = {"n": 0}
+
+    async def fail_validate(*args, **kwargs):
+        attempts["n"] += 1
+        raise validation.RuntimeValidationError("environment", "sandbox port busy")
+
+    monkeypatch.setattr(snapshot, "saved", lambda path: True)
+    monkeypatch.setattr(
+        understand_mod,
+        "load",
+        lambda path: SimpleNamespace(data_store=SimpleNamespace(kind="sqlite")),
+    )
+    monkeypatch.setattr(contract_mod, "holds_no_business_state", lambda c: False)
+    monkeypatch.setattr(source_data_invariants, "world_digest", lambda path: "w1")
+    monkeypatch.setattr(validation, "validate_once", fail_validate)
+    monkeypatch.setattr(validation, "early_readiness_refusal", lambda *a, **k: None)
+    # Writers finish during the very first 30s backoff sleep, so failures[world_key] stays 1.
+    monkeypatch.setattr(authoring_entrypoint.time, "sleep", lambda _s: done.set())
+
+    job = SimpleNamespace(scenario_count=10, model_copy=lambda update: SimpleNamespace(scenario_count=0))
+    authoring_entrypoint._review_while_writing(job, tmp_path, output, done)
+
+    assert attempts["n"] == 1
+    out = capsys.readouterr().out
+    prefix = "overlap live proof: off for this build:"
+    if switch:
+        assert out.count(prefix) == 1
+        assert f"{prefix} RuntimeValidationError: sandbox port busy" in out
+    else:
+        assert prefix not in out

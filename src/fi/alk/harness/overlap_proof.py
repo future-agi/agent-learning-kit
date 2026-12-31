@@ -45,7 +45,7 @@ def enabled() -> bool:
     return os.environ.get(SWITCH_ENV) == "1"
 
 
-def _off(why: str) -> None:
+def off_line(why: str) -> None:
     print(f"overlap live proof: off for this build: {why}", flush=True)
 
 
@@ -72,7 +72,7 @@ def spare_lanes(manifest: Any) -> int:
     from .call_runner import WORKER_LIMITS_FILE
 
     if any(one["path"] == WORKER_LIMITS_FILE for one in manifest.model_dump(mode="json").get("files") or []):
-        _off("the agent declares workers, so its sealed runtime changes with every case written")
+        off_line("the agent declares workers, so its sealed runtime changes with every case written")
         return 0
     count = lanes()
     if not count:
@@ -81,7 +81,7 @@ def spare_lanes(manifest: Any) -> int:
             if live_proof.prove_concurrency() <= 1
             else f"{LANES_ENV} is set to 0 or less"
         )
-        _off(why)
+        off_line(why)
     return count
 
 
@@ -237,7 +237,7 @@ async def prove_beside(
     review = asyncio.ensure_future(reviewing)
     why = _unsafe(spare, work)
     if why is not None:
-        _off(why)
+        off_line(why)
     seen: dict[str, tuple[int, int]] = {}
     # The stamps kept so far, read once: this loop is the only writer of the file while it runs.
     proved = {} if why else {key: one.get("stamp") for key, one in _kept(output).items()}
