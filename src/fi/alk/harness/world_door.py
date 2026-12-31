@@ -148,6 +148,7 @@ _DOOR_FAILURE_DETAILS = frozenset(
         WORLD_FAILED,
     }
 )
+_MAX_LITERAL_EVAL_CHARS = 65536
 
 
 def parse_framework_message_content(written: str) -> str | None:
@@ -193,15 +194,18 @@ def unwrap_tool_result(result: Any, *, max_depth: int = 4) -> Any:
                 try:
                     parsed = json.loads(stripped)
                 except (ValueError, RecursionError):
-                    try:
-                        parsed = ast.literal_eval(stripped)
-                    except (
-                        ValueError,
-                        SyntaxError,
-                        TypeError,
-                        RecursionError,
-                        MemoryError,
-                    ):
+                    if len(stripped) <= _MAX_LITERAL_EVAL_CHARS:
+                        try:
+                            parsed = ast.literal_eval(stripped)
+                        except (
+                            ValueError,
+                            SyntaxError,
+                            TypeError,
+                            RecursionError,
+                            MemoryError,
+                        ):
+                            parsed = None
+                    else:
                         parsed = None
                 if isinstance(parsed, Mapping):
                     current = parsed

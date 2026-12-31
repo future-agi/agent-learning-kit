@@ -2077,6 +2077,10 @@ def test_door_failure_unwraps_wrapped_nested_and_framework_repr_envelopes():
         deep = {"output": deep}
     assert world_door.door_failure(deep) is None
 
+    # Size-bounded literal_eval fallback: oversized Python dict repr (> 64 KiB) is skipped.
+    oversized_repr = "{'detail': 'tool_world_failed', 'pad': '" + ("x" * 70000) + "'}"
+    assert world_door.door_failure(oversized_repr) is None
+
     # Plain success payloads (including non-string/unhashable detail values) remain None.
     for benign in (
         {"ok": True, "rows": [{"id": 1}]},
