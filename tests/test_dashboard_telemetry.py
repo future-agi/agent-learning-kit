@@ -13,12 +13,16 @@ swallows a 401, so the old path reported success while nothing landed.
 from __future__ import annotations
 
 import json
+import re
+from pathlib import Path
 
 from opentelemetry.sdk.trace.export import SpanExportResult
 
 from fi.alk import tasks
 from fi.alk.config import AgentLearningConfig
 from fi.alk.telemetry import _emit, _run, _sync, _url
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 # --- AC2/AC3: the export-result-aware recorder is the source of truth ----------
@@ -241,6 +245,51 @@ def test_local_mode_with_keys_does_not_emit(monkeypatch, tmp_path) -> None:
     with _run.run_telemetry(kind="benchmark", name="x") as rec:
         rec.set_metrics(pass_rate=1.0)
     assert rec.summary.status == "local"
+
+
+# --- the guides name the switches that really turn reporting on and off --------
+def _reports(monkeypatch, tmp_path, **settings: str) -> bool:
+    sent: list[dict] = []
+    monkeypatch.setattr(_sync, "_collector_reachable", lambda base, timeout=3.0: (True, "ok"))
+    monkeypatch.setattr(
+        _emit, "keyed_emit",
+        lambda **kw: sent.append(kw) or {"status": "synced", "trace_id": "c" * 32, "reason": None},
+    )
+    with monkeypatch.context() as env:
+        for name in ("ALK_EXECUTION", "ALK_TELEMETRY", "AGENT_LEARNING_SYNC", "AGENT_LEARNING_TELEMETRY",
+                     "ALK_HOSTED_EXECUTION"):
+            env.delenv(name, raising=False)
+        for name, value in {"AGENT_LEARNING_LEDGER_PATH": str(tmp_path), "AGENT_LEARNING_PROJECT_ID": "p",
+                            "FI_API_KEY": "k", "FI_SECRET_KEY": "s", **settings}.items():
+            env.setenv(name, value)
+        with _run.run_telemetry(kind="benchmark", name="guide"):
+            pass
+    return bool(sent)
+
+
+def test_readme_names_the_switches_that_turn_reporting_on_and_off(monkeypatch, tmp_path) -> None:
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    section = readme.split("### Telemetry\n", 1)[1].split("\n## ", 1)[0]
+    setting = re.compile(r"`([A-Z_]+)=([a-z]+)`")
+    lines = section.splitlines()
+    opt_in = dict(setting.findall(next(line for line in lines if "`run_benchmark`" in line)))
+    opt_outs = [dict(setting.findall(line)) for line in lines if line.startswith("- Set ")]
+
+    assert not _reports(monkeypatch, tmp_path)
+    assert opt_in, "keys alone report nothing, so the readme must name the switch that does"
+    assert _reports(monkeypatch, tmp_path, **opt_in)
+    assert len(opt_outs) == 2
+    for opt_out in opt_outs:
+        assert opt_out
+        assert not _reports(monkeypatch, tmp_path, **{**opt_in, **opt_out}), opt_out
+
+
+def test_configuration_guide_does_not_promise_a_secret_key_fallback() -> None:
+    assert AgentLearningConfig.from_env({"FI_API_KEY": "k"}).secret_key is None
+    guide = (REPO_ROOT / "docs/reference/configure.md").read_text(encoding="utf-8")
+    row = next(line for line in guide.splitlines() if line.startswith("| Secret key |"))
+    assert row.split("|")[3].strip().startswith("unset")
+    assert "sets the secret key to the same value" not in guide
 
 
 # --- FR1: pipeline result carries the telemetry summary (framework-agnostic) ---

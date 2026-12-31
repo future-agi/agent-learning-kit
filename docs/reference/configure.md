@@ -22,19 +22,20 @@ opt_in_lane: false
 The kit runs in two modes. **Offline** is the default: every cookbook backing
 example, every golden path, and the whole `docs_executability` gate run with
 no environment variables set and no credentials. **Platform** mode adds a
-Future AGI API key so platform-backed evaluation and reporting can attach;
-nothing about the local artifact contract changes.
+Future AGI API key and its secret key so platform-backed evaluation and
+reporting can attach; nothing about the local artifact contract changes.
 
 Configuration is one frozen dataclass (`AgentLearningConfig`) read from the
 environment at import time and adjustable at runtime with `configure()`. One
-key is the intended setup: `FI_API_KEY`. The legacy aliases exist
-for compatibility, and precedence is positional — the first non-empty name in
-each tuple wins.
+key pair is the intended setup: `FI_API_KEY` and `FI_SECRET_KEY`. The legacy
+aliases exist for compatibility, and precedence is positional — the first
+non-empty name in each tuple wins.
 
 ## 2. Run it
 
 ```bash
-export FI_API_KEY="..."   # optional — omit for offline mode
+export FI_API_KEY="..."      # optional — omit both for offline mode
+export FI_SECRET_KEY="..."
 agent-learn doctor
 ```
 
@@ -42,7 +43,7 @@ agent-learn doctor
 from fi.alk import configure
 from fi.alk.config import current_config, get_api_key
 
-configure(api_key="...")          # optional override of FI_API_KEY
+configure(api_key="...", secret_key="...")  # optional override of the key pair
 print(current_config().api_url)   # https://api.futureagi.com by default
 print(bool(get_api_key()))        # False in offline mode — and that is fine
 ```
@@ -61,15 +62,15 @@ Alias precedence, exactly as coded (first non-empty value wins):
 | Setting | Precedence order | Default |
 | --- | --- | --- |
 | API key | `FI_API_KEY` → `FUTURE_AGI_API_KEY` → `AGENT_LEARNING_API_KEY` | unset (offline) |
-| Secret key | `FI_SECRET_KEY` → `FUTURE_AGI_SECRET_KEY` → `AGENT_LEARNING_SECRET_KEY` | falls back to the API key |
+| Secret key | `FI_SECRET_KEY` → `FUTURE_AGI_SECRET_KEY` → `AGENT_LEARNING_SECRET_KEY` | unset — the API key is not used in its place |
 | API URL | `FI_BASE_URL` → `FUTURE_AGI_API_URL` → `AGENT_LEARNING_API_URL` | `https://api.futureagi.com` |
 | Project id | `AGENT_LEARNING_PROJECT_ID` → `FUTURE_AGI_PROJECT_ID` | unset |
 | Workspace id | `AGENT_LEARNING_WORKSPACE_ID` → `FUTURE_AGI_WORKSPACE_ID` | unset |
 
 Behavior worth knowing before you wire CI:
 
-- `configure(api_key=...)` also sets the secret key to the same value unless
-  you pass `secret_key` explicitly.
+- `configure(api_key=...)` leaves the secret key as it is. Pass `secret_key`
+  as well when you change to another key pair.
 - After `configure()` (and at import), `_sync_env` writes the resolved values
   back to **all** alias names in `os.environ`, so vendored engine code reading
   `FI_API_KEY` and new code reading `AGENT_LEARNING_API_KEY` see one value.
