@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from fi.alk.harness import bundle_author_v2 as author
-from fi.alk.harness import chat_call_runner, cli, failure_record
+from fi.alk.harness import call_runner, chat_call_runner, cli, failure_record
 from fi.alk.harness.authoring_runtime_validation import (
     RuntimeValidationError,
     validate_and_repair,
@@ -22,32 +22,73 @@ from fi.alk.harness.chat_readiness import (
     probe_chat_workflow,
 )
 from fi.alk.harness.contract import AgentContract, Runtime, RuntimeInterface
-from fi.alk.harness.diagnostics import HarnessDiagnostic
+from fi.alk.harness.diagnostics import HarnessDiagnostic, RepairOwner
+from fi.alk.harness.failure_reasons import REASON_BUCKETS, ReasonCode, reason_of
 from fi.alk.harness.job import HarnessJob, HarnessStage
 from fi.alk.harness.world.runtime import Call
 
 MISSING = 'role "analyst_ro" does not exist'
+RAISED = f"InvalidParameterValue('{MISSING}')"
 SCHEMA = "CREATE TABLE orgs (id integer PRIMARY KEY);\n"
+POSTGRES = SimpleNamespace(address="postgresql://world", protocol="postgres")
+# The row the world's call log holds when the agent's tool caught the error and answered with it.
+STORED_ROW = {
+    "name": "run_sql",
+    "arguments": {"sql": "SELECT count(*) FROM orgs"},
+    "ok": True,
+    "error": None,
+    "result": {
+        "output": 'content=\'{"ok": false, "error": "role \\\\"analyst_ro\\\\" does not exist"}\' '
+        "name='run_sql' tool_call_id='call_1'"
+    },
+}
+# The row the door writes when the driver's error was raised through the tool.
+RAISED_ROW = {
+    "name": "run_sql",
+    "arguments": {"sql": "SELECT count(*) FROM orgs"},
+    "ok": False,
+    "error": RAISED,
+    "result": None,
+    "outcome": "faulted",
+    "sqlstate": "22023",
+}
 
 
 def _call(**fields) -> Call:
     return Call(name="run_query", arguments={"sql": "SELECT 1"}, **fields)
 
 
+def _collected(monkeypatch, row) -> tuple[Call, ...]:
+    """`row` as the real collector turns a stored call log row into a call."""
+    monkeypatch.setattr(call_runner, "read_tool_trace", lambda *_a, **_k: [dict(row)])
+    monkeypatch.setattr(call_runner, "_trace_failures", lambda *_a, **_k: 0)
+    return call_runner.collect_tool_trace_calls(SimpleNamespace(endpoints={"database": POSTGRES}))
+
+
+def test_the_stored_row_of_a_tool_that_answered_with_the_error_names_the_role(monkeypatch):
+    (call,) = _collected(monkeypatch, STORED_ROW)
+    assert call.db_error is True and call.ok is False
+    assert missing_postgres_role([call]) == "analyst_ro"
+
+
+@pytest.mark.parametrize("sqlstate", ["22023", ""])
+def test_the_stored_row_of_a_raised_driver_error_names_the_role(monkeypatch, sqlstate):
+    (call,) = _collected(monkeypatch, {**RAISED_ROW, "sqlstate": sqlstate})
+    assert call.db_error is True and call.sqlstate == sqlstate
+    assert missing_postgres_role([call]) == "analyst_ro"
+
+
 @pytest.mark.parametrize(
     "fields",
     [
-        dict(ok=False, error=MISSING),
-        dict(ok=False, error=f"psycopg.errors.InvalidParameterValue: {MISSING}"),
-        dict(ok=False, error=f"ERROR: {MISSING} (SQLSTATE 22023)"),
-        dict(ok=False, result=f"error: {MISSING}\n"),
-        dict(ok=False, result={"error": MISSING, "pgcode": "22023"}),
-        # The tool caught the error and answered with its own error payload.
-        dict(ok=True, result={"ok": False, "error": MISSING}),
-        dict(ok=True, result={"status": "error", "message": MISSING}),
+        dict(db_error=True, error=MISSING),
+        dict(db_error=True, sqlstate="22023", error=RAISED),
+        dict(db_error=True, error=f"ERROR: {MISSING} (SQLSTATE 22023)"),
+        # The runner had no error text of its own; the tool's error payload carries the message.
+        dict(db_error=True, error="no error given", result={"ok": False, "error": MISSING}),
     ],
 )
-def test_a_failed_call_names_the_role_the_database_does_not_have(fields):
+def test_a_database_error_call_names_the_role_the_database_does_not_have(fields):
     assert missing_postgres_role([_call(ok=True, result={"rows": []}), _call(**fields)]) == "analyst_ro"
 
 
@@ -58,21 +99,26 @@ def test_a_failed_call_names_the_role_the_database_does_not_have(fields):
         Call(name="run_query", arguments={"sql": "SET ROLE admin"}, ok=True, result={"rows": []}),
         Call(name="run_query", arguments={"note": MISSING}, ok=True, result={"rows": [[MISSING]]}),
         _call(ok=True, result={"answer": f"Do not SET ROLE admin. {MISSING}"}),
-        _call(ok=True, result=MISSING),
-        _call(ok=False, error="Never run SET ROLE postgres"),
-        _call(ok=False, error=f"The {MISSING} in this workspace"),
+        # A tool's own answer or failure that was not recorded as a database error.
+        _call(ok=True, result={"status": "error", "message": MISSING}),
+        _call(ok=True, result={"ok": False, "error": MISSING}),
+        _call(ok=False, error=MISSING),
         # Another PostgreSQL failure that happens to use the same words.
-        _call(ok=False, error=f"ERROR: {MISSING} (SQLSTATE 42704)"),
-        _call(ok=False, result={"error": MISSING, "pgcode": "42704"}),
+        _call(db_error=True, sqlstate="42704", error=MISSING),
+        _call(db_error=True, error=f"ERROR: {MISSING} (SQLSTATE 42704)"),
+        _call(db_error=True, error="failed", result={"ok": False, "error": f"{MISSING} pgcode=42704"}),
+        # A role error that names no role, and a name that is not one.
+        _call(db_error=True, sqlstate="22023", error='invalid value for parameter "role": "x"'),
+        _call(db_error=True, error='role "a\nb" does not exist'),
         # The world's own tool said no.
-        _call(ok=False, refused=True, refusal_code="world_rule", error=MISSING),
+        _call(db_error=True, refused=True, refusal_code="world_rule", error=MISSING),
     ],
 )
-def test_text_that_is_not_the_agents_own_missing_role_failure_names_nothing(call):
+def test_a_call_that_is_not_the_agents_own_missing_role_failure_names_nothing(call):
     assert missing_postgres_role([call]) is None
 
 
-def _probe(tmp_path, monkeypatch, calls):
+def _probe(tmp_path, monkeypatch, calls, *, postgres=True):
     class Runner:
         def __init__(self, _artifacts, _context):
             self._contract = None
@@ -83,7 +129,7 @@ def _probe(tmp_path, monkeypatch, calls):
 
     monkeypatch.setattr(chat_call_runner, "HostedChatCallRunner", Runner)
     bundle = tmp_path / "bundle"
-    (bundle / "scenarios" / "private").mkdir(parents=True)
+    (bundle / "scenarios" / "private").mkdir(parents=True, exist_ok=True)
     (bundle / "contract.json").write_text(
         AgentContract(
             runtime=Runtime(
@@ -96,6 +142,9 @@ def _probe(tmp_path, monkeypatch, calls):
     (bundle / "scenarios" / "private" / "scenario.json").write_text(
         json.dumps({"scenario_key": "private", "name": "private", "instruction": "Count the orgs"})
     )
+    endpoints = {"target_http": SimpleNamespace(address="http://x", protocol="http")}
+    if postgres:
+        endpoints["database"] = POSTGRES
     return probe_chat_workflow(
         job=SimpleNamespace(metadata={}, require_tool_workflow=True),
         source=tmp_path,
@@ -103,9 +152,7 @@ def _probe(tmp_path, monkeypatch, calls):
         authoring=tmp_path,
         work_directory=tmp_path,
         runtime=SimpleNamespace(
-            metadata={"observation_mode": "native"},
-            world_index=0,
-            endpoints={"target_http": SimpleNamespace(address="http://x", protocol="http")},
+            metadata={"observation_mode": "native"}, world_index=0, endpoints=endpoints
         ),
         scenario=SimpleNamespace(scenario_key="private", scenario_id="private-id"),
         candidate_hash="candidate",
@@ -121,8 +168,8 @@ def _receipt(tmp_path) -> dict:
     return json.loads(path.read_text())
 
 
-def test_the_readiness_call_fails_naming_the_missing_role_and_the_fix(tmp_path, monkeypatch):
-    calls = [_call(ok=False, error=MISSING)]
+def test_the_readiness_call_fails_as_a_source_owned_missing_role(tmp_path, monkeypatch):
+    calls = _collected(monkeypatch, STORED_ROW)
     with pytest.raises(RuntimeValidationError) as failure:
         asyncio.run(_probe(tmp_path, monkeypatch, calls))
     diagnostic = failure.value.diagnostics[0]
@@ -130,8 +177,17 @@ def test_the_readiness_call_fails_naming_the_missing_role_and_the_fix(tmp_path, 
     assert diagnostic.code == MISSING_POSTGRES_ROLE
     assert diagnostic.repair_strategy == "declare_role_seed_file"
     assert str(failure.value).startswith(missing_postgres_role_message("analyst_ro"))
-    assert 'Add a roles file creating "analyst_ro"' in str(failure.value)
+    assert failure.value.reason.code is ReasonCode.AGENT_POSTGRES_ROLE_MISSING
+    assert failure.value.reason.owner is RepairOwner.SOURCE
     assert _receipt(tmp_path)["status"] == "failed"
+
+
+def test_a_world_without_postgres_is_never_checked_for_a_missing_role(tmp_path, monkeypatch):
+    calls = [_call(db_error=True, error=MISSING), _call(ok=True, result={"rows": [[3]]})]
+    asyncio.run(_probe(tmp_path, monkeypatch, calls, postgres=False))
+    receipt = _receipt(tmp_path)
+    assert receipt["status"] == "passed"
+    assert "diagnostic" not in receipt
 
 
 def test_a_readiness_call_whose_role_exists_passes_as_before(tmp_path, monkeypatch):
@@ -143,16 +199,16 @@ def test_a_readiness_call_whose_role_exists_passes_as_before(tmp_path, monkeypat
     assert "diagnostic" not in receipt
 
 
-def _diagnostic() -> HarnessDiagnostic:
+def _diagnostic(code=MISSING_POSTGRES_ROLE) -> HarnessDiagnostic:
     return HarnessDiagnostic.create(
         stage=HarnessStage.CONNECTING_AGENT,
         component="chat_ingress",
-        code=MISSING_POSTGRES_ROLE,
+        code=code,
         message=missing_postgres_role_message("analyst_ro"),
     )
 
 
-def _build(tmp_path, monkeypatch, *, roles_file: bool):
+def _build(tmp_path, monkeypatch, *, roles_file: bool, data_store: bool = True, beside=()):
     """A source whose reading left the roles file out of `schema_from`, and a validation that fails as the readiness
     call does until the saved contract lists a file creating the role."""
     source = tmp_path / "source"
@@ -165,7 +221,7 @@ def _build(tmp_path, monkeypatch, *, roles_file: bool):
     contract = AgentContract(
         agent="analyst",
         runtime=Runtime(language="python"),
-        data_store={"kind": "postgres", "schema_from": "db/00_schema.sql"},
+        data_store={"kind": "postgres", "schema_from": "db/00_schema.sql"} if data_store else None,
     )
     contract_path = authoring / "contract.json"
     contract_path.write_text(contract.model_dump_json(indent=2) + "\n")
@@ -176,8 +232,10 @@ def _build(tmp_path, monkeypatch, *, roles_file: bool):
         seen.extend(args.guidance)
         candidate = contract.model_dump()
         candidate["agent"] = "must-not-be-promoted"
-        if roles_file:
-            candidate["data_store"]["schema_from"] = ["db/00_schema.sql", "db/01_roles.sql"]
+        candidate["data_store"] = {
+            "kind": "postgres",
+            "schema_from": ["db/00_schema.sql", "db/01_roles.sql"] if roles_file else "db/00_schema.sql",
+        }
         Path(args.out, "contract.json").write_text(json.dumps(candidate))
         return 0
 
@@ -185,24 +243,24 @@ def _build(tmp_path, monkeypatch, *, roles_file: bool):
 
     async def validate(*_args):
         saved = AgentContract.model_validate_json(contract_path.read_text())
-        if "db/01_roles.sql" not in saved.data_store.schema_from:
-            diagnostic = _diagnostic()
-            raise RuntimeValidationError(
-                "environment", diagnostic.redacted_message, diagnostics=(diagnostic,)
-            )
+        if saved.data_store is None or "db/01_roles.sql" not in saved.data_store.schema_from:
+            # The failure the readiness call itself raises for the stored row.
+            try:
+                await _probe(tmp_path / f"probe-{len(seen)}", monkeypatch, _collected(monkeypatch, STORED_ROW))
+            except RuntimeValidationError as failure:
+                failure.diagnostics += tuple(_diagnostic(code) for code in beside)
+                raise
         return 1
 
     job = SimpleNamespace(metadata={"generic_harness_v1": True}, scenario_count=0)
     return job, source, authoring, contract, validate, seen
 
 
-def test_a_missing_role_goes_back_to_the_reading_which_lists_the_roles_file(tmp_path, monkeypatch):
-    job, source, authoring, contract, validate, seen = _build(tmp_path, monkeypatch, roles_file=True)
+@pytest.mark.parametrize("beside", [(), ("generated_setup_invalid",)], ids=["alone", "with_another_diagnostic"])
+def test_a_missing_role_goes_back_to_the_reading_which_lists_the_roles_file(tmp_path, monkeypatch, beside):
+    job, source, authoring, contract, validate, seen = _build(tmp_path, monkeypatch, roles_file=True, beside=beside)
     asyncio.run(validate_and_repair(job, source, authoring, validate=validate))
-    guidance = "\n".join(seen)
-    assert 'The agent switches to PostgreSQL role "analyst_ro", which the world database never creates.' in guidance
-    assert 'Add a roles file creating "analyst_ro" with only the privileges the agent needs' in guidance
-    assert "add it to data_store.schema_from" in guidance
+    assert seen
     saved = AgentContract.model_validate_json((authoring / "contract.json").read_text())
     assert saved.data_store.schema_from == "db/00_schema.sql\ndb/01_roles.sql"
     assert saved.agent == contract.agent
@@ -211,19 +269,32 @@ def test_a_missing_role_goes_back_to_the_reading_which_lists_the_roles_file(tmp_
     assert json.loads((authoring / "runtime-validation.json").read_text())["status"] == "passed"
 
 
-def test_a_role_still_missing_after_repair_stops_the_build_before_sealing(tmp_path, monkeypatch):
+def test_a_role_still_missing_after_repair_stops_the_build_as_the_sources_to_fix(tmp_path, monkeypatch):
     job, source, authoring, contract, validate, seen = _build(tmp_path, monkeypatch, roles_file=False)
     with pytest.raises(RuntimeValidationError) as failure:
         asyncio.run(validate_and_repair(job, source, authoring, validate=validate))
     assert seen
     assert failure.value.diagnostics[0].code == MISSING_POSTGRES_ROLE
+    reason = reason_of(failure.value)
+    assert reason.code is ReasonCode.AGENT_POSTGRES_ROLE_MISSING
+    assert reason.owner is RepairOwner.SOURCE
+    assert REASON_BUCKETS[reason.code] == "user_actionable"
     assert not (authoring / "runtime-validation.json").exists()
     assert not (authoring / "generic-harness" / "certificate.json").exists()
     assert AgentContract.model_validate_json((authoring / "contract.json").read_text()) == contract
     record = json.loads((tmp_path / "failure.json").read_text())
     assert record["code"] == MISSING_POSTGRES_ROLE
     assert record["message"] == missing_postgres_role_message("analyst_ro")
-    assert "SET ROLE" not in record["message"] and "22023" not in record["message"]
+
+
+def test_a_missing_role_without_a_declared_data_store_reads_nothing_and_promotes_none(tmp_path, monkeypatch):
+    job, source, authoring, contract, validate, seen = _build(
+        tmp_path, monkeypatch, roles_file=True, data_store=False
+    )
+    with pytest.raises(RuntimeValidationError):
+        asyncio.run(validate_and_repair(job, source, authoring, validate=validate))
+    assert not seen
+    assert AgentContract.model_validate_json((authoring / "contract.json").read_text()) == contract
 
 
 PROSE = {

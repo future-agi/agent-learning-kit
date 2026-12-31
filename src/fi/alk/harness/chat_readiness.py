@@ -23,6 +23,7 @@ from fi.simulate.agent.wrappers.http import (
 )
 
 from .chat_transport import create_chat_wrapper, filter_request_variables
+from .diagnostic_adapters.postgres import db_error_reason, extract_sqlstates, missing_role_name
 from .diagnostics import (
     FAILURE_RULE_STATUS_PATH_EVIDENCE_REF,
     PROVIDER_CREDENTIALS_MISSING,
@@ -540,50 +541,24 @@ def _usable_tool_call(call):
 
 
 MISSING_POSTGRES_ROLE = "agent_postgres_role_missing"
-# PostgreSQL's own message for SET ROLE to a role the database does not have (SQLSTATE 22023), ending its line.
-_MISSING_ROLE = re.compile(
-    r'\brole "([^"\r\n]{1,63})" does not exist(?: \(SQLSTATE 22023\))?\s*$', re.MULTILINE
-)
-_SQLSTATE_NAMED = re.compile(
-    r"\b(?:sqlstate|pgcode)\W{0,3}((?=[0-9A-Z]*[0-9])[0-9A-Z]{5})\b", re.IGNORECASE
-)
-
-
-def _failure_texts(call) -> list[str]:
-    """What a recorded call says of its own failure. Arguments and answers that went through are never read."""
-    result = call.result
-    failed = call.ok is False
-    if isinstance(result, Mapping) and not failed:
-        status = result.get("status")
-        failed = (
-            result.get("ok") is False
-            or result.get("is_error") is True
-            or result.get("isError") is True
-            or (isinstance(status, str) and status.strip().lower() == "error")
-        )
-    texts = [call.error] if isinstance(call.error, str) else []
-    if failed and isinstance(result, str):
-        texts.append(result)
-    elif failed and isinstance(result, Mapping):
-        texts.extend(
-            value
-            for key in ("error", "message", "detail")
-            if isinstance(value := result.get(key), str)
-        )
-    return texts
 
 
 def missing_postgres_role(calls: Iterable[Call]) -> str | None:
-    """The role a recorded agent call could not switch to because the world database never created it."""
+    """The role a recorded agent call could not switch to because the world database never created it.
+
+    Only a call recorded as a PostgreSQL error is read, and never one whose SQLSTATE is not 22023."""
     for call in calls:
-        result = call.result if isinstance(call.result, Mapping) else {}
-        recorded = getattr(call, "sqlstate", "") or result.get("sqlstate") or result.get("pgcode")
-        if call.refusal_code == "world_rule" or str(recorded or "22023").strip() != "22023":
+        if not getattr(call, "db_error", False) or call.refusal_code == "world_rule":
             continue
-        for text in _failure_texts(call):
-            named = _MISSING_ROLE.search(text)
-            if named and all(code.upper() == "22023" for code in _SQLSTATE_NAMED.findall(text)):
-                return named.group(1)
+        texts = (str(call.error or ""), db_error_reason(call.result))
+        codes = {str(getattr(call, "sqlstate", "") or "").strip().upper()}
+        codes.update(code for text in texts for code in extract_sqlstates(text))
+        if codes - {"", "22023"}:
+            continue
+        for text in texts:
+            role = missing_role_name(text)
+            if role and len(role) <= 63 and role.isprintable():
+                return role
     return None
 
 
@@ -1185,8 +1160,22 @@ async def probe_chat_workflow(
         jsonrpc_workflow_error = _jsonrpc_protocol_workflow_error(artifacts.transcript)
         if jsonrpc_workflow_error is not None:
             raise failure("chat_ingress_failed", jsonrpc_workflow_error)
-        if (missing_role := missing_postgres_role(outcome.calls)) is not None:
-            raise failure(MISSING_POSTGRES_ROLE, missing_postgres_role_message(missing_role))
+        from .call_runner import _find_postgres_endpoint
+
+        missing_role = (
+            missing_postgres_role(outcome.calls)
+            if _find_postgres_endpoint(runtime) is not None
+            else None
+        )
+        if missing_role is not None:
+            # The source owns this: the reason outlives a repair that could not find a roles file.
+            raise failure(
+                MISSING_POSTGRES_ROLE,
+                missing_postgres_role_message(missing_role),
+                reason=FailureReason(
+                    code=ReasonCode.AGENT_POSTGRES_ROLE_MISSING, owner=RepairOwner.SOURCE
+                ),
+            )
         if not graded and requires_tool_evidence:
             raise failure(
                 "chat_tool_evidence_unverified",

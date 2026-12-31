@@ -5652,7 +5652,7 @@ async def _validate_and_repair(
                 from .chat_readiness import MISSING_POSTGRES_ROLE
 
                 repair_codes = {item.code for item in _active_repair_diagnostics}
-                role_missing = repair_codes == {MISSING_POSTGRES_ROLE}
+                role_missing = MISSING_POSTGRES_ROLE in repair_codes
                 if generic and (
                     role_missing
                     or repair_codes == {"generated_storage_declaration_missing"}
@@ -5664,7 +5664,9 @@ async def _validate_and_repair(
                     contract = AgentContract.model_validate_json(
                         contract_path.read_text(encoding="utf-8")
                     )
-                    if contract.data_store is not None and not role_missing:
+                    # A missing declaration has nothing to recover once declared; a missing role has
+                    # no schema list to add a roles file to without one.
+                    if (contract.data_store is None) == role_missing:
                         return 1
                     # The contract can quote the source, so it is masked like the guidance, and
                     # left out if the masks can't be built.
