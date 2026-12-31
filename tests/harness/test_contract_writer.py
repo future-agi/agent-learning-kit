@@ -2098,6 +2098,16 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ): (1, _READS + " (the certificate)"),
     (
         "fi.alk.harness.authoring_runtime_validation",
+        "_validate_and_repair.repair",
+        "_promote_data_store",
+    ): (1, _READS + " (role repair: promotes the data store through write_contract only when a real source file is added)"),
+    (
+        "fi.alk.harness.authoring_runtime_validation",
+        "_promote_data_store",
+        "_source_schema_paths",
+    ): (2, _READS + " (lists the source schema files before and after a role repair; writes nothing)"),
+    (
+        "fi.alk.harness.authoring_runtime_validation",
         "_validate_and_repair",
         "adapt",
     ): (2, _READS + " (kit-adapt.json ledger, not contract.json)"),
@@ -2787,6 +2797,10 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ("fi.alk.harness.solvability", "run_solvability", "_write_coverage"): (
         4,
         "reads contract.json to detect CUA/live sites; writes generic-harness/procedural-coverage.json, not the contract",
+    ),
+    ("fi.alk.harness.solvability", "run_solvability", "_preserve_failure_logs"): (
+        1,
+        "reads contract.json to detect CUA/live sites; copies failure process logs into generic-harness/solvability-logs/, not the contract",
     ),
     ("fi.alk.harness.tools", "contract_tools.submit_contract", "write_failure_file"): (
         1,

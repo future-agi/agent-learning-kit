@@ -14,6 +14,8 @@ import hashlib
 import json
 import logging
 import os
+import shutil
+import stat
 import tempfile
 import typing
 from collections import defaultdict
@@ -507,12 +509,114 @@ def verify_solvability_coverage(
         )
 
 
+_MAX_RUNNER_ERROR_CHARS = 2000
+_MAX_PRESERVED_LOG_FILES = 64
+_MAX_PRESERVED_LOG_DIRS = 128
+_MAX_PRESERVED_LOG_DEPTH = 16
+_MAX_PRESERVED_LOG_BYTES = 1024 * 1024
+
+
 def _format_runner_error(exc: Exception) -> str:
     if isinstance(exc, LocalCertifiedRunError):
         raw = f"{exc.domain}:{exc.code}: {exc}"
     else:
         raw = f"{type(exc).__name__}: {exc}"
-    return redact_outbound_text(raw)[:500]
+    cleaned = redact_outbound_text(raw)
+    if len(cleaned) <= _MAX_RUNNER_ERROR_CHARS:
+        return cleaned
+    marker = " ... [truncated] ... "
+    head = (_MAX_RUNNER_ERROR_CHARS - len(marker)) // 2
+    tail = _MAX_RUNNER_ERROR_CHARS - len(marker) - head
+    return f"{cleaned[:head]}{marker}{cleaned[-tail:]}"
+
+
+def _preserve_failure_logs(src_root: Path, dst_root: Path) -> None:
+    """Copy regular diagnostic artifacts (e.g. ``process-logs/*.log``) out of the temporary
+    solvability work dir before cleanup, traversing strictly via ``dir_fd`` + ``O_NOFOLLOW``
+    with ``O_NONBLOCK`` (never blocking on FIFOs, never following symlinks or multi-linked
+    hardlinks, and never raising to mask the runner failure)."""
+    dir_flags = (
+        os.O_RDONLY
+        | os.O_DIRECTORY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    file_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        root_fd = os.open(src_root, dir_flags)
+    except OSError:
+        return
+    try:
+        if dst_root.is_symlink():
+            dst_root.unlink()
+        elif dst_root.exists():
+            shutil.rmtree(dst_root)
+        copied = 0
+        dirs_visited = 0
+
+        def _walk_fd(cur_fd: int, rel_dir: Path, depth: int) -> None:
+            nonlocal copied, dirs_visited
+            if depth > _MAX_PRESERVED_LOG_DEPTH or dirs_visited >= _MAX_PRESERVED_LOG_DIRS:
+                return
+            dirs_visited += 1
+            with os.scandir(cur_fd) as entries:
+                names = sorted(entry.name for entry in entries)
+            for name in names:
+                if copied >= _MAX_PRESERVED_LOG_FILES:
+                    return
+                try:
+                    info = os.lstat(name, dir_fd=cur_fd)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(info.st_mode):
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    if (
+                        depth >= _MAX_PRESERVED_LOG_DEPTH
+                        or dirs_visited >= _MAX_PRESERVED_LOG_DIRS
+                    ):
+                        continue
+                    try:
+                        child_fd = os.open(name, dir_flags, dir_fd=cur_fd)
+                    except OSError:
+                        continue
+                    try:
+                        _walk_fd(child_fd, rel_dir / name, depth + 1)
+                    finally:
+                        os.close(child_fd)
+                    continue
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    continue
+                try:
+                    fd = os.open(name, file_flags, dir_fd=cur_fd)
+                except OSError:
+                    continue
+                try:
+                    finfo = os.fstat(fd)
+                    if not stat.S_ISREG(finfo.st_mode) or finfo.st_nlink != 1:
+                        continue
+                    if finfo.st_size > _MAX_PRESERVED_LOG_BYTES:
+                        os.lseek(
+                            fd, finfo.st_size - _MAX_PRESERVED_LOG_BYTES, os.SEEK_SET
+                        )
+                    data = os.read(fd, _MAX_PRESERVED_LOG_BYTES)
+                finally:
+                    os.close(fd)
+                target = dst_root / rel_dir / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+                copied += 1
+
+        _walk_fd(root_fd, Path(), 0)
+    except Exception as exc:  # noqa: BLE001 - diagnostic capture must never mask runner failure
+        logger.warning("failed to preserve solvability failure logs: %s", exc)
+    finally:
+        os.close(root_fd)
 
 
 async def run_solvability(
@@ -571,6 +675,7 @@ async def run_solvability(
 
     caught_exc: Exception | None = None
     runner_error: str | None = None
+    budget_exhausted = False
     receipts_by_key: dict[str, list[Any]] = defaultdict(list)
     resolved_model: str | None = None
     try:
@@ -608,6 +713,7 @@ async def run_solvability(
                     timeout=budget_seconds if budget_seconds > 0 else None,
                 )
                 if task in pending:
+                    budget_exhausted = True
                     task.cancel()
                     try:
                         await task
@@ -675,6 +781,12 @@ async def run_solvability(
                 exec_key = str(getattr(receipt, "scenario_key", "") or "")
                 source_key = exec_to_scenario.get(exec_key, exec_key)
                 receipts_by_key[source_key].append(receipt)
+
+            if caught_exc is not None or runner_error is not None or budget_exhausted:
+                _preserve_failure_logs(
+                    work / "run" / "generic-harness",
+                    authoring_root / "generic-harness" / "solvability-logs",
+                )
 
     report = build_coverage_report(sampled_keys, receipts_by_key, k=k)
     if runner_error is not None:

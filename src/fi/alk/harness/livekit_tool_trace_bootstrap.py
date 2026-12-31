@@ -817,8 +817,10 @@ def _install_declared_python_tools() -> None:
     if not isinstance(bindings, list):
         return
     declared: dict[tuple[str, str], str] = {}
+    declared_collisions: set[tuple[str, str]] = set()
     # A binding that carries its full callable (`qualname`) matches only that callable.
     qualified: dict[tuple[str, str, str], str] = {}
+    qualified_collisions: set[tuple[str, str, str]] = set()
     for item in bindings:
         if not isinstance(item, dict):
             continue
@@ -832,11 +834,33 @@ def _install_declared_python_tools() -> None:
         ):
             continue
         leaf = callable_name.rsplit(".", 1)[-1]
-        full_name = item.get("qualname")
-        if isinstance(full_name, str) and full_name:
-            qualified[(module, leaf, full_name)] = name
-        else:
-            declared[(module, leaf)] = name
+        explicit_qualname = item.get("qualname")
+        has_explicit_qualname = (
+            isinstance(explicit_qualname, str) and bool(explicit_qualname)
+        )
+        full_name = (
+            explicit_qualname
+            if has_explicit_qualname
+            else (callable_name if "." in callable_name else None)
+        )
+        if full_name:
+            qkey = (module, leaf, full_name)
+            existing = qualified.get(qkey)
+            if existing is not None and existing != name:
+                qualified_collisions.add(qkey)
+            else:
+                qualified[qkey] = name
+        if not has_explicit_qualname:
+            dkey = (module, leaf)
+            existing = declared.get(dkey)
+            if existing is not None and existing != name:
+                declared_collisions.add(dkey)
+            else:
+                declared[dkey] = name
+    for dkey in declared_collisions:
+        declared.pop(dkey, None)
+    for qkey in qualified_collisions:
+        qualified.pop(qkey, None)
     if not declared and not qualified:
         return
     function_names = {function for _, function in declared} | {
@@ -911,31 +935,32 @@ def _install_declared_python_tools() -> None:
     def match_key(frame: Any) -> str | None:
         code = frame.f_code
         loaded_as = frame.f_globals.get("__name__")
-        key = next(
+        if qualified:
+            receiver_qualname = None
+            try:
+                receiver = frame.f_locals.get(code.co_varnames[0]) if (
+                    code.co_argcount and code.co_varnames[0] in {"self", "cls"}
+                ) else None
+                if receiver is not None:
+                    owner = receiver if code.co_varnames[0] == "cls" else type(receiver)
+                    receiver_qualname = f"{owner.__qualname__}.{code.co_name}"
+            except Exception:  # noqa: BLE001 - observation must never reach the agent's call
+                receiver_qualname = None
+            key = next(
+                (
+                    name
+                    for (module, function, full_name), name in qualified.items()
+                    if is_bound_call(code, loaded_as, module, function, full_name, receiver_qualname)
+                ),
+                None,
+            )
+            if key is not None:
+                return key
+        return next(
             (
                 name
                 for (module, function), name in declared.items()
                 if is_bound_call(code, loaded_as, module, function)
-            ),
-            None,
-        )
-        if key is not None:
-            return key
-        receiver_qualname = None
-        try:
-            receiver = frame.f_locals.get(code.co_varnames[0]) if (
-                code.co_argcount and code.co_varnames[0] in {"self", "cls"}
-            ) else None
-            if receiver is not None:
-                owner = receiver if code.co_varnames[0] == "cls" else type(receiver)
-                receiver_qualname = f"{owner.__qualname__}.{code.co_name}"
-        except Exception:  # noqa: BLE001 - observation must never reach the agent's call
-            receiver_qualname = None
-        return next(
-            (
-                name
-                for (module, function, full_name), name in qualified.items()
-                if is_bound_call(code, loaded_as, module, function, full_name, receiver_qualname)
             ),
             None,
         )

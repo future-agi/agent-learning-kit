@@ -2031,3 +2031,182 @@ def test_tool_trace_proxy_extracts_mcp_tool_name_only_for_jsonrpc_tools_call(tmp
         timeout=30,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_door_failure_unwraps_wrapped_nested_and_framework_repr_envelopes():
+    from fi.alk.harness import world_door
+
+    for code in (
+        world_door.UPSTREAM_UNAVAILABLE,
+        world_door.UPSTREAM_TIMEOUT,
+        world_door.KEY_OUTCOME_UNKNOWN,
+        world_door.WORLD_FAILED,
+    ):
+        assert world_door.door_failure({"detail": code}) == code
+
+    assert world_door.door_failure({"output": {"detail": world_door.WORLD_FAILED}}) == world_door.WORLD_FAILED
+    assert (
+        world_door.door_failure({"output": '{"detail": "tool_world_failed"}'})
+        == world_door.WORLD_FAILED
+    )
+    assert (
+        world_door.door_failure({"output": {"output": {"detail": world_door.WORLD_FAILED}}})
+        == world_door.WORLD_FAILED
+    )
+    repr_payload = (
+        'content=\'{"detail": "tool_world_failed"}\' '
+        "name='run_sql' tool_call_id='call_1'"
+    )
+    assert world_door.door_failure({"output": repr_payload}) == world_door.WORLD_FAILED
+    assert world_door.door_failure(repr_payload) == world_door.WORLD_FAILED
+
+    double_quoted_repr = (
+        'content="{\\"detail\\": \\"tool_upstream_timeout\\"}" '
+        "name='run_sql' tool_call_id='call_2'"
+    )
+    assert world_door.door_failure(double_quoted_repr) == world_door.UPSTREAM_TIMEOUT
+    assert world_door.door_failure("{'detail': 'tool_world_failed'}") == world_door.WORLD_FAILED
+    assert (
+        world_door.door_failure({"output": "{'detail': 'tool_world_failed'}"})
+        == world_door.WORLD_FAILED
+    )
+
+    # Bounded unwrapping: nesting past max_depth stops cleanly without raising.
+    deep: dict[str, object] = {"detail": world_door.WORLD_FAILED}
+    for _ in range(6):
+        deep = {"output": deep}
+    assert world_door.door_failure(deep) is None
+
+    # Size-bounded literal_eval fallback: oversized Python dict repr (> 64 KiB) is skipped.
+    oversized_repr = "{'detail': 'tool_world_failed', 'pad': '" + ("x" * 70000) + "'}"
+    assert world_door.door_failure(oversized_repr) is None
+
+    # Plain success payloads (including non-string/unhashable detail values) remain None.
+    for benign in (
+        {"ok": True, "rows": [{"id": 1}]},
+        {"output": {"result": "ok"}},
+        {"output": 'content=\'{"ok": true}\' name=\'run_sql\' tool_call_id=\'call_1\''},
+        'content=\'{"ok": true}\' name=\'run_sql\' tool_call_id=\'call_1\'',
+        {"detail": "some_other_detail"},
+        {"detail": {"reason": "ok"}},
+        {"detail": [{"loc": ["body"], "msg": "bad"}]},
+        {"output": {"detail": {"reason": "ok"}}},
+        '{"detail": [1]}',
+        "plain string",
+        None,
+    ):
+        assert world_door.door_failure(benign) is None
+
+
+def test_wrapped_door_failure_marks_file_trace_and_callback_self_report_failed(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from fi.alk.harness import call_runner as cr
+    from fi.alk.harness import chat_call_runner as ccr
+    from fi.alk.harness import world_door
+
+    repr_payload = (
+        'content=\'{"detail": "tool_world_failed"}\' '
+        "name='run_sql' tool_call_id='call_1'"
+    )
+    failure_payloads = [
+        {"output": {"detail": world_door.WORLD_FAILED}},
+        {"output": '{"detail": "tool_world_failed"}'},
+        {"output": {"output": {"detail": world_door.WORLD_FAILED}}},
+        {"output": repr_payload},
+        repr_payload,
+        "{'detail': 'tool_world_failed'}",
+        {"output": "{'detail': 'tool_world_failed'}"},
+    ]
+
+    records = [
+        {
+            "name": "run_sql",
+            "arguments": {"sql": "SELECT 1"},
+            "output": payload,
+            "is_error": False,
+            "at": float(idx + 1),
+        }
+        for idx, payload in enumerate(failure_payloads)
+    ]
+    trace_path = tmp_path / "tool_trace.jsonl"
+    trace_path.write_text("\n".join(json.dumps(rec) for rec in records) + "\n", encoding="utf-8")
+    monkeypatch.setattr(cr, "_tool_trace_file", lambda _rt: trace_path)
+    monkeypatch.setattr(cr, "_hook_auth_token", lambda _rt: None)
+    monkeypatch.setattr(cr, "_trial_trace_text", lambda _rt, p: p.read_text(encoding="utf-8"))
+
+    trace_calls, spans = cr._read_file_tool_calls(SimpleNamespace())
+    assert len(trace_calls) == len(failure_payloads)
+    assert spans == []
+    for call in trace_calls:
+        assert call.ok is False
+        assert call.error == world_door.WORLD_FAILED
+        assert call.result is None
+
+    world = SimpleNamespace(calls=[])
+    for idx, payload in enumerate(failure_payloads):
+        ccr._record_completed_tool_call(
+            world,
+            name="run_sql",
+            arguments={"sql": "SELECT 1"},
+            response={"ok": True, "result": payload},
+            call_id=f"call_{idx}",
+        )
+    assert len(world.calls) == len(failure_payloads)
+    for call in world.calls:
+        assert call.ok is False
+        assert call.error == world_door.WORLD_FAILED
+        assert call.result is None
+
+
+def test_plain_success_results_remain_ok_in_file_trace_and_callback_self_report(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from fi.alk.harness import call_runner as cr
+    from fi.alk.harness import chat_call_runner as ccr
+
+    success_payloads = [
+        {"ok": True, "rows": [{"id": 1}]},
+        {"output": {"result": "ok"}},
+        {"output": 'content=\'{"ok": true}\' name=\'run_sql\' tool_call_id=\'call_1\''},
+        {"detail": {"reason": "ok"}},
+        {"detail": [{"loc": ["body"], "msg": "bad"}]},
+    ]
+
+    records = [
+        {
+            "name": "run_sql",
+            "arguments": {"sql": "SELECT 1"},
+            "output": payload,
+            "is_error": False,
+            "at": float(idx + 1),
+        }
+        for idx, payload in enumerate(success_payloads)
+    ]
+    trace_path = tmp_path / "tool_trace.jsonl"
+    trace_path.write_text("\n".join(json.dumps(rec) for rec in records) + "\n", encoding="utf-8")
+    monkeypatch.setattr(cr, "_tool_trace_file", lambda _rt: trace_path)
+    monkeypatch.setattr(cr, "_hook_auth_token", lambda _rt: None)
+    monkeypatch.setattr(cr, "_trial_trace_text", lambda _rt, p: p.read_text(encoding="utf-8"))
+
+    trace_calls, spans = cr._read_file_tool_calls(SimpleNamespace())
+    assert len(trace_calls) == len(success_payloads)
+    assert spans == []
+    for call, payload in zip(trace_calls, success_payloads, strict=True):
+        assert call.ok is True
+        assert call.result == payload
+
+    world = SimpleNamespace(calls=[])
+    for idx, payload in enumerate(success_payloads):
+        ccr._record_completed_tool_call(
+            world,
+            name="run_sql",
+            arguments={"sql": "SELECT 1"},
+            response={"ok": True, "result": payload},
+            call_id=f"call_{idx}",
+        )
+    assert len(world.calls) == len(success_payloads)
+    for call, payload in zip(world.calls, success_payloads, strict=True):
+        assert call.ok is True
+        assert call.error == ""
+        assert call.result == payload

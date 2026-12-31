@@ -76,6 +76,7 @@ from .bundle_v2 import (
     SourceProcess,
     StoreEntry,
 )
+from .diagnostic_adapters.postgres import extract_sqlstates
 from .diagnostics import DiagnosticLocation, HarnessDiagnostic, RepairOwner
 from .failure_reasons import (
     FailureReason,
@@ -5866,11 +5867,6 @@ _SCHEMA_PERMISSION_DENIED_RE = re.compile(
     r"|must be owner of (?:table|index|sequence|view|materialized view|type)\b",
     re.IGNORECASE,
 )
-_SQLSTATE_42501_RE = re.compile(
-    r"\bsqlstate\s*[\[:(=]?\s*['\"]?42501['\"]?"
-    r"|\bpgcode\s*[:=]\s*['\"]?42501['\"]?",
-    re.IGNORECASE,
-)
 _SCHEMA_DDL_CONTEXT_RE = re.compile(
     r"\b(?:create\s+(?:temp(?:orary)?\s+)?table|alter\s+table|drop\s+table"
     r"|truncate\b|create\s+(?:unique\s+)?index|create\s+schema|create_all\b)",
@@ -5926,7 +5922,7 @@ def _is_world_db_schema_change_error(output: str) -> bool:
     if _SCHEMA_PERMISSION_DENIED_RE.search(tail):
         return True
     return any(
-        _SQLSTATE_42501_RE.search(line) and _SCHEMA_DDL_CONTEXT_RE.search(line)
+        "42501" in extract_sqlstates(line) and _SCHEMA_DDL_CONTEXT_RE.search(line)
         for line in tail.splitlines()
     )
 
@@ -9680,6 +9676,15 @@ def _harness_table_shapes(
     return shapes
 
 
+# Additive harness table parts introduced after `HARNESS_TABLES_COMPLETE` was first sealed into bundles: a bundle
+# sealed earlier may omit them, while any bundle that defines them must still match their exact shape.
+_OPTIONAL_HARNESS_PARTS: frozenset[tuple[str, str, str]] = frozenset(
+    {
+        ("_alk_tool_trace", "column", "sqlstate"),
+    }
+)
+
+
 def _harness_shape_problems(
     *,
     port: int,
@@ -9759,6 +9764,8 @@ def _harness_shape_problems(
                 )
         if complete:
             for kind, key in sorted(set(made) - set(have)):
+                if (table, kind, key) in _OPTIONAL_HARNESS_PARTS:
+                    continue
                 problems.append(
                     f"harness table public.{table} lacks {kind} {key}, which the harness makes"
                 )

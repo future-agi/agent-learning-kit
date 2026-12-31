@@ -366,6 +366,12 @@ _POLICIES = MappingProxyType(
             owner=RepairOwner.AUTHORING,
             repair_strategy="inspect_repository_and_declare_storage",
         ),
+        # The agent's own call failed on a role the world database never created.
+        "agent_postgres_role_missing": DiagnosticPolicy(
+            domain=FailureDomain.ENVIRONMENT,
+            owner=RepairOwner.AUTHORING,
+            repair_strategy="declare_role_seed_file",
+        ),
         "chat_ingress_configuration_invalid": DiagnosticPolicy(
             domain=FailureDomain.ENVIRONMENT,
             owner=RepairOwner.AUTHORING,

@@ -5395,10 +5395,13 @@ def _invariants_the_ir_still_breaks(world, authoring: Path) -> list[str]:
         return []
 
 
-def _promote_data_store(contract, authoring: Path, candidate_dir: Path) -> int:
+def _promote_data_store(
+    contract, authoring: Path, candidate_dir: Path, *, new_schema_in: Path | None = None
+) -> int:
     """Copy only ``data_store`` from a candidate reading onto the saved contract, and save it.
 
-    Returns 0 when it was promoted, 1 when the candidate has none to give.
+    Returns 0 when it was promoted, 1 when the candidate has none to give. With ``new_schema_in`` (the source),
+    it also has none to give unless the bundle author finds every schema file it had there and at least one more.
     """
     from .contract import AgentContract, write_contract
 
@@ -5410,8 +5413,23 @@ def _promote_data_store(contract, authoring: Path, candidate_dir: Path) -> int:
     )
     if candidate.data_store is None or not candidate.data_store.kind.strip():
         return 1
-    payload = contract.model_dump()
-    payload["data_store"] = candidate.data_store.model_dump()
+    saved = contract.model_dump()
+    payload = {**saved, "data_store": candidate.data_store.model_dump()}
+    if new_schema_in is not None:
+        from .bundle_author_v2 import BundleAuthorError, _source_schema_paths
+
+        try:
+            had = set(_source_schema_paths(new_schema_in, contract=saved))
+            found = set(_source_schema_paths(new_schema_in, contract=payload))
+        except BundleAuthorError:
+            # A listed file the source does not hold would fail the next build as ours, not the source's.
+            found = had = set()
+        if not had < found:
+            print(
+                "runtime validation: data store not promoted: no new source schema file listed",
+                flush=True,
+            )
+            return 1
     write_contract(AgentContract.model_validate(payload), authoring)
     return 0
 
@@ -5709,9 +5727,14 @@ async def _validate_and_repair(
                     # patching or rebuild world.sqlite; seal cleanly as eval-only instead.
                     return 1
                 artifact_root = authoring / "generic-harness"
-                if generic and {item.code for item in _active_repair_diagnostics} == {
-                    "generated_storage_declaration_missing"
-                }:
+                from .chat_readiness import MISSING_POSTGRES_ROLE
+
+                repair_codes = {item.code for item in _active_repair_diagnostics}
+                role_missing = MISSING_POSTGRES_ROLE in repair_codes
+                if generic and (
+                    role_missing
+                    or repair_codes == {"generated_storage_declaration_missing"}
+                ):
                     from .cli import _understand
                     from .contract import AgentContract
 
@@ -5719,7 +5742,9 @@ async def _validate_and_repair(
                     contract = AgentContract.model_validate_json(
                         contract_path.read_text(encoding="utf-8")
                     )
-                    if contract.data_store is not None:
+                    # A missing declaration has nothing to recover once declared; a missing role has
+                    # no schema list to add a roles file to without one.
+                    if (contract.data_store is None) == role_missing:
                         return 1
                     # The contract can quote the source, so it is masked like the guidance, and
                     # left out if the masks can't be built.
@@ -5745,12 +5770,20 @@ async def _validate_and_repair(
                                 guidance=[
                                     guidance,
                                     (
-                                        "Inspect source to recover the missing data_store declaration. "
+                                        "Find the source SQL file that creates the missing role and add it "
+                                        "to data_store.schema_from, keeping every file already listed. List only "
+                                        "a file you have read in source: you cannot create one, and a path named "
+                                        "in documentation is not a file. If no source file creates the role, "
+                                        "submit data_store unchanged. Do not "
+                                        "invent a schema, a role or a grant, or change source behavior. Only "
+                                        "data_store will be promoted. Current contract:\n"
+                                        if role_missing
+                                        else "Inspect source to recover the missing data_store declaration. "
                                         "Record explicit filesystem, in_memory, none, or database storage "
                                         "only when source supports it. Do not invent a schema or change "
                                         "source behavior. Only data_store will be promoted. Current contract:\n"
-                                        + contract_text
-                                    ),
+                                    )
+                                    + contract_text,
                                 ],
                             )
                         )
@@ -5760,7 +5793,10 @@ async def _validate_and_repair(
 
                         try:
                             return _promote_data_store(
-                                contract, authoring, Path(candidate_dir)
+                                contract,
+                                authoring,
+                                Path(candidate_dir),
+                                new_schema_in=source if role_missing else None,
                             )
                         except ContractCredentialRefused as refused:
                             # Names the field, never the value; the contract stays as it was.

@@ -124,7 +124,12 @@ from .contract import (
     dependency_needs_connection_seam,
     runtime_public_environment,
 )
-from .source_tool_evidence import contract_search_bases, module_attribute_writes, python_module_never_binds
+from .source_tool_evidence import (
+    contract_search_bases,
+    module_attribute_writes,
+    python_module_binds_nested_local,
+    python_module_never_binds,
+)
 from .tool_binding import Binding, tool_bindings
 from .framework_servers import (
     NODE_CALLABLE_REFUSAL,
@@ -325,8 +330,9 @@ _TOOL_TRACE_DDL = (
     "ADD COLUMN IF NOT EXISTS status text, ADD COLUMN IF NOT EXISTS effect text, ADD COLUMN IF NOT EXISTS attribution text, "
     # How each call was made and the scenario's fault the door applied on it.
     "ADD COLUMN IF NOT EXISTS method text, ADD COLUMN IF NOT EXISTS fault jsonb, "
-    # The HTTP path a call through the tool proxy went to, and the active call execution identifier.
-    "ADD COLUMN IF NOT EXISTS endpoint text, ADD COLUMN IF NOT EXISTS call_execution_id text;\n"
+    # The HTTP path a call through the tool proxy went to, the active call execution id, and any DB SQLSTATE.
+    "ADD COLUMN IF NOT EXISTS endpoint text, ADD COLUMN IF NOT EXISTS call_execution_id text, "
+    "ADD COLUMN IF NOT EXISTS sqlstate text;\n"
     # Each trial's own tables, made here so they are in the sealed template, owned by the harness, and the rights on
     # them are set before any world is cloned; a role that owns no table cannot make one later.
     + "".join(f"{statement};\n" for statement in HARNESS_TABLES_DDL)
@@ -8432,27 +8438,42 @@ def factory_unreached_tools(contract_body: Mapping[str, Any], source: Path | Non
     """The tools the source proves are only ever made inside a function, so no import of their module gives the door
     the object the agent calls. A tool is named only when its module provably never binds the callable's name when it
     runs: where it may, the door may find that binding by attribute and hold it, whatever a same-named nested ``def``
-    suggests, and the tool is left unmarked as before. The mark is a build-time estimate that errs towards no mark.
-    Empty with no source."""
+    suggests, and the tool is left unmarked as before. A dotted callable whose head is an undecorated module-level
+    function with no attribute writes or dynamic exports and whose tail names a nested ``def`` or ``class`` inside
+    that function (such as ``make_db_tools.run_sql``) is also marked. The mark is a build-time estimate that errs
+    towards no mark. Empty with no source."""
     if source is None or not source.is_dir():
         return []
     contract = AgentContract.model_validate(contract_body)
+    bases = contract_search_bases(contract, source)
     factory = {
         name for name, verdict in tool_bindings(contract, source).items() if verdict.code is Binding.FACTORY_CREATED
     }
-    if not factory:
-        return []
-    bases = contract_search_bases(contract, source)
-    written = module_attribute_writes(source)
-    may_be_held = {
-        entry.tool
+    dotted_candidates = [
+        entry
         for entry in contract.tool_entrypoints
-        if entry.tool in factory
-        and not python_module_never_binds(
-            source, bases, entry.module, entry.callable.strip().partition(".")[0], written
-        )
+        if entry.mode in ("import", "construct") and "." in entry.callable.strip()
+    ]
+    if not factory and not dotted_candidates:
+        return []
+    written = module_attribute_writes(source)
+    dotted_factory = {
+        entry.tool
+        for entry in dotted_candidates
+        if python_module_binds_nested_local(source, bases, entry.module, entry.callable, written)
     }
-    return sorted(factory - may_be_held)
+    may_be_held: set[str] = set()
+    if factory:
+        may_be_held = {
+            entry.tool
+            for entry in contract.tool_entrypoints
+            if entry.tool in factory
+            and entry.tool not in dotted_factory
+            and not python_module_never_binds(
+                source, bases, entry.module, entry.callable.strip().partition(".")[0], written
+            )
+        }
+    return sorted((factory - may_be_held) | dotted_factory)
 
 
 def door_unreached_tools(
@@ -8521,7 +8542,9 @@ def declared_read_tools(tool_entrypoints: list[dict[str, Any]] | None) -> list[s
     )
 
 
-def _world_door_process(read_tools: list[str]) -> SourceProcess:
+def _world_door_process(
+    read_tools: list[str], bound_tools: Sequence[str] = ()
+) -> SourceProcess:
     environment = {
         "PORT": "{{PORT_world-door}}",
         "DATABASE_URL": "{{WORLD_DOOR_DATABASE_URL}}",
@@ -8529,6 +8552,8 @@ def _world_door_process(read_tools: list[str]) -> SourceProcess:
     }
     if read_tools:
         environment["READ_ACTIONS"] = ",".join(read_tools)
+    if bound_tools:
+        environment["BOUND_ACTIONS"] = ",".join(sorted(set(bound_tools)))
     return SourceProcess(
         name=WORLD_DOOR_PROCESS,
         working_directory="generated/world-door",
@@ -8597,7 +8622,9 @@ def with_in_process_door(
                 }
             )
         processes.append(process)
-    processes.append(_world_door_process(declared_read_tools(tool_entrypoints)))
+    processes.append(
+        _world_door_process(declared_read_tools(tool_entrypoints), [item["name"] for item in bound])
+    )
     return replace(
         plan,
         processes=tuple(processes),
@@ -11403,6 +11430,9 @@ def _source_tool_trace_environment(
             )
         elif entry.mode == "unreachable":
             declared.extend(traced_framework_tool_bindings(entry, source))
+    shared = tools_sharing_a_callable(declared)
+    if shared:
+        declared = [item for item in declared if item["name"] not in shared]
     # Every Python agent's framework spans are read for its tool calls and the agent that made
     # each, so any multi-agent source is observed without changes to it.
     environment = {
@@ -11937,6 +11967,9 @@ def _source_tool_trace_bindings(
                 # a same-named method is one call.
                 binding["qualname"] = entry.callable
             bindings.append(binding)
+    shared = tools_sharing_a_callable(bindings)
+    if shared:
+        bindings = [item for item in bindings if item["name"] not in shared]
     return bindings
 
 
@@ -11977,10 +12010,12 @@ def _with_door_bindings(
             environment = {
                 key: value
                 for key, value in process.environment.items()
-                if key != "READ_ACTIONS"
+                if key not in {"READ_ACTIONS", "BOUND_ACTIONS"}
             }
             if read_tools:
                 environment["READ_ACTIONS"] = ",".join(read_tools)
+            if bound:
+                environment["BOUND_ACTIONS"] = ",".join(sorted({item["name"] for item in bound}))
             process = process.model_copy(update={"environment": environment})
         updated.append(process)
     return updated

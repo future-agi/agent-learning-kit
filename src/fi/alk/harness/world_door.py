@@ -4,13 +4,16 @@ Never raises into its caller. Copied into each bundle: standard library only, pl
 
 from __future__ import annotations
 
+import ast
 import base64
+import io
 import json
 import logging
 import os
 import re
 import threading
 import time
+import tokenize
 import uuid
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -137,16 +140,88 @@ def world_failed(row: Mapping[str, Any]) -> bool:
     )
 
 
-def door_failure(result: Any) -> str | None:
-    """The proxy's own failure answer when `result` is it (`{"detail": <code>}`, with anything the agent's tool kept
-    beside it), else None."""
-    if isinstance(result, Mapping) and result.get("detail") in (
+_DOOR_FAILURE_DETAILS = frozenset(
+    {
         UPSTREAM_UNAVAILABLE,
         UPSTREAM_TIMEOUT,
         KEY_OUTCOME_UNKNOWN,
         WORLD_FAILED,
-    ):
-        return str(result["detail"])
+    }
+)
+_MAX_LITERAL_EVAL_CHARS = 65536
+
+
+def parse_framework_message_content(written: str) -> str | None:
+    """Extract the unescaped string literal from a LangChain ``ToolMessage`` repr
+    (``content='...'`` / ``content="..."``, optionally followed by `` <field>=...``).
+
+    Uses Python's own tokenizer and literal reader so single-quoted, double-quoted, and
+    nested-escaped payloads decode identically across call builders and span matching.
+    """
+    if not isinstance(written, str) or not written.startswith("content="):
+        return None
+    content = written.removeprefix("content=")
+    try:
+        first = next(tokenize.generate_tokens(io.StringIO(content).readline))
+        rest = content[len(first.string) :]
+        if first.type != tokenize.STRING or (
+            rest and not re.match(r" [A-Za-z_]+=", rest)
+        ):
+            return None
+        value = ast.literal_eval(first.string)
+        return value if isinstance(value, str) else None
+    except (SyntaxError, ValueError, RecursionError, tokenize.TokenError):
+        return None
+
+
+def unwrap_tool_result(result: Any, *, max_depth: int = 4) -> Any:
+    """Unwrap JSON object strings, single-key ``{"output": ...}`` wrappers, and
+    LangChain ``ToolMessage`` repr strings (``content='...'`` / ``content="..."``)
+    in bounded steps."""
+    current = result
+    for _ in range(max_depth):
+        if isinstance(current, Mapping) and set(current) == {"output"}:
+            current = current["output"]
+            continue
+        if isinstance(current, str):
+            stripped = current.strip()
+            if stripped.startswith("content="):
+                extracted = parse_framework_message_content(stripped)
+                if extracted is not None:
+                    current = extracted
+                    continue
+            if stripped.startswith("{"):
+                try:
+                    parsed = json.loads(stripped)
+                except (ValueError, RecursionError):
+                    if len(stripped) <= _MAX_LITERAL_EVAL_CHARS:
+                        try:
+                            parsed = ast.literal_eval(stripped)
+                        except (
+                            ValueError,
+                            SyntaxError,
+                            TypeError,
+                            RecursionError,
+                            MemoryError,
+                        ):
+                            parsed = None
+                    else:
+                        parsed = None
+                if isinstance(parsed, Mapping):
+                    current = parsed
+                    continue
+        break
+    return current
+
+
+def door_failure(result: Any) -> str | None:
+    """The proxy's own failure answer when `result` is it (`{"detail": <code>}`, with anything the agent's tool kept
+    beside it, including wrapped `{"output": ...}`, JSON/Python dict repr string, or framework message repr envelopes),
+    else None."""
+    unwrapped = unwrap_tool_result(result)
+    detail = unwrapped.get("detail") if isinstance(unwrapped, Mapping) else None
+    if isinstance(detail, str) and detail in _DOOR_FAILURE_DETAILS:
+        return detail
     return None
 
 
@@ -258,6 +333,7 @@ class Executed:
     content_type: str | None = "application/json"
     error: str = ""
     headers: dict[str, str] = field(default_factory=dict)
+    sqlstate: str = ""
 
 
 # What the agent hears when the door answers for the world: a plain word by status. Why stays in the log row, which
@@ -298,6 +374,8 @@ class Outcome:
     headers: dict[str, str] = field(default_factory=dict)
     # Optional multimodal ORS content blocks produced by a tool call (image/audio/text).
     blocks: tuple[Mapping[str, Any], ...] = ()
+    # PostgreSQL SQLSTATE recorded by our tool/DB executor when a database query fails.
+    sqlstate: str = ""
 
     @property
     def delay_seconds(self) -> float:
@@ -608,6 +686,20 @@ def logged_ok(value: Any) -> bool:
     if isinstance(value, bool):
         return value
     return isinstance(value, str) and value.strip().lower() in {"true", "t"}
+
+
+def exc_sqlstate(exc: BaseException) -> str:
+    """Extract a 5-char PostgreSQL SQLSTATE from a driver exception, never message text."""
+    diag = getattr(exc, "diag", None)
+    for raw in (
+        getattr(exc, "sqlstate", None),
+        getattr(exc, "pgcode", None),
+        getattr(diag, "sqlstate", None) if diag is not None else None,
+        exc.args[0].get("C") if exc.args and isinstance(exc.args[0], dict) else None,
+    ):
+        if isinstance(raw, str) and len(raw.strip()) == 5:
+            return raw.strip().upper()
+    return ""
 
 
 def logged_outcome(row: Mapping[str, Any]) -> str:
@@ -1655,7 +1747,13 @@ class WorldDoor:
             )
         if ran.status < 400:
             return Outcome(
-                "committed", ran.status, ran.result, ran.body, ran.content_type, headers=ran.headers
+                "committed",
+                ran.status,
+                ran.result,
+                ran.body,
+                ran.content_type,
+                headers=ran.headers,
+                sqlstate=ran.sqlstate,
             )
         # The request's own fault is the world refusing it; the server's is a world fault.
         refused = ran.status < 500
@@ -1668,6 +1766,7 @@ class WorldDoor:
             reason=ran.error[:2000],
             refusal_code="world_rule" if refused else None,
             headers=ran.headers,
+            sqlstate=ran.sqlstate,
         )
 
     def _run(
@@ -1742,6 +1841,7 @@ class WorldDoor:
             # The HTTP path the call went to, so readiness can tell which declared service a call reached.
             "endpoint": (call.path or "").split("?", 1)[0] or None,
             "call_execution_id": (call.call_execution_id or "").strip() or None,
+            "sqlstate": outcome.sqlstate or None,
         }
         if wait:
             self._write_row(row)
@@ -2813,10 +2913,11 @@ _ATTRIBUTION = "attribution"
 _BASIC = "name, arguments, result, ok, error, at"
 _OUTCOME = "outcome"
 # Written when the table has them: how a call was made, the path it went to, and the scenario's fault the door applied on it.
-_CALL_COLUMNS = ("method", "fault", "endpoint", "call_execution_id")
+_CALL_COLUMNS = ("method", "fault", "endpoint", "call_execution_id", "sqlstate")
 _CALL_COLUMNS_DDL = (
     "ALTER TABLE IF EXISTS public._alk_tool_trace ADD COLUMN IF NOT EXISTS method text, ADD COLUMN IF NOT EXISTS fault jsonb, "
-    "ADD COLUMN IF NOT EXISTS endpoint text, ADD COLUMN IF NOT EXISTS call_execution_id text"
+    "ADD COLUMN IF NOT EXISTS endpoint text, ADD COLUMN IF NOT EXISTS call_execution_id text, "
+    "ADD COLUMN IF NOT EXISTS sqlstate text"
 )
 # Each actor key a door claimed before its action ran, so no later door runs it again; beside the log, which a
 # failed write can leave without the row.
