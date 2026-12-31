@@ -2,17 +2,14 @@
 
 from __future__ import annotations
 
-import ast
-import io
-import json
 import re
-import tokenize
 from collections.abc import Iterable, Mapping
 from typing import Any
 
 from ..compile.postgres import PostgresApplyError
 from ..diagnostics import DiagnosticLocation, HarnessDiagnostic
 from ..job import HarnessStage
+from ..world_door import parse_framework_message_content, unwrap_tool_result
 
 _SQLSTATE_CODES = {
     "23502": "explicit_null_not_allowed",
@@ -133,55 +130,7 @@ def _structured_error_texts(
     return tuple(texts)
 
 
-def parse_framework_message_content(written: str) -> str | None:
-    """Extract the unescaped string literal from a LangChain ``ToolMessage`` repr
-    (``content='...'`` / ``content="..."``, optionally followed by `` <field>=...``).
-
-    Uses Python's own tokenizer and literal reader so single-quoted, double-quoted, and
-    nested-escaped payloads decode identically across call builders and span matching.
-    """
-    if not isinstance(written, str) or not written.startswith("content="):
-        return None
-    content = written.removeprefix("content=")
-    try:
-        first = next(tokenize.generate_tokens(io.StringIO(content).readline))
-        rest = content[len(first.string) :]
-        if first.type != tokenize.STRING or (
-            rest and not re.match(r" [A-Za-z_]+=", rest)
-        ):
-            return None
-        value = ast.literal_eval(first.string)
-        return value if isinstance(value, str) else None
-    except (SyntaxError, ValueError, RecursionError, tokenize.TokenError):
-        return None
-
-
-def _unwrap_result_for_db_error(result: Any) -> Any:
-    """Unwrap JSON object strings, single-key ``{"output": ...}`` wrappers, and
-    LangChain ``ToolMessage`` repr strings (``content='...'`` / ``content="..."``)
-    in bounded steps before checking for a structured error envelope."""
-    current = result
-    for _ in range(4):
-        if isinstance(current, Mapping) and set(current) == {"output"}:
-            current = current["output"]
-            continue
-        if isinstance(current, str):
-            stripped = current.strip()
-            if stripped.startswith("content="):
-                extracted = parse_framework_message_content(stripped)
-                if extracted is not None:
-                    current = extracted
-                    continue
-            if stripped.startswith("{"):
-                try:
-                    parsed = json.loads(stripped)
-                except (ValueError, RecursionError):
-                    parsed = None
-                if isinstance(parsed, Mapping):
-                    current = parsed
-                    continue
-        break
-    return current
+_unwrap_result_for_db_error = unwrap_tool_result
 
 
 def db_error_reason(result: Any, sqlstate: str = "") -> str:
