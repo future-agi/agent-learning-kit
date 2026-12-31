@@ -752,3 +752,172 @@ def test_our_executor_failure_stays_crashed_while_agent_sqlstate_stays_db_error(
     assert agent_transcript.crashed() == []
 
 
+def test_older_sealed_bundle_without_sqlstate_passes_shape_check_and_log_roundtrip(monkeypatch: Any) -> None:
+    """A sealed bundle made before `sqlstate` was added passes the complete harness shape check, still
+    rejects missing required columns or mistyped `sqlstate`, and writes/reads/grades log rows cleanly."""
+    from fi.alk.harness import process_runtime as pr
+
+    made_shapes: dict[str, dict[tuple[str, str], str]] = {
+        "_alk_tool_trace": {
+            ("column", "id"): "bigint not null",
+            ("column", "name"): "text not null",
+            ("column", "arguments"): "jsonb",
+            ("column", "call_execution_id"): "text",
+            ("column", "sqlstate"): "text",
+        },
+        "_alk_trial_faults": {
+            ("column", "id"): "integer not null",
+        },
+    }
+    monkeypatch.setattr(pr, "_harness_table_shapes", lambda **_kw: made_shapes)
+    creds = pr.EngineCredentials("postgres", "pw")
+
+    def _shape_rows(table_shapes: dict[str, dict[tuple[str, str], str]]) -> list[tuple[str, str, str, str]]:
+        return [
+            (table, kind, key, value)
+            for table, items in table_shapes.items()
+            for (kind, key), value in items.items()
+        ]
+
+    def _check(found_shapes: dict[str, dict[tuple[str, str], str]]) -> list[str]:
+        rows = _shape_rows(found_shapes)
+
+        def _fake_sql(**kw: Any) -> Any:
+            return rows if kw.get("statement") == pr._HARNESS_SHAPE else []
+
+        return pr._harness_shape_problems(
+            port=5432,
+            credentials=creds,
+            baseline_db="baseline_db",
+            sql_runner=_fake_sql,
+            process_name="world-db",
+            complete=True,
+        )
+
+    # 1. Pre-existing sealed bundle lacking only `sqlstate` passes complete=True.
+    without_sqlstate = {
+        "_alk_tool_trace": {
+            k: v for k, v in made_shapes["_alk_tool_trace"].items() if k != ("column", "sqlstate")
+        },
+        "_alk_trial_faults": dict(made_shapes["_alk_trial_faults"]),
+    }
+    assert _check(without_sqlstate) == []
+
+    # 2. Missing any other required column still fails.
+    missing_required = {
+        "_alk_tool_trace": {
+            k: v
+            for k, v in without_sqlstate["_alk_tool_trace"].items()
+            if k != ("column", "arguments")
+        },
+        "_alk_trial_faults": dict(made_shapes["_alk_trial_faults"]),
+    }
+    assert any("public._alk_tool_trace lacks column arguments" in p for p in _check(missing_required))
+
+    # 3. Present `sqlstate` with wrong type/constraints still fails.
+    wrong_sqlstate_type = {
+        "_alk_tool_trace": {
+            **without_sqlstate["_alk_tool_trace"],
+            ("column", "sqlstate"): "integer not null",
+        },
+        "_alk_trial_faults": dict(made_shapes["_alk_trial_faults"]),
+    }
+    problems = _check(wrong_sqlstate_type)
+    assert any(
+        "public._alk_tool_trace has column sqlstate integer not null" in p
+        and "which the harness makes as text" in p
+        for p in problems
+    )
+
+    # 4. PostgresLog on a table lacking `sqlstate` (non-owner role cannot ALTER) writes & reads cleanly.
+    import sys
+
+    class _FakePgError(Exception):
+        pass
+
+    monkeypatch.setitem(sys.modules, "psycopg", SimpleNamespace(Error=_FakePgError))
+
+    base_cols = [
+        "name", "arguments", "result", "ok", "error", "at",
+        "action_id", "outcome", "refusal", "refusal_code", "idempotency_key",
+        "actor_id", "parent_event_id", "on_behalf_of",
+        "method", "fault", "endpoint", "call_execution_id",
+    ]
+    stored: list[tuple[list[str], tuple[Any, ...]]] = []
+
+    class _LegacyConn:
+        def execute(self, sql: str, params: Any = None) -> Any:
+            if sql.startswith("ALTER TABLE"):
+                raise _FakePgError("must be owner of table _alk_tool_trace")
+            if sql.startswith("SELECT * FROM public._alk_tool_trace LIMIT 0"):
+                return SimpleNamespace(description=[(c,) for c in base_cols], fetchall=lambda: [])
+            if sql.startswith("INSERT INTO public._alk_tool_trace("):
+                cols = [c.strip() for c in sql.split("(", 1)[1].split(")", 1)[0].split(",")]
+                assert "sqlstate" not in cols
+                stored.append((cols, tuple(params)))
+                return SimpleNamespace(description=[], fetchall=lambda: [])
+            if sql.startswith("SELECT * FROM public._alk_tool_trace"):
+                cols = stored[0][0]
+                decoded = [
+                    tuple(
+                        json.loads(val) if col in ("arguments", "result") and isinstance(val, str) else val
+                        for col, val in zip(row_cols, row_vals, strict=True)
+                    )
+                    for row_cols, row_vals in stored
+                ]
+                return SimpleNamespace(
+                    description=[(c,) for c in cols],
+                    fetchall=lambda: decoded,
+                )
+            return SimpleNamespace(description=[], fetchall=lambda: [])
+
+    pg_log = PostgresLog("postgresql://unused")
+
+    @contextmanager
+    def _fake_connect(**_kw: Any):
+        yield _LegacyConn()
+
+    pg_log._connect = _fake_connect  # type: ignore[method-assign]
+    pg_log.write({
+        "name": "run_sql",
+        "arguments": {"sql": "SELECT 1"},
+        "result": {"rows": [{"n": 1}]},
+        "ok": True,
+        "error": "",
+        "at": 1.0,
+        "actor_id": "agent",
+        "outcome": "committed",
+        "sqlstate": "",
+    })
+    pg_log.write({
+        "name": "run_sql",
+        "arguments": {"sql": "SELECT 2"},
+        "result": {"ok": False, "error": 'role "analyst_ro" does not exist'},
+        "ok": True,
+        "error": "",
+        "at": 2.0,
+        "actor_id": "agent",
+        "outcome": "committed",
+        "sqlstate": "",
+    })
+    rows = pg_log.rows()
+    assert len(rows) == 2
+    assert all("sqlstate" not in row for row in rows)
+    calls = _calls_from_rows(monkeypatch, rows)
+    assert len(calls) == 2
+    assert calls[0].ok is True and calls[0].sqlstate == "" and calls[0].db_error is False
+    assert calls[1].ok is False and calls[1].sqlstate == "" and calls[1].db_error is True
+    assert answered(calls, "run_sql") == [calls[0]]
+    assert succeeded(calls, "run_sql") == [calls[0]]
+
+    # 5. Old-bundle door without BOUND_ACTIONS degrades cleanly to empty bound/unreached.
+    door = InProcessDoor(WorldDoor(_AgentRuns({}), MemoryLog(), DictRoster({})), bound_tools="")
+    assert door.receipt(called="run_sql") == {
+        "trial_known": True,
+        "bound": [],
+        "reached": [],
+        "unreached": [],
+    }
+
+
+

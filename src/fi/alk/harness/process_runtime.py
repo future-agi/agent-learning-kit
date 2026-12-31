@@ -9676,6 +9676,15 @@ def _harness_table_shapes(
     return shapes
 
 
+# Additive harness table parts introduced after `HARNESS_TABLES_COMPLETE` was first sealed into bundles: a bundle
+# sealed earlier may omit them, while any bundle that defines them must still match their exact shape.
+_OPTIONAL_HARNESS_PARTS: frozenset[tuple[str, str, str]] = frozenset(
+    {
+        ("_alk_tool_trace", "column", "sqlstate"),
+    }
+)
+
+
 def _harness_shape_problems(
     *,
     port: int,
@@ -9755,6 +9764,8 @@ def _harness_shape_problems(
                 )
         if complete:
             for kind, key in sorted(set(made) - set(have)):
+                if (table, kind, key) in _OPTIONAL_HARNESS_PARTS:
+                    continue
                 problems.append(
                     f"harness table public.{table} lacks {kind} {key}, which the harness makes"
                 )
