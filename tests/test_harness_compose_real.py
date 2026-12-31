@@ -145,13 +145,28 @@ def test_a_dotenv_linking_outside_the_job_is_refused(tmp_path):
     _refused(tmp_path, source, "a .env outside the project")
 
 
-def test_a_built_image_named_outside_the_job_is_refused(tmp_path):
+def test_a_built_image_named_outside_the_job_is_kept_under_the_job(tmp_path):
+    """An image that already has the name on this daemon stays as it is."""
+    name = f"l5-canary-{uuid.uuid4().hex[:8]}/agent"
     source = _source(
         tmp_path,
-        "services:\n  agent:\n    build: .\n    image: l5-canary/agent:latest\n",
-        Dockerfile=f'FROM {_IMAGE}\nCMD ["sleep", "300"]\n',
+        f"services:\n  agent:\n    build: .\n    image: {name}\n",
+        Dockerfile=f'FROM {_IMAGE}\nLABEL l5=job\nCMD ["sleep", "300"]\n',
     )
-    _refused(tmp_path, source, "agent: built image name outside the project")
+    _docker("tag", _IMAGE, name)
+    session, built = tmp_path / "session", ""
+    try:
+        environment = provision(source, session)
+        built = f"{environment.project}/{name}:latest"
+        assert _config(environment)["services"]["agent"]["image"] == built
+        label = "{{index .Config.Labels \"l5\"}}"
+        assert _docker("image", "inspect", "--format", label, built).strip() == "job"
+        image_id = ("image", "inspect", "--format", "{{.Id}}")
+        assert _docker(*image_id, name) == _docker(*image_id, _IMAGE)
+    finally:
+        stop(session)
+        for image in filter(None, (name, built)):
+            subprocess.run(["docker", "image", "rm", image], capture_output=True)
 
 
 def test_a_real_job_keeps_its_names_and_tears_down_only_its_own_project(tmp_path):

@@ -4310,6 +4310,86 @@ def test_a_built_image_named_inside_the_project_is_accepted(tmp_path, service):
     )
 
 
+@pytest.mark.parametrize(
+    ("image", "name"),
+    [
+        ("my-agent", "my-agent:latest"),
+        ("my-agent:1.2", "my-agent:1.2"),
+        ("registry.example/team/agent:1", "registry.example/team/agent:1"),
+        ("localhost:5000/agent", "localhost-5000/agent:latest"),
+        (f"my-agent@sha256:{'0' * 64}", "my-agent:latest"),
+        ("redis:7-alpine", "redis:7-alpine"),
+    ],
+)
+def test_a_built_image_is_moved_under_the_project(tmp_path, image, name):
+    services = {
+        "agent": {"build": ".", "image": image},
+        "worker": {"image": image},
+        "database": {"image": "postgres:16"},
+    }
+    config = {"services": services}
+
+    moved = provisioning._move_built_images_under_project(config, _PROJECT)
+
+    assert moved == {
+        "agent": f"{_PROJECT}/{name}",
+        "worker": f"{_PROJECT}/{name}",
+    }
+    assert services["agent"]["image"] == services["worker"]["image"] == moved["agent"]
+    assert services["database"]["image"] == "postgres:16"
+    _validate_compose_security(config, str(tmp_path), project=_PROJECT)
+
+
+def test_only_an_outside_name_of_a_build_is_moved():
+    config = {
+        "services": {
+            "named": {"build": ".", "image": f"{_PROJECT}-agent"},
+            "unnamed": {"build": "."},
+            "pulled": {"image": "my-agent"},
+        }
+    }
+
+    assert provisioning._move_built_images_under_project(config, _PROJECT) == {}
+
+
+def test_a_job_that_names_the_image_it_builds_is_provisioned(tmp_path, monkeypatch):
+    """The name goes through the override, so every later render of the job has it too."""
+    source = tmp_path / "agent"
+    source.mkdir()
+    (source / "Dockerfile").write_text("FROM scratch\n")
+    (source / "compose.yml").write_text(
+        "services:\n"
+        "  app: {build: ., image: my-app}\n"
+        "  worker: {image: 'my-app:latest', profiles: [jobs]}\n"
+    )
+
+    def run(environment, *arguments, **_kwargs):
+        if "config" not in arguments:
+            return ""
+        files = [environment.compose_file, environment.compose_override_file]
+        services: dict[str, dict] = {}
+        for path in filter(None, files):
+            document = provisioning.yaml.load(
+                Path(path).read_text(), provisioning._TagLoader
+            )
+            for name, service in document["services"].items():
+                services.setdefault(name, {}).update(service)
+        return json.dumps({"services": services})
+
+    monkeypatch.setattr(provisioning, "_run", run)
+
+    environment = provision(source, tmp_path / "session")
+
+    renders = [
+        provisioning._config(environment),
+        provisioning._refresh_compose_ports(tmp_path / "session", environment),
+    ]
+    for rendered in renders:
+        assert {
+            name: service["image"] for name, service in rendered["services"].items()
+        } == dict.fromkeys(("app", "worker"), f"{environment.project}/my-app:latest")
+
+
 def test_without_a_project_every_named_build_is_refused(tmp_path):
     _validate_compose_security({"services": {"agent": {"build": "."}}}, str(tmp_path))
     with pytest.raises(
