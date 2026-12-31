@@ -208,9 +208,9 @@ def _diagnostic(code=MISSING_POSTGRES_ROLE) -> HarnessDiagnostic:
     )
 
 
-def _build(tmp_path, monkeypatch, *, roles_file: bool, data_store: bool = True, beside=()):
+def _build(tmp_path, monkeypatch, *, roles_file: bool, data_store: bool = True, beside=(), listed=None):
     """A source whose reading left the roles file out of `schema_from`, and a validation that fails as the readiness
-    call does until the saved contract lists a file creating the role."""
+    call does until the saved contract lists a file creating the role. `listed` is what the repair reading lists."""
     source = tmp_path / "source"
     authoring = tmp_path / "authoring"
     (source / "db").mkdir(parents=True)
@@ -234,7 +234,8 @@ def _build(tmp_path, monkeypatch, *, roles_file: bool, data_store: bool = True, 
         candidate["agent"] = "must-not-be-promoted"
         candidate["data_store"] = {
             "kind": "postgres",
-            "schema_from": ["db/00_schema.sql", "db/01_roles.sql"] if roles_file else "db/00_schema.sql",
+            "schema_from": listed
+            or (["db/00_schema.sql", "db/01_roles.sql"] if roles_file else "db/00_schema.sql"),
         }
         Path(args.out, "contract.json").write_text(json.dumps(candidate))
         return 0
@@ -285,6 +286,26 @@ def test_a_role_still_missing_after_repair_stops_the_build_as_the_sources_to_fix
     record = json.loads((tmp_path / "failure.json").read_text())
     assert record["code"] == MISSING_POSTGRES_ROLE
     assert record["message"] == missing_postgres_role_message("analyst_ro")
+
+
+@pytest.mark.parametrize(
+    ("roles_file", "listed"),
+    [(False, ["db/00_schema.sql", "db/01_roles.sql"]), (True, ["db/01_roles.sql"])],
+    ids=["a_file_the_source_does_not_hold", "a_listed_file_dropped"],
+)
+def test_a_repair_listing_no_new_source_file_is_not_promoted_and_stops_as_the_sources_to_fix(
+    tmp_path, monkeypatch, roles_file, listed
+):
+    job, source, authoring, contract, validate, seen = _build(
+        tmp_path, monkeypatch, roles_file=roles_file, listed=listed
+    )
+    with pytest.raises(RuntimeValidationError) as failure:
+        asyncio.run(validate_and_repair(job, source, authoring, validate=validate))
+    # The reading can only read: it is told so, and to leave the list alone when no source file creates the role.
+    assert any("you cannot create one" in text and "submit data_store unchanged" in text for text in seen)
+    assert reason_of(failure.value).code is ReasonCode.AGENT_POSTGRES_ROLE_MISSING
+    assert AgentContract.model_validate_json((authoring / "contract.json").read_text()) == contract
+    assert json.loads((tmp_path / "failure.json").read_text())["code"] == MISSING_POSTGRES_ROLE
 
 
 def test_a_missing_role_without_a_declared_data_store_reads_nothing_and_promotes_none(tmp_path, monkeypatch):
