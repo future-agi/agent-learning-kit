@@ -94,6 +94,7 @@ class ReasonCode(_StrEnum):
     REPAIR_EXHAUSTED = "repair_exhausted"
     TOOL_NOT_BOUND = "tool_not_bound"
     JS_MANIFEST_INVALID = "js_manifest_invalid"
+    AGENT_POSTGRES_ROLE_MISSING = "agent_postgres_role_missing"
 
 
 REASON_BUCKETS: Mapping[ReasonCode, Bucket] = MappingProxyType(
@@ -115,6 +116,7 @@ REASON_BUCKETS: Mapping[ReasonCode, Bucket] = MappingProxyType(
         ReasonCode.REPAIR_EXHAUSTED: "platform_internal",
         ReasonCode.TOOL_NOT_BOUND: "user_actionable",
         ReasonCode.JS_MANIFEST_INVALID: "user_actionable",
+        ReasonCode.AGENT_POSTGRES_ROLE_MISSING: "user_actionable",
     }
 )
 
@@ -137,6 +139,7 @@ REASON_OWNERS: Mapping[ReasonCode, RepairOwner] = MappingProxyType(
         ReasonCode.REPAIR_EXHAUSTED: RepairOwner.AUTHORING,
         ReasonCode.TOOL_NOT_BOUND: RepairOwner.SOURCE,
         ReasonCode.JS_MANIFEST_INVALID: RepairOwner.SOURCE,
+        ReasonCode.AGENT_POSTGRES_ROLE_MISSING: RepairOwner.SOURCE,
     }
 )
 

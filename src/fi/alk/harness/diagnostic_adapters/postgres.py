@@ -47,9 +47,18 @@ _SQLSTATE_TOKEN_RE = re.compile(
 # Machine-emitted PostgreSQL server errmsg templates from PostgreSQL's C source (not natural-language
 # model or user prose), mapped to their 5-character SQLSTATE so is_agent_sqlstate stays the sole
 # classification function.
+# guc.c (check_role) / rolecmds.c: SET [LOCAL] ROLE against a missing role (22023; GRANT/ALTER is 42704).
+_MISSING_ROLE_TEMPLATE = re.compile(r'\brole\s+"([^"]+)"\s+does not exist\b', re.IGNORECASE)
+
+
+def missing_role_name(text: Any) -> str | None:
+    """The role PostgreSQL's ``role "<name>" does not exist`` message names in ``text``, else ``None``."""
+    named = _MISSING_ROLE_TEMPLATE.search(text) if isinstance(text, str) else None
+    return named.group(1) if named else None
+
+
 _AGENT_PG_ERROR_TEMPLATES: tuple[tuple[re.Pattern[str], str], ...] = (
-    # guc.c (check_role) / rolecmds.c: SET [LOCAL] ROLE against a missing role (22023; GRANT/ALTER is 42704).
-    (re.compile(r'\brole\s+"[^"]+"\s+does not exist\b', re.IGNORECASE), "22023"),
+    (_MISSING_ROLE_TEMPLATE, "22023"),
     # guc.c: SET [LOCAL] ROLE GUC validation error naming the role parameter.
     (re.compile(r'\binvalid value for parameter\s+"role":', re.IGNORECASE), "22023"),
     # parse_relation.c: double-quoted relation identifier missing from search_path.
@@ -309,5 +318,6 @@ __all__ = [
     "extract_sqlstates",
     "is_agent_db_error_result",
     "is_agent_sqlstate",
+    "missing_role_name",
     "parse_framework_message_content",
 ]

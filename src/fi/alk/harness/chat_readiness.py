@@ -23,6 +23,7 @@ from fi.simulate.agent.wrappers.http import (
 )
 
 from .chat_transport import create_chat_wrapper, filter_request_variables
+from .diagnostic_adapters.postgres import db_error_reason, extract_sqlstates, missing_role_name
 from .diagnostics import (
     FAILURE_RULE_STATUS_PATH_EVIDENCE_REF,
     PROVIDER_CREDENTIALS_MISSING,
@@ -537,6 +538,36 @@ def _usable_tool_call(call):
         except ValueError:
             return False
     return isinstance(name, str) and bool(name.strip()) and isinstance(arguments, dict)
+
+
+MISSING_POSTGRES_ROLE = "agent_postgres_role_missing"
+
+
+def missing_postgres_role(calls: Iterable[Call]) -> str | None:
+    """The role a recorded agent call could not switch to because the world database never created it.
+
+    Only a call recorded as a PostgreSQL error is read, and never one whose SQLSTATE is not 22023."""
+    for call in calls:
+        if not getattr(call, "db_error", False) or call.refusal_code == "world_rule":
+            continue
+        texts = (str(call.error or ""), db_error_reason(call.result))
+        codes = {str(getattr(call, "sqlstate", "") or "").strip().upper()}
+        codes.update(code for text in texts for code in extract_sqlstates(text))
+        if codes - {"", "22023"}:
+            continue
+        for text in texts:
+            role = missing_role_name(text)
+            if role and len(role) <= 63 and role.isprintable():
+                return role
+    return None
+
+
+def missing_postgres_role_message(role: str) -> str:
+    return (
+        f'The agent switches to PostgreSQL role "{role}", which the world database never creates. '
+        f'Add a roles file creating "{role}" with only the privileges the agent needs, and list it '
+        "in the data store's schema files."
+    )
 
 
 async def probe_chat_ingress(
@@ -1129,6 +1160,22 @@ async def probe_chat_workflow(
         jsonrpc_workflow_error = _jsonrpc_protocol_workflow_error(artifacts.transcript)
         if jsonrpc_workflow_error is not None:
             raise failure("chat_ingress_failed", jsonrpc_workflow_error)
+        from .call_runner import _find_postgres_endpoint
+
+        missing_role = (
+            missing_postgres_role(outcome.calls)
+            if _find_postgres_endpoint(runtime) is not None
+            else None
+        )
+        if missing_role is not None:
+            # The source owns this: the reason outlives a repair that could not find a roles file.
+            raise failure(
+                MISSING_POSTGRES_ROLE,
+                missing_postgres_role_message(missing_role),
+                reason=FailureReason(
+                    code=ReasonCode.AGENT_POSTGRES_ROLE_MISSING, owner=RepairOwner.SOURCE
+                ),
+            )
         if not graded and requires_tool_evidence:
             raise failure(
                 "chat_tool_evidence_unverified",
