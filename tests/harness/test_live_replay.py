@@ -84,6 +84,31 @@ def test_a_sub_goal_an_unchanged_case_names_proves_every_case_again(tmp_path):
     assert validation.cases_to_replay(before, validation.proof_inputs(root)) is None
 
 
+def test_duplicate_sub_goal_names_replay_when_first_graded_copy_changes(tmp_path):
+    """N1: case_inputs uses first-wins matching Catalogue.named(); editing the shadowed second copy triggers no
+    replay, while editing the graded first copy replays every case."""
+    root = _authoring(tmp_path)
+    cat_path = root / "sub_goals.json"
+    catalogue = json.loads(cat_path.read_text(encoding="utf-8"))
+    first_looked_up = next(g for g in catalogue["sub_goals"] if g["name"] == "looked_up")
+    catalogue["sub_goals"].append({**first_looked_up, "what": "Shadowed second copy."})
+    cat_path.write_text(json.dumps(catalogue), encoding="utf-8")
+    before = validation.proof_inputs(root)
+
+    # Editing only the shadowed second copy must not trigger a replay.
+    catalogue["sub_goals"][-1]["what"] = "Shadowed second copy edited."
+    cat_path.write_text(json.dumps(catalogue), encoding="utf-8")
+    assert validation.cases_to_replay(before, validation.proof_inputs(root)) == set()
+
+    # Editing the graded first copy must trigger a full replay (unchanged cases name it).
+    for goal in catalogue["sub_goals"]:
+        if goal["name"] == "looked_up":
+            goal["what"] = "Graded first copy edited."
+            break
+    cat_path.write_text(json.dumps(catalogue), encoding="utf-8")
+    assert validation.cases_to_replay(before, validation.proof_inputs(root)) is None
+
+
 def _play(root: Path, monkeypatch, *, allowed_keys: set[str] | None = None) -> dict[str, Any]:
     seen: dict[str, Any] = {}
 

@@ -564,3 +564,129 @@ def test_play_stops_before_calling_further_steps_once_stop_is_set(monkeypatch):
         live_proof._play(scenario, _FakeWorld(), list(scenario.solution), stop=stop)
 
     assert called == ["step_one"]
+
+
+def _service_contract(tool_name: str = "lookup_order") -> Any:
+    entry = type("Entry", (), {"mode": "service", "endpoint": f"/{tool_name}"})()
+
+    class _Contract:
+        def tool_names(self) -> set[str]:
+            return {tool_name}
+
+        def entry_for(self, name: str) -> Any:
+            return entry if name == tool_name else None
+
+    return _Contract()
+
+
+def test_cancel_during_fresh_world_reset_does_not_block_or_touch_closing_instance(tmp_path, monkeypatch, quick):
+    """S1 residual: cancelling prove_beside while real prove_live -> fresh_world -> provider.reset is running on
+    the lane executor must return promptly without blocking asyncio.run or calling factory.create after stop."""
+    from fi.alk.harness.process_runtime import ProcessRuntimeProvider
+    from fi.alk.harness.scenario import Scenario, Step
+    from fi.alk.harness.scenario_tools import write_scenarios
+    from fi.alk.harness.catalogue import load_catalogue
+
+    output, staging, work = _stack(tmp_path)
+    # Give one scenario a service tool step so real prove_live selects it and calls fresh_world.
+    goals = load_catalogue(output)
+    write_scenarios(
+        [
+            Scenario(
+                name="lookup",
+                scenario_key="k-lookup",
+                instruction="Look it up.",
+                sub_goals=["looked_up"],
+                solution=[Step(tool="lookup_order", arguments={"id": "1"})],
+            )
+        ],
+        output,
+        goals,
+    )
+
+    entered_reset = threading.Event()
+    release_reset = threading.Event()
+    created: list[Any] = []
+
+    class _SlowResetProvider(ProcessRuntimeProvider):
+        def __init__(self) -> None:
+            pass
+
+        @property
+        def degrade_events(self):
+            return ()
+
+        def _reset_sync(self, runtime, keep_processes=False):
+            entered_reset.set()
+            release_reset.wait(timeout=5.0)
+
+    class _TrackingFactory:
+        async def create(self, runtime, *, rng, executor=None):
+            created.append(runtime)
+            raise AssertionError("factory.create must not run on a closing instance after cancel")
+
+    lane = type("Lane", (), {"endpoints": {live_proof.TOOL_PROXY: "http://127.0.0.1:9999"}, "world_index": 1})()
+    contract = _service_contract("lookup_order")
+
+    async def quick_review():
+        await _until(entered_reset.is_set)
+
+    started = time.monotonic()
+    try:
+        asyncio.run(
+            asyncio.wait_for(
+                overlap_proof.prove_beside(
+                    quick_review(),
+                    output=output,
+                    staging=staging,
+                    spare=[lane],
+                    provider=_SlowResetProvider(),
+                    factory=_TrackingFactory(),
+                    work=work,
+                    contract=contract,
+                    runtime="r1",
+                    seed=0,
+                ),
+                timeout=60,
+            )
+        )
+        elapsed = time.monotonic() - started
+        # Must NOT block waiting for the 5s _reset_sync thread.
+        assert elapsed < 1.0
+        assert created == []
+    finally:
+        release_reset.set()
+
+
+def test_fresh_world_checks_stop_before_and_after_reset():
+    """S1 residual: fresh_world aborts before reset when stop is already set, and before create if set during reset."""
+    lane = type("Lane", (), {"endpoints": {live_proof.TOOL_PROXY: "http://127.0.0.1:9999"}, "world_index": 1})()
+    contract = _service_contract("lookup_order")
+    resets: list[str] = []
+    creates: list[str] = []
+    stop = threading.Event()
+
+    class _Provider:
+        async def reset(self, runtime, *, work_directory, executor=None):
+            resets.append("reset")
+            stop.set()
+
+    class _Factory:
+        async def create(self, runtime, *, rng, executor=None):
+            creates.append("create")
+            return None
+
+    # Case 1: stop set during reset -> factory.create must not be called.
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            live_proof.fresh_world(_Provider(), _Factory(), lane, contract, Path("."), stop=stop)
+        )
+    assert resets == ["reset"] and creates == []
+
+    # Case 2: stop already set before fresh_world -> provider.reset must not be called.
+    resets.clear()
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            live_proof.fresh_world(_Provider(), _Factory(), lane, contract, Path("."), stop=stop)
+        )
+    assert resets == [] and creates == []

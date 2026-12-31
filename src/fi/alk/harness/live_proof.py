@@ -291,16 +291,29 @@ async def fresh_world(
     contract: AgentContract,
     work: Path,
     seed: int = 0,
+    *,
+    executor: Executor | None = None,
+    stop: threading.Event | None = None,
 ) -> Any:
     """`lane` reset to its baseline and a hosted world opened on it, with the tools the lane serves bound to it."""
+    _check_stop(stop)
     endpoints = service_endpoints(
         contract,
         lane.endpoints,
         served_by_toolbox(lane.endpoints),
         served_by_world_mcp(lane.endpoints),
     )
-    await provider.reset(lane, work_directory=work)
-    world = await factory.create(lane, rng=random.Random(seed))
+    _check_stop(stop)
+    if executor is None:
+        await provider.reset(lane, work_directory=work)
+    else:
+        await provider.reset(lane, work_directory=work, executor=executor)
+    _check_stop(stop)
+    if executor is None:
+        world = await factory.create(lane, rng=random.Random(seed))
+    else:
+        world = await factory.create(lane, rng=random.Random(seed), executor=executor)
+    _check_stop(stop)
     world.bind_tools(
         _address(lane.endpoints.get(TOOL_PROXY, "")),
         endpoints,
@@ -389,14 +402,15 @@ async def prove_live(
             )
 
     async def _prove_on(lane: Any, scenario: Scenario) -> LiveResult:
-        async def fresh() -> Any:
-            return await fresh_world(provider, factory, lane, contract, work, seed)
-
         extra: dict[str, Any] = {}
         if executor is not None:
             extra["executor"] = executor
         if stop is not None:
             extra["stop"] = stop
+
+        async def fresh() -> Any:
+            return await fresh_world(provider, factory, lane, contract, work, seed, **extra)
+
         return await _prove_case(
             scenario,
             catalogue,
@@ -488,7 +502,11 @@ async def prove_live(
             except Exception as exc:  # noqa: BLE001 - a case the live lane cannot play is recorded unplayed
                 unplayed[proof_key(scenario)] = _skipped(scenario, exc)
     for lane in lanes:
-        await provider.reset(lane, work_directory=work)
+        _check_stop(stop)
+        if executor is None:
+            await provider.reset(lane, work_directory=work)
+        else:
+            await provider.reset(lane, work_directory=work, executor=executor)
     ordered = {proof_key(one): results[proof_key(one)] for one in order if proof_key(one) in results}
     write_live(authoring, ordered)
     write_unplayed(
