@@ -11,6 +11,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 _CACHE_LOCK = threading.Lock()
 _MODEL_CACHE: dict[tuple[str, str], Any] = {}
 
@@ -89,12 +91,22 @@ def get_speaker_encoder(source: str = "speechbrain/spkrec-ecapa-voxceleb") -> An
     return _cached("speaker", source, _load)
 
 
+def _resample(samples: list[float], source_rate: int, target_rate: int) -> list[float]:
+    """Change the sample rate and keep only the frequencies that both rates can hold."""
+    if source_rate == target_rate:
+        return samples
+    count = max(1, round(len(samples) * target_rate / source_rate))
+    # irfft cuts or zero-pads the spectrum to the bins that ``count`` samples need.
+    resampled = np.fft.irfft(np.fft.rfft(samples), count) * (count / len(samples))
+    return resampled.clip(-1.0, 1.0).tolist()
+
+
 def load_audio_waveform(
     audio_path: str | Path,
     *,
     sample_rate: int = 16000,
 ) -> tuple[list[float], int]:
-    """Load mono audio samples in ``[-1.0, 1.0]`` from a WAV file or via librosa.
+    """Load mono audio in ``[-1.0, 1.0]`` at ``sample_rate`` from a WAV file or via librosa.
 
     Uses Python's stdlib ``wave`` module for 8/16-bit PCM WAV files so lightweight
     environments and tests work without extra native audio libraries, falling back
@@ -126,7 +138,7 @@ def load_audio_waveform(
                     sum(raw[i : i + channels]) / (channels * scale)
                     for i in range(0, len(raw), channels)
                 ]
-                return mono, sr
+                return _resample(mono, sr, sample_rate), sample_rate
         except wave.Error:
             pass
 

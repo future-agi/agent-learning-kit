@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from fi.evals.local.voice import _models
+from fi.evals.local.voice import _models, speaker
 from fi.evals.local.voice.hybrid import (
     VOICE_HYBRID_EVALS,
     MeanOpinionScoreEval,
@@ -196,6 +196,66 @@ def test_speaker_similarity_eval_embeddings_and_mock_ecapa_encoder(
         [{"reference_audio": str(wav_a), "candidate_audio": str(wav_b)}]
     ).eval_results[0]
     assert enc_res.output is not None and enc_res.output > 0.95
+
+
+def _tone(sample_rate: int, *frequencies: float, seconds: float = 0.5) -> list[float]:
+    return [
+        sum(0.4 * math.sin(2 * math.pi * hz * n / sample_rate) for hz in frequencies)
+        for n in range(int(sample_rate * seconds))
+    ]
+
+
+@pytest.mark.parametrize("sample_rate", [8000, 16000, 22050, 44100, 48000])
+def test_wav_audio_is_loaded_at_the_requested_rate(tmp_path: Path, sample_rate: int) -> None:
+    wav = _write_pcm_wav(tmp_path / "tone.wav", _tone(sample_rate, 1000), sample_rate)
+
+    samples, rate = _models.load_audio_waveform(wav, sample_rate=16000)
+
+    assert rate == 16000
+    assert samples == pytest.approx(_tone(16000, 1000), abs=1e-3)
+
+
+def test_downsampling_removes_frequencies_the_new_rate_cannot_hold(tmp_path: Path) -> None:
+    wav = _write_pcm_wav(tmp_path / "tones.wav", _tone(48000, 1000, 12000), 48000)
+    samples, _ = _models.load_audio_waveform(wav, sample_rate=16000)
+    assert samples == pytest.approx(_tone(16000, 1000), abs=1e-3)
+
+
+@pytest.mark.parametrize("torch_installed", [True, False])
+def test_speaker_encoder_gets_one_float32_waveform_at_16_khz(
+    tmp_path: Path, monkeypatch, torch_installed: bool
+) -> None:
+    wav_a = _write_pcm_wav(tmp_path / "a.wav", _tone(8000, 300), 8000)
+    wav_b = _write_pcm_wav(tmp_path / "b.wav", _tone(44100, 300), 44100)
+
+    class _Tensor:
+        def __init__(self, array: Any) -> None:
+            self.array, self.shape, self.dtype = array, array.shape, array.dtype
+
+    class _Torch:
+        from_numpy = _Tensor
+
+    def import_module(name: str) -> Any:
+        assert name == "torch"
+        if not torch_installed:
+            raise ImportError(name)
+        return _Torch
+
+    monkeypatch.setattr(speaker.importlib, "import_module", import_module)
+    batches: list[Any] = []
+
+    class _Encoder:
+        def encode_batch(self, wavs: Any) -> list[list[float]]:
+            batches.append(wavs)
+            return [[1.0, float(len(wavs.shape))]]
+
+    result = SpeakerSimilarityEval(config={"encoder": _Encoder()}).evaluate(
+        [{"reference_audio": str(wav_a), "candidate_audio": str(wav_b)}]
+    ).eval_results[0]
+
+    assert result.output == pytest.approx(1.0)
+    assert [(batch.shape, str(batch.dtype)) for batch in batches] == [((1, 8000), "float32")] * 2
+    assert all(isinstance(batch, _Tensor) is torch_installed for batch in batches)
 
 
 def test_voice_hybrid_evals_registry_exports_all_four_classes() -> None:
