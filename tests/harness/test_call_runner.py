@@ -2607,6 +2607,9 @@ def test_a_stall_is_attributed_from_the_last_turn(
         "Give me a second to check that.",
         "Hold on, let me check that for you.",
         "Got it, thank you. I'll be right back.",
+        "Please hold the line. I need to look up the policy.",
+        "Please hold while I check Dr. Patel's schedule.",
+        "Please hold the line while I remove the hold on your account.",
     ],
 )
 def test_a_caller_hold_request_stall_is_attributed_to_simulator(
@@ -2660,6 +2663,9 @@ def test_a_caller_hold_request_stall_is_attributed_to_simulator(
         "Hold on, tell me the total.",
         "One moment, what is your cancellation policy?",
         "Yes, that is correct.",
+        "I only have one minute.",
+        "They told me to hold the line.",
+        "The last agent said he would be right back.",
     ],
 )
 def test_a_caller_turn_with_domain_hold_or_question_still_attributes_stall_to_target_agent(
@@ -2695,6 +2701,54 @@ def test_a_caller_turn_with_domain_hold_or_question_still_attributes_stall_to_ta
     )
     assert exc.code == "target_agent_stalled"
     assert failure_domain_for_code(exc.code) is FailureDomain.AGENT
+
+
+def test_permanent_agent_error_after_caller_hold_request_stays_target_agent_failed(
+    tmp_path: Path,
+) -> None:
+    """A crashed agent must remain target_agent_failed even if the caller asked to hold first."""
+    from fi.alk.harness.job import FailureDomain
+
+    _job_obj, context = _context(tmp_path=tmp_path)
+    usage = _UsageSeen()
+    context = replace(context, usage_reporter=usage)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    agent_log = context.work_directory / "worlds" / "w0" / "agent" / "process.log"
+    agent_log.parent.mkdir(parents=True)
+    agent_log.write_text("", encoding="utf-8")
+
+    async def place_call(spec):
+        with agent_log.open("a", encoding="utf-8") as handle:
+            handle.write(
+                "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: "
+                "message='STT credit quota exhausted (429 Too Many Requests)', "
+                "status_code=429, retryable=False\n"
+            )
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="conversation_silence_timeout",
+                message="Conversation ended after silence timeout",
+                retryable=True,
+            ),
+            transcript="assistant: Sure.\nuser: Please hold the line.\n",
+            messages=[
+                {"role": "assistant", "content": "Sure."},
+                {"role": "user", "content": "Please hold the line."},
+            ],
+        )
+
+    runtime = _runtime(metadata={"livekit_agent_name": "agent-w0"})
+    runtime._agent_log_path = agent_log
+    aborted = _run_expect_abort(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        runtime,
+    )
+    assert aborted.code == "target_agent_failed"
+    assert "STT credit quota exhausted" in str(aborted)
+    assert [one["failure_domain"] for one in usage.recorded] == [FailureDomain.AGENT]
 
 
 def test_a_stall_under_a_transcript_failure_and_a_failed_teardown_both_reach_the_receipt(tmp_path: Path) -> None:

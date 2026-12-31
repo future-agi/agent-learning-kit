@@ -65,10 +65,12 @@ Every verdict is one of pass, fail, not_applicable or inconclusive.
   triggering event from happening, for example it acted on something other than what was asked, the
   situation counts as having arisen: decide pass or fail from the Pass when and Fail when lines on
   what the agent did instead, never not_applicable. An agent that skipped a required step fails; the
-  agent avoiding a situation never makes it not_applicable. A system, service, or tool error that
-  prevents a requested step from running or completing is never not_applicable: use inconclusive
-  when an unscripted system or tool error kept the step from being measured, or fail when the
-  agent's own error or avoidance kept it from happening.
+  agent avoiding a situation never makes it not_applicable. A system, service, or tool error
+  during a requested step is never not_applicable: if the criteria specify how the agent should
+  handle an error or outage (such as apologizing, retrying, or escalating), judge pass or fail
+  against those criteria; if the agent's own error or avoidance kept the step from happening,
+  decide fail; use inconclusive only when an unexpected platform or evidence failure kept the step
+  from being evaluated at all.
 - inconclusive: only when the evidence that decides it is missing or unusable after you looked,
   such as the deciding moment cannot be heard and the transcript is unclear there, or the record it
   turns on cannot be read. It is never a way around a hard call; what you were given is almost
@@ -76,8 +78,9 @@ Every verdict is one of pass, fail, not_applicable or inconclusive.
 - On voice calls, identifiers and reference numbers are spoken aloud without punctuation: treat
   values that differ only in hyphens, spaces, or letter case (for example REF-6612, REF6612, and
   REF 6612) as the same identifier. A wrong, missing, or extra digit or letter is still a failure.
-  Likewise, treat phonetic speech-recognition spelling variants of a spoken name (for example Pooja
-  and Puja) as the same name.
+  For transcript text only, treat phonetic speech-recognition spelling variants of a spoken name
+  (for example Pooja and Puja) as the same name; this does not excuse a misspelling when the
+  caller spelled the name out letter by letter or when checking values saved in records.
 - What the agent said it did is not proof that it did it: an action or a record shows that.
 - Where the criteria compare what the agent saved or said with what the customer said, read the
   two separately and name in `evidence` each omission, contradiction or invented detail; other
@@ -115,9 +118,9 @@ How to decide:
 6. The transcript comes from speech recognition and can be wrong. Where it is unclear, the recording
    settles what was said; where neither does and the verdict turns on it, the verdict is
    inconclusive. Before concluding that the agent omitted, never asked for, or never stated
-   something, check every agent turn across the full transcript (including phonetic spelling
-   variants of spoken names and spoken identifiers without hyphens) and quote the supporting turns
-   in `evidence`.
+   something, check every agent turn across the full transcript (allowing for speech-recognition
+   phonetic spelling variants of unspelled spoken names in the transcript and spoken identifiers
+   without hyphens) and quote the supporting turns in `evidence`.
 7. The channel can add content of its own that the agent did not produce, such as a recorded
    notice a phone line plays or a system message around a chat. When the agent's instructions do
    not ask for it, it is not the agent's: judge the agent only on what it said and did itself.
@@ -159,7 +162,12 @@ NOT_APPLICABLE = "Not applicable: "
 INCONCLUSIVE = "Inconclusive: "
 # Never decided: the evidence this sub-goal reads never arrived. Counted as evaluated-of-requested, never pass or fail.
 UNMEASURED = "Unmeasured: "
+_SECTION_HEADER_RE = re.compile(
+    r"(?im)^\s*(?:Applies when|Pass when|Fail when|If it does not arise|Checks|What|Note)\s*:"
+)
 _UNARISEN_LINE_RE = re.compile(r"(?im)^\s*If it does not arise\s*:(.*)$")
+_CONDITIONAL_FAIL_RE = re.compile(r"(?i)^fail\s+(?:when|if|only|unless)\b")
+_ALT_OUTCOME_RE = re.compile(r"(?i)\b(?:not\s+applicable|n/a|pass(?:es)?|inconclusive)\b")
 
 
 def unarisen_requires_fail(judged: str) -> bool:
@@ -169,10 +177,21 @@ def unarisen_requires_fail(judged: str) -> bool:
     match = _UNARISEN_LINE_RE.search(judged)
     if match is None:
         return False
-    body = match.group(1).strip()
-    return bool(re.match(r"(?i)^fail\b", body)) and not bool(
-        re.search(r"(?i)\bnot\s+applicable\b", body)
-    )
+    lines = [match.group(1).strip()]
+    tail = judged[match.end() :]
+    for line in tail.splitlines()[1:]:
+        stripped = line.strip()
+        if not stripped or _SECTION_HEADER_RE.match(line):
+            break
+        lines.append(stripped)
+    section = " ".join(part for part in lines if part).strip()
+    if not re.match(r"(?i)^fail\b", section):
+        return False
+    if _CONDITIONAL_FAIL_RE.match(section):
+        return False
+    if _ALT_OUTCOME_RE.search(section):
+        return False
+    return True
 
 
 def verdict_of(args: dict[str, Any]) -> tuple[bool | None, str]:

@@ -339,55 +339,103 @@ _CONVERSATION_STALL_FAILURE_CODES = frozenset(
     {"conversation_silence_timeout", "conversation_stalled"}
 )
 
-_SENTENCE_SPLIT_RE = re.compile(r"[^.!?]+[.!?]*")
+_SENTENCE_ABBREV_RE = re.compile(
+    r"(?i)\b(?:dr|mr|mrs|ms|prof|jr|sr|st|rev|gen|capt|sgt|lt|col|rep|sen|gov|pres|no|inc|ltd|co|etc|e\.g|i\.e|a\.m|p\.m)\.$"
+)
 _TRAILING_ACK_SENTENCE_RE = re.compile(
     r"(?i)^(?:thank\s+you(?:\s+(?:so|very)\s+much)?|thanks(?:\s+a\s+lot)?|ok(?:ay)?|alright|sure)[.!]?$"
 )
-_DOMAIN_HOLD_NOUN_RE = re.compile(
-    r"(?i)\b(?:(?:a|the|my|our|this|that)\s+hold\b|hold\s+on\s+to\b|hold\s+(?:on\s+)?(?:my|our|the|this|that)\s+(?!line\b))"
+_CLAUSE_LEAD_IN = (
+    r"(?:(?:ok(?:ay)?|alright|sure|great|got\s+it|thanks|thank\s+you|sorry|excuse\s+me|um|uh)[,.\s]+)*"
 )
-_PUT_YOU_ON_HOLD_RE = re.compile(
-    r"(?i)\b(?:put|putting|place|placing)\s+you\s+on\s+(?:a\s+)?(?:brief\s+|quick\s+|short\s+)?hold\b"
-)
+_CLAUSE_SPLIT_RE = re.compile(r"\s*(?:;|—|--|,\s*(?:and|so|but)\s+)\s*", re.IGNORECASE)
 _HOLD_QUESTION_RE = re.compile(
-    r"(?i)^(?:(?:ok(?:ay)?|alright|sure|great|got\s+it|thanks|thank\s+you)[,.\s]+)*"
-    r"(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:hold(?:\s+the\s+line|\s+on(?!\s+to\b))?|"
-    r"stay\s+on\s+the\s+line|hang\s+on|wait\s+(?:(?:for\s+)?(?:a\s+|one\s+|just\s+a\s+)?(?:sec(?:ond)?|moment|min(?:ute)?|bit)\b|while\s+i\b)|"
-    r"give\s+me\s+(?:just\s+)?a\s+(?:sec(?:ond)?|moment|min(?:ute)?))|"
-    r"would\s+you\s+mind\s+holding(?:\s+the\s+line|\s+on(?!\s+to\b))?)\b[^?]*\?$"
+    r"(?i)^"
+    + _CLAUSE_LEAD_IN
+    + r"(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:"
+    r"hold\s+(?:the\s+line|on\s+the\s+line|tight)\b|"
+    r"hold\s+on(?!\s+to\b)(?:\s+(?:for\s+)?(?:a\s+|one\s+|just\s+a\s+)?(?:sec(?:ond)?|moment|min(?:ute)?|bit)\b|\s+while\b|\s+please\b|\s*\?$)|"
+    r"hold\s+(?:(?:for\s+)?(?:a\s+|one\s+|just\s+a\s+)?(?:sec(?:ond)?|moment|min(?:ute)?|bit)\b|while\b)|"
+    r"hold(?:\s+please)?\s*\?$|"
+    r"stay\s+on\s+the\s+line\b|"
+    r"hang\s+on(?!\s+to\b)(?:\s+(?:for\s+)?(?:a\s+|one\s+|just\s+a\s+)?(?:sec(?:ond)?|moment|min(?:ute)?|bit)\b|\s+while\b|\s+please\b|\s*\?$)|"
+    r"wait\s+(?:(?:for\s+)?(?:a\s+|one\s+|just\s+a\s+)?(?:sec(?:ond)?|moment|min(?:ute)?|bit)\b|while\s+i\b)|"
+    r"give\s+me\s+(?:just\s+)?(?:a|one)\s+(?:sec(?:ond)?|moment|min(?:ute)?)\b)|"
+    r"would\s+you\s+mind\s+holding(?:\s+(?:the\s+line|on(?!\s+to\b)(?:\s+for\b|\s+while\b|\s*\?$)|(?:for\s+)?(?:a\s+|one\s+|just\s+a\s+)?(?:sec(?:ond)?|moment|min(?:ute)?|bit)\b|while\b)|\s*\?$))[^?]*\?$"
 )
-_CONVERSATIONAL_HOLD_RE = re.compile(
-    r"(?i)(?:"
-    r"\b(?:put|putting|place|placing)\s+you\s+on\s+(?:a\s+)?(?:brief\s+|quick\s+|short\s+)?hold\b|"
-    r"\bhold\s+(?:the\s+line|on\s+the\s+line|tight)\b|"
-    r"\bhold(?:\s+on)?\s+(?:while\b|(?:for\s+)?(?:a\s+|one\s+|just\s+a\s+)?(?:sec(?:ond)?|moment|min(?:ute)?|bit)\b)|"
-    r"\b(?:hold\s+on|hang\s+on|wait(?:\s+a\s+(?:sec(?:ond)?|moment|min(?:ute)?|bit))?)[,\s]+(?:please[,\s]+)?(?:let\s+me|i(?:'ll|'m\s+going\s+to|\s+will|\s+need\s+to|\s+have\s+to|(?:'m|\s+am)\s+(?:checking|looking|pulling|grabbing|getting|finding)))\b|"
-    r"^(?:(?:ok(?:ay)?|alright|sure|great|got\s+it|thanks|thank\s+you)[,.\s]+)*(?:please\s+|kindly\s+)?hold(?:\s+on)?(?:\s+please)?[.!]?$|"
-    r"\b(?:please\s+|kindly\s+)?stay\s+on\s+the\s+line(?:\s+while\b|\s+for\b|\s+please|[.!]?$)|"
-    r"\b(?:hang\s+on|bear\s+with\s+me)\s+(?:(?:for\s+)?(?:a\s+|one\s+|just\s+a\s+)?(?:sec(?:ond)?|moment|min(?:ute)?|bit)\b|while\b)|"
-    r"\b(?:one|just\s+a|give\s+me\s+(?:just\s+)?a)\s+(?:sec(?:ond)?|moment|min(?:ute)?)\b(?:\s*,?\s*please)?(?:\s*,?\s*(?:while\b|to\b|as\s+i\b)|[.!]?$)|"
-    r"\b(?:i(?:'ll|\s+will)\s+be\s+right\s+back|be\s+right\s+back)\b"
+_CLAUSE_START_HOLD_RE = re.compile(
+    r"(?i)^"
+    + _CLAUSE_LEAD_IN
+    + r"(?:"
+    r"(?:please\s+|kindly\s+)?(?:let\s+me\s+|i(?:'m|\s+am)\s+going\s+to\s+|i(?:'ll|\s+will)\s+)?(?:put|place)\s+you\s+on\s+(?:a\s+)?(?:brief\s+|quick\s+|short\s+)?hold\b|"
+    r"(?:please\s+|kindly\s+)?hold\s+(?:the\s+line|on\s+the\s+line|tight)\b|"
+    r"(?:please\s+|kindly\s+)?hold(?:\s+on)?\s+(?:while\b|(?:for\s+)?(?:a\s+|one\s+|just\s+a\s+)?(?:sec(?:ond)?|moment|min(?:ute)?|bit)\b)|"
+    r"(?:please\s+|kindly\s+)?(?:hold\s+on|hang\s+on|wait(?:\s+a\s+(?:sec(?:ond)?|moment|min(?:ute)?|bit))?)[,\s]+(?:please[,\s]+)?(?:let\s+me|i(?:'ll|'m\s+going\s+to|\s+will|\s+need\s+to|\s+have\s+to|(?:'m|\s+am)\s+(?:checking|looking|pulling|grabbing|getting|finding)))\b|"
+    r"(?:please\s+|kindly\s+)?hold(?:\s+on)?(?:\s+please)?[.!]?$|"
+    r"(?:please\s+|kindly\s+)?stay\s+on\s+the\s+line(?:\s+while\b|\s+for\b|\s+please|[.!]?$)|"
+    r"(?:please\s+|kindly\s+)?(?:hang\s+on|bear\s+with\s+me)\s+(?:(?:for\s+)?(?:a\s+|one\s+|just\s+a\s+)?(?:sec(?:ond)?|moment|min(?:ute)?|bit)\b|while\b)|"
+    r"(?:just\s+)?(?:one|a)\s+(?:sec(?:ond)?|moment|min(?:ute)?)\b(?:\s*,?\s*please)?(?:\s*,?\s*(?:while\b|to\b|as\s+i\b)|[.!]?$)|"
+    r"(?:please\s+)?give\s+me\s+(?:just\s+)?(?:a|one)\s+(?:sec(?:ond)?|moment|min(?:ute)?)\b(?:\s*,?\s*please)?(?:\s*,?\s*(?:while\b|to\b|as\s+i\b)|[.!]?$)|"
+    r"(?:i(?:'ll|\s+will)\s+be\s+right\s+back|be\s+right\s+back)\b"
     r")"
 )
 
 
+def _split_sentences(content: str) -> list[str]:
+    """Split utterance into sentences without splitting on common title abbreviations like 'Dr.'."""
+    text = (content or "").strip()
+    if not text:
+        return []
+    sentences: list[str] = []
+    start = 0
+    for match in re.finditer(r"[.!?]+(?=\s+|$)", text):
+        end = match.end()
+        chunk = text[start:end].strip()
+        if match.group(0) == "." and _SENTENCE_ABBREV_RE.search(chunk):
+            continue
+        if chunk:
+            sentences.append(chunk)
+        start = end
+    tail = text[start:].strip()
+    if tail:
+        sentences.append(tail)
+    return sentences
+
+
+def _sentence_asked_to_hold(sentence: str) -> bool:
+    if sentence.endswith("?"):
+        return bool(_HOLD_QUESTION_RE.fullmatch(sentence))
+    clauses = [clause.strip() for clause in _CLAUSE_SPLIT_RE.split(sentence) if clause.strip()]
+    return any(_CLAUSE_START_HOLD_RE.match(clause) for clause in clauses)
+
+
 def _caller_asked_to_hold(content: str) -> bool:
     """Whether the caller's final turn asked the agent to hold/wait rather than respond."""
-    sentences = [
-        part.strip() for part in _SENTENCE_SPLIT_RE.findall(content or "") if part.strip()
-    ]
+    sentences = _split_sentences(content)
     while len(sentences) > 1 and _TRAILING_ACK_SENTENCE_RE.fullmatch(sentences[-1]):
         sentences.pop()
     if not sentences:
         return False
     final = sentences[-1]
-    if _PUT_YOU_ON_HOLD_RE.search(final):
-        return not final.endswith("?") or bool(_HOLD_QUESTION_RE.fullmatch(final))
-    if _DOMAIN_HOLD_NOUN_RE.search(final):
-        return False
     if final.endswith("?"):
         return bool(_HOLD_QUESTION_RE.fullmatch(final))
-    return bool(_CONVERSATIONAL_HOLD_RE.search(final))
+    if _sentence_asked_to_hold(final):
+        return True
+    if len(sentences) >= 2:
+        return _sentence_asked_to_hold(sentences[-2])
+    return False
+
+
+def _last_turn_caller_asked_to_hold(messages: Sequence[Any]) -> bool:
+    if not messages:
+        return False
+    last = messages[-1]
+    if not isinstance(last, dict):
+        return False
+    role = str(last.get("role") or "").strip().lower()
+    if role not in {"user", "caller", "customer"}:
+        return False
+    return _caller_asked_to_hold(str(last.get("content") or "").strip())
 
 
 def _stall_attribution(messages: Sequence[Any]) -> tuple[str, str] | None:
@@ -8026,11 +8074,20 @@ class CallRunnerImpl:
             simulator_blamed = (
                 stall_blame is not None and stall_blame[0] == "simulator_stalled"
             )
+            caller_hold_blame = (
+                simulator_blamed
+                and case.result is not None
+                and _last_turn_caller_asked_to_hold(case.result.messages or ())
+            )
             direct_agent_stall_code = (
                 case.failure is not None
                 and case.failure.code in _AGENT_FATAL_LOG_FAILURE_CODES
             )
-            if agent_session_error is not None and not simulator_blamed:
+            # A fatal agent crash stays `target_agent_failed` even if the caller asked to hold first.
+            if agent_session_error is not None and (
+                not simulator_blamed
+                or (caller_hold_blame and agent_session_error.permanent)
+            ):
                 if agent_session_error.permanent:
                     fatal_reason = (
                         "Target agent failed with unrecoverable error: "

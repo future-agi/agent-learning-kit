@@ -810,51 +810,109 @@ def test_voice_world_flags_strict_ref_check_even_when_world_stores_ref_verbatim(
     assert proof_for("saved[-1] == want", modality="text").too_strict == []
 
 
-def test_voice_ref_normalization_accepts_hyphen_and_space_variants_and_rejects_wrong_digit():
+def test_voice_ref_normalization_uses_same_id_for_values_keys_and_never_merges_records():
     from fi.alk.harness.checks import (
         VoiceRefNormalizedWorld,
         extract_voice_reference_ids,
-        normalize_voice_ref_text,
+        normalize_voice_ref_value,
     )
 
     refs = extract_voice_reference_ids(
-        reference=[{"tool": "save_appeal", "arguments": {"ref": "REF-6612", "date": "2026-10-11"}}],
-        check_source='def check(world, calls):\n    return None if "REF-6612" in str(world.state()) else "bad"\n',
+        reference=[
+            {
+                "tool": "save_appeal",
+                "arguments": {
+                    "ref": "REF-6612",
+                    "alt_case": "ref-6612",
+                    "card": "4417-2290",
+                    "plain": "REF8899",
+                    "status": "appealed",
+                },
+            }
+        ],
     )
     assert "REF-6612" in refs
-    assert "2026-10-11" not in refs
+    assert "4417-2290" in refs
+    assert "REF8899" in refs
+    assert "appealed" not in refs
 
-    # Hyphenless, space-separated, and case variants normalize to canonical ref.
-    assert normalize_voice_ref_text("REF6612", refs) == "REF-6612"
-    assert normalize_voice_ref_text("REF 6612", refs) == "REF-6612"
-    assert normalize_voice_ref_text("ref 66 12", refs) == "REF-6612"
-    assert normalize_voice_ref_text("Saved REF6612 for appeal", refs) == "Saved REF-6612 for appeal"
+    # Whole-string values: hyphenless, space-separated, case, all-digit, and wanted-without-hyphen.
+    assert normalize_voice_ref_value("REF6612", refs) == "REF-6612"
+    assert normalize_voice_ref_value("REF 6612", refs) == "REF-6612"
+    assert normalize_voice_ref_value("ref 66 12", refs) == "REF-6612"
+    assert normalize_voice_ref_value("44172290", refs) == "4417-2290"
+    assert normalize_voice_ref_value("4417 2290", refs) == "4417-2290"
+    assert normalize_voice_ref_value("REF-8899", refs) == "REF8899"
+    assert normalize_voice_ref_value("REF 8899", refs) == "REF8899"
 
     # Wrong, missing, or extra digits/letters and conflicting digit splits NEVER normalize.
-    assert normalize_voice_ref_text("REF6613", refs) == "REF6613"
-    assert normalize_voice_ref_text("REF-6613", refs) == "REF-6613"
-    assert normalize_voice_ref_text("REF661", refs) == "REF661"
-    assert normalize_voice_ref_text("REF66120", refs) == "REF66120"
-    assert normalize_voice_ref_text("REX6612", refs) == "REX6612"
-    assert normalize_voice_ref_text("A-1-23", ("A-12-3",)) == "A-1-23"
+    assert normalize_voice_ref_value("REF6613", refs) == "REF6613"
+    assert normalize_voice_ref_value("4417-2291", refs) == "4417-2291"
+    assert normalize_voice_ref_value("REF661", refs) == "REF661"
+    assert normalize_voice_ref_value("REF66120", refs) == "REF66120"
+    assert normalize_voice_ref_value("REX6612", refs) == "REX6612"
+    assert normalize_voice_ref_value("A-1-23", ("A-12-3",)) == "A-1-23"
 
-    # Normalized world proxy rewrites state and retries SQL queries with spoken variants.
-    class _RawWorld:
-        def __init__(self, saved_ref: str) -> None:
-            self._saved_ref = saved_ref
+    # Keyed dict records normalize keys when no pre-existing wanted key collides.
+    class _StateWorld:
+        def __init__(self, state_data: dict[str, Any]) -> None:
+            self._state = state_data
 
         def state(self) -> dict[str, Any]:
-            return {"appeals": [{"ref": self._saved_ref}]}
+            return self._state
 
-        def query(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
-            if f"'{self._saved_ref}'" in sql:
-                return [{"ref": self._saved_ref}]
-            return []
+    keyed = VoiceRefNormalizedWorld(
+        _StateWorld({"appeals": {"REF6612": {"ref": "REF6612", "status": "appealed"}}}),
+        refs,
+    )
+    assert keyed.state() == {
+        "appeals": {"REF-6612": {"ref": "REF-6612", "status": "appealed"}}
+    }
 
-    wrapped = VoiceRefNormalizedWorld(_RawWorld("REF6612"), refs)
-    assert wrapped.state() == {"appeals": [{"ref": "REF-6612"}]}
-    assert wrapped.query("SELECT * FROM appeals WHERE ref = 'REF-6612'") == [{"ref": "REF-6612"}]
+    # S4: never merge two separate records in a list when the real wanted record already exists.
+    s4_list = VoiceRefNormalizedWorld(
+        _StateWorld(
+            {
+                "claims": [
+                    {"ref": "REF-6612", "status": "open"},
+                    {"ref": "REF6612", "status": "appealed"},
+                ]
+            }
+        ),
+        refs,
+    )
+    s4_claims = s4_list.state()["claims"]
+    assert s4_claims == [
+        {"ref": "REF-6612", "status": "open"},
+        {"ref": "REF6612", "status": "appealed"},
+    ]
+    assert not any(r["ref"] == "REF-6612" and r["status"] == "appealed" for r in s4_claims)
 
-    wrong = VoiceRefNormalizedWorld(_RawWorld("REF6613"), refs)
-    assert wrong.state() == {"appeals": [{"ref": "REF6613"}]}
-    assert wrong.query("SELECT * FROM appeals WHERE ref = 'REF-6612'") == []
+    # S4: never merge two separate keyed records in a dict when wanted key already exists.
+    s4_dict = VoiceRefNormalizedWorld(
+        _StateWorld(
+            {
+                "claims": {
+                    "REF-6612": {"ref": "REF-6612", "status": "open"},
+                    "REF6612": {"ref": "REF6612", "status": "appealed"},
+                }
+            }
+        ),
+        refs,
+    )
+    assert s4_dict.state()["claims"] == {
+        "REF-6612": {"ref": "REF-6612", "status": "open"},
+        "REF6612": {"ref": "REF6612", "status": "appealed"},
+    }
+
+    # Cross-collection: an existing seeded order does NOT block normalizing a new appeal record.
+    cross = VoiceRefNormalizedWorld(
+        _StateWorld(
+            {
+                "orders": [{"ref": "REF-6612", "status": "delivered"}],
+                "appeals": [{"ref": "REF6612", "status": "appealed"}],
+            }
+        ),
+        refs,
+    )
+    assert cross.state()["appeals"] == [{"ref": "REF-6612", "status": "appealed"}]

@@ -24,13 +24,12 @@ two would let a typo read as a finding about the agent.
 from __future__ import annotations
 
 import ast
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Callable
 
 from .world.handler_child import (
-    _same_numbers,
+    _ID_NOISE,
     answered,
     came_before,
     committed_writes,
@@ -45,150 +44,142 @@ from .world.handler_child import (
 from .world.handler_child import takes_reference as _takes_reference
 from .world.runtime import Call, GeneratedWorld
 
-_VOICE_HYPHEN_REF_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?=[A-Za-z0-9-]*[A-Za-z])(?=[A-Za-z0-9-]*\d)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+(?![A-Za-z0-9])"
-)
-_VOICE_SPACE_REF_RE = re.compile(
-    r"^(?=[A-Za-z0-9 ]*[A-Za-z])(?=[A-Za-z0-9 ]*\d)[A-Za-z0-9]+(?: [A-Za-z0-9]+)+$"
-)
-_VOICE_REF_SEP_RE = re.compile(r"[-\s]+")
-_NON_REF_SPACE_PREFIXES = frozenset(
-    {
-        "jan", "january", "feb", "february", "mar", "march", "apr", "april",
-        "may", "jun", "june", "jul", "july", "aug", "august", "sep", "sept",
-        "september", "oct", "october", "nov", "november", "dec", "december",
-        "step", "item", "option", "room", "floor", "page", "line", "part",
-        "tier", "level", "grade", "stage", "phase", "version", "day", "week",
-        "month", "year", "hour", "minute", "second", "case",
-    }
-)
 
-
-def _is_space_separated_voice_ref(text: str) -> bool:
-    stripped = text.strip()
-    if not _VOICE_SPACE_REF_RE.fullmatch(stripped):
+def _is_voice_reference_id(value: str) -> bool:
+    """Whether a reference argument string looks like an identifier/reference number."""
+    stripped = value.strip()
+    if not stripped or len(stripped) > 64 or len(stripped.split()) > 4:
         return False
-    parts = stripped.split(" ")
-    first = parts[0]
-    if first.casefold() in _NON_REF_SPACE_PREFIXES:
-        return False
-    if all(part == part.upper() for part in parts):
-        return True
-    return len(first) <= 6 and any(part.isdigit() and len(part) >= 2 for part in parts[1:])
+    compact = _ID_NOISE.sub("", stripped).lstrip("+")
+    return len(compact) >= 2 and compact.isalnum() and any(ch.isdigit() for ch in compact)
 
 
-def _collect_voice_refs_from_value(
-    value: Any, out: list[str], *, allow_space_whole: bool = False
-) -> None:
+def _collect_voice_ref_ids(value: Any, out: list[str]) -> None:
     if isinstance(value, str):
         stripped = value.strip()
-        if allow_space_whole and _is_space_separated_voice_ref(stripped):
+        if _is_voice_reference_id(stripped):
             out.append(stripped)
-        out.extend(_VOICE_HYPHEN_REF_RE.findall(value))
     elif isinstance(value, Mapping):
         for item in value.values():
-            _collect_voice_refs_from_value(item, out, allow_space_whole=allow_space_whole)
+            _collect_voice_ref_ids(item, out)
     elif isinstance(value, (list, tuple)):
         for item in value:
-            _collect_voice_refs_from_value(item, out, allow_space_whole=allow_space_whole)
+            _collect_voice_ref_ids(item, out)
 
 
-def _extract_check_string_literals(check_source: str) -> list[str]:
-    if not check_source:
-        return []
-    try:
-        tree = ast.parse(check_source)
-    except SyntaxError:
-        return []
-    return [
-        node.value
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Constant) and isinstance(node.value, str)
-    ]
-
-
-def extract_voice_reference_ids(
-    *,
-    reference: Sequence[Any] = (),
-    scenario: Any = None,
-    check_source: str = "",
-    failure_reason: str = "",
-) -> tuple[str, ...]:
-    """Collect canonical hyphen- or space-separated alphanumeric reference IDs for voice normalization."""
+def extract_voice_reference_ids(reference: Sequence[Any]) -> tuple[str, ...]:
+    """Collect wanted identifier/reference strings from `reference_of(solution)` steps."""
     found: list[str] = []
-    _collect_voice_refs_from_value(reference, found, allow_space_whole=True)
-    if scenario is not None:
-        solution = getattr(scenario, "solution", None) or ()
-        for step in solution:
-            args = step.get("arguments") if isinstance(step, Mapping) else getattr(step, "arguments", None)
-            _collect_voice_refs_from_value(args, found, allow_space_whole=True)
-        for attr in ("presented", "presented_fields", "instruction", "name"):
-            _collect_voice_refs_from_value(getattr(scenario, attr, None), found, allow_space_whole=False)
-    for literal in _extract_check_string_literals(check_source):
-        _collect_voice_refs_from_value(literal, found, allow_space_whole=True)
-    if failure_reason:
-        _collect_voice_refs_from_value(failure_reason, found, allow_space_whole=False)
-
-    # Deduplicate preserving order, and drop ambiguous compact collisions with distinct canonical forms.
-    unique = list(dict.fromkeys(found))
-    by_compact: dict[str, set[str]] = {}
-    for ref in unique:
-        compact = _VOICE_REF_SEP_RE.sub("", ref).casefold()
-        by_compact.setdefault(compact, set()).add(ref)
-    return tuple(
-        ref for ref in unique if len(by_compact[_VOICE_REF_SEP_RE.sub("", ref).casefold()]) == 1
-    )
-
-
-def normalize_voice_ref_text(text: str, refs: Sequence[str]) -> str:
-    """Rewrite spoken hyphen/space/case variants of canonical reference IDs while preserving all digits/letters."""
-    if not text or not refs:
-        return text
-    updated = text
-    for ref in refs:
-        compact = _VOICE_REF_SEP_RE.sub("", ref)
-        if not compact:
-            continue
-        pattern = re.compile(
-            r"(?<![A-Za-z0-9])"
-            + r"[-\s]*".join(re.escape(ch) for ch in compact)
-            + r"(?![A-Za-z0-9])",
-            re.IGNORECASE,
+    for step in reference or ():
+        args = (
+            step.get("arguments")
+            if isinstance(step, Mapping)
+            else getattr(step, "arguments", None)
         )
-
-        def _replace(match: re.Match[str], canonical: str = ref) -> str:
-            token = match.group(0)
-            if token == canonical:
-                return token
-            return canonical if _same_numbers(token, canonical) else token
-
-        updated = pattern.sub(_replace, updated)
-    return updated
+        _collect_voice_ref_ids(args, found)
+    return tuple(dict.fromkeys(found))
 
 
-def normalize_voice_ref_value(value: Any, refs: Sequence[str]) -> Any:
-    """Recursively normalize voice reference strings in tool calls and read-only world snapshots."""
+def _match_voice_ref(
+    value: str,
+    refs: Sequence[str],
+    ref_set: frozenset[str],
+    *,
+    blocked: frozenset[str] = frozenset(),
+) -> str:
+    if not value or value in ref_set:
+        return value
+    for wanted in refs:
+        if any(same_id(wanted, existing) for existing in blocked):
+            continue
+        if same_id(value, wanted):
+            return wanted
+    return value
+
+
+def _existing_wanted_by_field(
+    records: Sequence[Mapping[Any, Any]], ref_set: frozenset[str]
+) -> dict[Any, frozenset[str]]:
+    """Field -> wanted IDs already present verbatim on at least one sibling record."""
+    found: dict[Any, set[str]] = {}
+    for record in records:
+        for field, val in record.items():
+            if isinstance(val, str) and val in ref_set:
+                found.setdefault(field, set()).add(val)
+    return {field: frozenset(vals) for field, vals in found.items()}
+
+
+def normalize_voice_ref_value(
+    value: Any,
+    refs: Sequence[str],
+    *,
+    _ref_set: frozenset[str] | None = None,
+    _blocked_by_field: Mapping[Any, frozenset[str]] | None = None,
+) -> Any:
+    """Replace whole-string identifier values and dict keys with wanted reference IDs via `same_id`,
+    never merging two records that already exist separately in the same collection."""
     if not refs:
         return value
+    ref_set = frozenset(refs) if _ref_set is None else _ref_set
     if isinstance(value, str):
-        return normalize_voice_ref_text(value, refs)
+        return _match_voice_ref(value, refs, ref_set)
     if isinstance(value, Call):
         return replace(
             value,
-            arguments=normalize_voice_ref_value(value.arguments, refs),
-            result=normalize_voice_ref_value(value.result, refs),
+            arguments=normalize_voice_ref_value(value.arguments, refs, _ref_set=ref_set),
+            result=normalize_voice_ref_value(value.result, refs, _ref_set=ref_set),
         )
     if isinstance(value, dict):
-        return {k: normalize_voice_ref_value(v, refs) for k, v in value.items()}
-    if isinstance(value, list):
-        return [normalize_voice_ref_value(item, refs) for item in value]
-    if isinstance(value, tuple):
-        return tuple(normalize_voice_ref_value(item, refs) for item in value)
+        claimed_keys = {k for k in value if isinstance(k, str) and k in ref_set}
+        sibling_mappings = [v for v in value.values() if isinstance(v, Mapping)]
+        child_blocked = (
+            _existing_wanted_by_field(sibling_mappings, ref_set)
+            if len(sibling_mappings) > 1
+            else None
+        )
+        out: dict[Any, Any] = {}
+        for k, v in value.items():
+            new_k = k
+            if isinstance(k, str) and k not in ref_set:
+                candidate = _match_voice_ref(
+                    k, refs, ref_set, blocked=frozenset(claimed_keys)
+                )
+                if candidate != k:
+                    new_k = candidate
+                    claimed_keys.add(new_k)
+            if isinstance(v, str):
+                blocked = (_blocked_by_field or {}).get(k, frozenset())
+                new_v: Any = _match_voice_ref(v, refs, ref_set, blocked=blocked)
+            elif isinstance(v, Mapping) and child_blocked:
+                new_v = normalize_voice_ref_value(
+                    v, refs, _ref_set=ref_set, _blocked_by_field=child_blocked
+                )
+            else:
+                new_v = normalize_voice_ref_value(v, refs, _ref_set=ref_set)
+            out[new_k] = new_v
+        return out
+    if isinstance(value, (list, tuple)):
+        sibling_mappings = [item for item in value if isinstance(item, Mapping)]
+        child_blocked = (
+            _existing_wanted_by_field(sibling_mappings, ref_set)
+            if len(sibling_mappings) > 1
+            else None
+        )
+        items = [
+            normalize_voice_ref_value(
+                item,
+                refs,
+                _ref_set=ref_set,
+                _blocked_by_field=child_blocked if isinstance(item, Mapping) else None,
+            )
+            for item in value
+        ]
+        return tuple(items) if isinstance(value, tuple) else items
     return value
 
 
 class VoiceRefNormalizedWorld:
-    """Read-only proxy that normalizes spoken hyphen/space reference variants for voice check re-evaluation."""
+    """Read-only proxy for voice check retries that normalizes whole-string IDs in `state()`."""
 
     def __init__(self, world: Any, refs: Sequence[str]) -> None:
         self._world = world
@@ -196,62 +187,6 @@ class VoiceRefNormalizedWorld:
 
     def state(self, *args: Any, **kwargs: Any) -> Any:
         return normalize_voice_ref_value(self._world.state(*args, **kwargs), self._refs)
-
-    def events(self, *args: Any, **kwargs: Any) -> Any:
-        return normalize_voice_ref_value(self._world.events(*args, **kwargs), self._refs)
-
-    def read_file(self, *args: Any, **kwargs: Any) -> Any:
-        return normalize_voice_ref_value(self._world.read_file(*args, **kwargs), self._refs)
-
-    def query(self, sql: str, params: Any = None) -> Any:
-        rows = (
-            self._world.query(sql)
-            if params is None
-            else self._world.query(sql, params)
-        )
-        if rows:
-            return normalize_voice_ref_value(rows, self._refs)
-        # Retry SQL queries whose literal/params carry canonical hyphen/space refs against spoken DB forms.
-        for variant_fn in (
-            lambda r: _VOICE_REF_SEP_RE.sub("", r),
-            lambda r: _VOICE_REF_SEP_RE.sub(" ", r),
-        ):
-            alt_sql = sql
-            alt_params = params
-            changed = False
-            for ref in self._refs:
-                alt = variant_fn(ref)
-                if alt == ref:
-                    continue
-                if ref in alt_sql:
-                    alt_sql = alt_sql.replace(ref, alt)
-                    changed = True
-                if isinstance(alt_params, (list, tuple)):
-                    replaced = type(alt_params)(
-                        item.replace(ref, alt) if isinstance(item, str) and ref in item else item
-                        for item in alt_params
-                    )
-                    if replaced != alt_params:
-                        alt_params = replaced
-                        changed = True
-                elif isinstance(alt_params, dict):
-                    replaced_dict = {
-                        k: v.replace(ref, alt) if isinstance(v, str) and ref in v else v
-                        for k, v in alt_params.items()
-                    }
-                    if replaced_dict != alt_params:
-                        alt_params = replaced_dict
-                        changed = True
-            if not changed:
-                continue
-            retry_rows = (
-                self._world.query(alt_sql)
-                if alt_params is None
-                else self._world.query(alt_sql, alt_params)
-            )
-            if retry_rows:
-                return normalize_voice_ref_value(retry_rows, self._refs)
-        return normalize_voice_ref_value(rows, self._refs)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._world, name)

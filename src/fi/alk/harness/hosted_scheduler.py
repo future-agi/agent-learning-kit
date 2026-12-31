@@ -68,7 +68,6 @@ from .checks import (
 )
 from .joint_judge import OFF_SCRIPT, OFF_SCRIPT_CAUSED
 from .judge import INCONCLUSIVE, NOT_APPLICABLE, UNMEASURED, verdict_named
-from .terminal_verdict import core_sub_goals as _core_sub_goals
 from .terminal_verdict import decide as decide_terminal
 from .terminal_verdict import off_script_view
 from .world_door import (
@@ -2701,21 +2700,6 @@ def _resolve_rl_attempt(rl_attempt: int | None) -> int | None:
     return rl_attempt
 
 
-def _bundle_modality(pool: Any) -> str:
-    """Best-effort read of contract.json modality from the pool's bundle directory."""
-    bundle_dir = getattr(pool, "_bundle_dir", None)
-    if bundle_dir is None:
-        return ""
-    contract_path = Path(bundle_dir) / "contract.json"
-    if not contract_path.is_file():
-        return ""
-    try:
-        body = json.loads(contract_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return ""
-    return str(body.get("modality") or "").strip().lower() if isinstance(body, dict) else ""
-
-
 class HostedScheduler:
     """Drains a job's scenario list across a `WorldPool`, one asyncio task per scenario — lease()
     blocking when the pool is saturated is what caps concurrency at W, so nothing here re-derives
@@ -2749,15 +2733,20 @@ class HostedScheduler:
         judge_max_concurrency: int | None = None,
         pinned_clock: bool = True,
         today: Callable[[], date] | None = None,
-        modality: str | None = None,
     ) -> None:
         self._rl_attempt = _resolve_rl_attempt(rl_attempt)
         self._pool = pool
-        self._modality = (
-            str(modality).strip().lower()
-            if modality is not None
-            else _bundle_modality(pool)
-        )
+        bundle_dir = getattr(pool, "_bundle_dir", None)
+        if bundle_dir is not None:
+            from .call_runner import _bundle_contract
+
+            self._modality = (
+                str(_bundle_contract(Path(bundle_dir)).get("modality") or "")
+                .strip()
+                .lower()
+            )
+        else:
+            self._modality = ""
         self._skills = skills
         self._instrumentation = instrumentation
         self._simulated_sites = (
@@ -4689,12 +4678,7 @@ class HostedScheduler:
                 and self._is_voice_call(call_outcome)
             ):
                 ref_steps = reference_of(getattr(scenario, "solution", None) or ())
-                voice_refs = extract_voice_reference_ids(
-                    reference=ref_steps,
-                    scenario=scenario,
-                    check_source=getattr(goal.check, "_alk_source", ""),
-                    failure_reason=verdict.reason or "",
-                )
+                voice_refs = extract_voice_reference_ids(ref_steps)
                 if voice_refs:
                     retry_outcome = await _run_phase(
                         goal.check,
@@ -4718,6 +4702,13 @@ class HostedScheduler:
                     ):
                         retry_verdict = _classify_check(retry_outcome.value)
                         if retry_verdict.held and not retry_verdict.broken:
+                            logger.info(
+                                "voice_ref_retry_passed scenario=%s sub_goal=%s original_reason=%s refs=%s",
+                                scenario.scenario_key,
+                                goal.name,
+                                verdict.reason or "",
+                                ",".join(voice_refs),
+                            )
                             verdict = retry_verdict
             if verdict.broken and (both or not goal.judged):
                 if worker:
@@ -5363,7 +5354,6 @@ class HostedScheduler:
                 if _missing_evidence(goal, call_outcome)
             )
             | lacking_evidence,
-            core_sub_goals=_core_sub_goals(scenario.sub_goals),
         )
         if not decision.graded:
             ungraded_message = decision.operator_detail or decision.failure_detail or ""

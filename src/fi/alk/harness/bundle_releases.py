@@ -76,7 +76,7 @@ from .reward_weighting import (
 from .scenario import Scenario
 from .simulator import SIMULATOR
 from .suite_splits import split_suite
-from .terminal_verdict import Decision, Status, core_sub_goals, decide, off_script_view, task_results
+from .terminal_verdict import Decision, Status, decide, off_script_view, task_results
 from .world.runtime import Call, GeneratedWorld, settled
 from .world.snapshot import restore
 from .world_door import Outcome, ToolCall, routed_faults
@@ -357,7 +357,6 @@ def _decision_parts(
     )
     reference = reference_of(scenario.solution)
     results: list[SubGoalResult] = []
-    scenario_goals: list[Any] = []
     parts: dict[str, bool | None] = {}
     pending: list[tuple[int, Any]] = []  # judged sub-goals still to decide, by their place in `results`
     lacking: set[str] = set()
@@ -368,7 +367,6 @@ def _decision_parts(
         goal = trial.catalogue.named(name)
         if goal is None:
             continue  # not in the suite's catalogue: graded by nothing, as `prove.checks_for` reads it
-        scenario_goals.append(goal)
         judged = bool(goal.judged.strip())
         if goal.worker:
             # A worker's check reads only that worker's calls, and a trainer episode has no workers.
@@ -419,7 +417,6 @@ def _decision_parts(
         off_script=off_script or None,
         failed_checks=failed_checks,
         caused_by_contradiction=caused,
-        core_sub_goals=core_sub_goals(scenario_goals),
     )
     if not decision.graded:
         # An ungraded trial carries no label, so none of its parts may be read as one either.

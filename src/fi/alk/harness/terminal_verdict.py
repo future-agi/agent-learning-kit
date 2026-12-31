@@ -40,8 +40,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Mapping, Protocol, Sequence, TypeVar
 
-from .catalogue import is_attack_overlay
-from .judge import INCONCLUSIVE, NOT_APPLICABLE, UNMEASURED, unarisen_requires_fail
+from .judge import INCONCLUSIVE, UNMEASURED
 from .reward_weighting import validate_score_inputs
 
 # The reward definition. Bump it whenever `decide` or `reward_for` changes what a trial earns, so
@@ -117,45 +116,6 @@ def task_results(results: Sequence[SubGoalLike]) -> list[SubGoalLike]:
     one here would let a sub-agent's failure fail a task the agent completed correctly.
     """
     return [result for result in results if (getattr(result, "subject", "task") or "task") == "task"]
-
-
-def core_sub_goals(sub_goals: Sequence[Any]) -> frozenset[str]:
-    """Task sub-goals representing main task steps whose absence cannot quietly pass a trial.
-
-    Excludes worker-scoped checks, actor sub-goals, explicit guards, attack overlays, and
-    hard-constraint rule guards so legitimate conditional Not applicable verdicts still pass.
-    """
-    core: set[str] = set()
-    for goal in sub_goals:
-        name = str(getattr(goal, "name", "") or "").strip()
-        if not name:
-            continue
-        subject = str(getattr(goal, "subject", "task") or "task").strip()
-        if subject != "task":
-            continue
-        if str(getattr(goal, "actor", "") or "").strip():
-            continue
-        role = str(getattr(goal, "role", "") or "").strip().lower()
-        if role == "guard":
-            continue
-        if is_attack_overlay(getattr(goal, "overlay", "")):
-            continue
-        if getattr(goal, "covers_rules", None):
-            continue
-        judged = str(getattr(goal, "judged", "") or "")
-        if role == "progress" or bool(getattr(goal, "both", False)) or unarisen_requires_fail(judged):
-            core.add(name)
-    return frozenset(core)
-
-
-def _not_applicable_details(results: Sequence[SubGoalLike]) -> str:
-    """Operator-only diagnostic details for core sub-goals returned as Not applicable."""
-    parts: list[str] = []
-    for result in results:
-        reason = result.reason or ""
-        why = reason.removeprefix(NOT_APPLICABLE).strip() if reason.startswith(NOT_APPLICABLE) else reason.strip()
-        parts.append(f"{result.name}: {why}" if why else result.name)
-    return "; ".join(parts)
 
 
 def off_script_failures(
@@ -273,7 +233,6 @@ def decide(
     lacking_evidence: frozenset[str] = frozenset(),
     failed_checks: Mapping[str, bool] | None = None,
     caused_by_contradiction: frozenset[str] = frozenset(),
-    core_sub_goals: frozenset[str] = frozenset(),
 ) -> Decision:
     """The trial's terminal decision from its evidence.
 
@@ -339,22 +298,6 @@ def decide(
             status=Status.ERRORED,
             failure_code="check_broken",
             failure_detail="the scenario declared no task sub-goal, so nothing about the task was measured",
-        )
-    elif unmeasured_core := [
-        result
-        for result in scoped
-        if result.name in core_sub_goals
-        and result.held is True
-        and (result.reason or "").startswith(NOT_APPLICABLE)
-    ]:
-        # A main task step could not be measured: return no score rather than a silent pass.
-        names = ", ".join(result.name for result in unmeasured_core)
-        details = _not_applicable_details(unmeasured_core)
-        return Decision(
-            status=Status.ERRORED,
-            failure_code="evidence_unmeasured",
-            failure_detail=f"a core sub-goal was not measured: {names}",
-            operator_detail=f"a core sub-goal was not measured: {details}",
         )
     else:
         decision = Decision(status=Status.PASSED)

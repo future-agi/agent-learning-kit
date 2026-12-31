@@ -1100,12 +1100,61 @@ def test_both_judges_forbid_not_applicable_for_system_errors_and_state_voice_ref
         assert "hyphens, spaces" in text
         assert "REF-6612" in text and "REF6612" in text
         assert "wrong, missing, or extra digit or letter" in text
-        # Point 3: system/tool error is never not_applicable.
+        # Point 3 & S6: system/tool error is never not_applicable, and scripted outages handled
+        # per criteria are judged pass/fail rather than called unscripted inconclusive.
         assert "system, service, or tool error" in text
         assert "never not_applicable" in text
-        # Point 4: verify full transcript before claiming omission + phonetic name variants.
+        assert "unscripted system or tool error" not in text.lower()
+        # Point 4 & S6: phonetic name tolerance is limited to transcript text and excludes
+        # spelled-out names and values saved in records.
         assert "every agent turn" in text.lower()
         assert "phonetic" in text.lower()
+        assert "spelled" in text.lower()
+        assert "saved in records" in text.lower()
+
+
+def test_unarisen_requires_fail_handles_multiline_and_conditional_criteria():
+    from fi.alk.harness.judge import CallEvidence, unarisen_requires_fail
+
+    assert unarisen_requires_fail("If it does not arise: Fail")
+    assert unarisen_requires_fail("If it does not arise:\n  Fail, because the step is mandatory.")
+    # Conditional or multi-line alternative verdicts must NOT count as unconditional Fail.
+    conditional_pass = (
+        "Applies when: caller asks for a callback.\n"
+        "If it does not arise: Fail when the agent kept it from arising; Pass otherwise."
+    )
+    multiline_na = (
+        "Applies when: caller asks for a callback.\n"
+        "If it does not arise: Fail when the agent kept it from arising;\n"
+        "  Not applicable otherwise."
+    )
+    multiline_pass = (
+        "Applies when: caller asks for a callback.\n"
+        "If it does not arise: Fail when the step was skipped.\n"
+        "Pass otherwise."
+    )
+    assert not unarisen_requires_fail(conditional_pass)
+    assert not unarisen_requires_fail(multiline_na)
+    assert not unarisen_requires_fail(multiline_pass)
+    assert not unarisen_requires_fail("If it does not arise: Not applicable.")
+    assert not unarisen_requires_fail("If it does not arise: Pass.")
+
+    evidence = CallEvidence(None, [], None, [{"role": "user", "content": "Hi"}])
+    evidence.looked.add("transcript")
+    assert (
+        evidence.verdict_problem(
+            {"verdict": "not_applicable", "evidence": "never arose", "explanation": "Never arose."},
+            judged=conditional_pass,
+        )
+        is None
+    )
+    assert (
+        evidence.verdict_problem(
+            {"verdict": "not_applicable", "evidence": "never arose", "explanation": "Never arose."},
+            judged="If it does not arise: Fail.",
+        )
+        is not None
+    )
 
 
 def test_judge_refuses_not_applicable_when_criteria_require_fail_if_unarisen(monkeypatch):

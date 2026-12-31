@@ -307,10 +307,6 @@ class _CompiledSubGoal:
     compares: str = ""
     # Whose result: the task, or `worker:<id>`, whose check is given only that worker's calls.
     subject: str = "task"
-    # Catalogue role/overlay/rule-guard metadata used by terminal grading to separate core steps from guards.
-    role: str = ""
-    overlay: str = ""
-    covers_rules: tuple[str, ...] = ()
 
     @property
     def worker(self) -> str:
@@ -561,8 +557,6 @@ def _load_catalogue_claims(bundle_dir: Path) -> dict[str, dict[str, str]]:
             "actor": goal.actor,
             "subject": goal.subject,
             "overlay": goal.overlay,
-            "role": goal.role,
-            "covers_rules": "\n".join(goal.covers_rules),
             "conversation_only": "yes" if goal.conversation_only() else "",
         }
     return claims
@@ -802,16 +796,6 @@ def _with_claims(
             compares=claims[goal.name].get("contract", "") or goal.compares,
             actor=claims[goal.name].get("actor", "") or goal.actor,
             subject=claims[goal.name].get("subject") or goal.subject,
-            role=claims[goal.name].get("role", "") or goal.role,
-            overlay=claims[goal.name].get("overlay", "") or goal.overlay,
-            covers_rules=(
-                tuple(
-                    line
-                    for line in claims[goal.name].get("covers_rules", "").splitlines()
-                    if line
-                )
-                or goal.covers_rules
-            ),
         )
         if goal.name in claims
         else goal
