@@ -1,5 +1,6 @@
 import inspect
 import warnings
+from typing import TYPE_CHECKING
 
 # Suppress Pydantic field-shadowing warnings from our models and the installed fi.api package
 warnings.filterwarnings("ignore", message='Field name "json" in .* shadows an attribute in parent')
@@ -90,54 +91,72 @@ from .streaming import (  # noqa: E402, F401
 # ---------------------------------------------------------------------------
 # Local Tier Code Evaluations
 # ---------------------------------------------------------------------------
-from .metrics.tiers import (  # noqa: E402, F401
-    BaseTierEval,
-    TierEvalInput,
-    TIER_EVAL_CLASSES,
-    TrajectoryQualityEval,
-    CostEfficiencyEval,
-    ToolCallF1Eval,
-    TimeToFirstWordEval,
-    TurnLatencyDistributionEval,
-    InterruptionRateEval,
-    TalkListenRatioEval,
-    RepromptRateEval,
-    TaskAbandonmentRateEval,
-    ContainmentRateEval,
-    FirstContactResolutionEval,
-    MonologueDetectionEval,
-    PacketLossAudioQualityEval,
-    ConsistencyIndexEval,
-    TaskSuccessRateEval,
-    StepSuccessRateEval,
-    ElementSelectionAccuracyEval,
-    OperationTypeF1Eval,
-    GuiGroundingAccuracyEval,
-    VisualGroundingIouEval,
-    WeightedEfficiencyScoreEval,
-    TrajectoryLengthRatioEval,
-    DiffMinimalityEval,
-    RegressionIntroductionRateEval,
-    TestPassDeltaEval,
-    CodeReviewF1Eval,
-    SecurityScanFindingsEval,
-    MaintainabilityIndexDeltaEval,
-    CoverageDeltaEval,
-    ScenarioPassRateEval,
-    PersonaRobustnessEval,
-    EdgeCaseRecoveryRateEval,
-    TurnsToCompletionEval,
-    EscalationRateUnderStressEval,
-    CsvValidityEval,
-    ToolCallFailureRateEval,
-    LatencyBudgetComplianceEval,
-    RegressionDetectionEval,
-    ToolCallSchemaValidityEval,
-    DivergentRepetitionDosEval,
-    UnboundedConsumptionLimitEval,
-    PerplexityScoreEval,
-)
-from .metrics.tiers import __all__ as _tier_eval_names  # noqa: E402
+# Loaded by __getattr__ when one of these names is first used. Importing them also
+# imports all of fi.evals.metrics, which loads litellm and nltk and takes seconds.
+if TYPE_CHECKING:
+    from .metrics.tiers import *  # noqa: F403
+
+_tier_eval_names = [
+    "BaseTierEval",
+    "TierEvalInput",
+    "TIER_EVAL_CLASSES",
+    "TrajectoryQualityEval",
+    "CostEfficiencyEval",
+    "ToolCallF1Eval",
+    "TimeToFirstWordEval",
+    "TurnLatencyDistributionEval",
+    "InterruptionRateEval",
+    "TalkListenRatioEval",
+    "RepromptRateEval",
+    "TaskAbandonmentRateEval",
+    "ContainmentRateEval",
+    "FirstContactResolutionEval",
+    "MonologueDetectionEval",
+    "PacketLossAudioQualityEval",
+    "ConsistencyIndexEval",
+    "TaskSuccessRateEval",
+    "StepSuccessRateEval",
+    "ElementSelectionAccuracyEval",
+    "OperationTypeF1Eval",
+    "GuiGroundingAccuracyEval",
+    "VisualGroundingIouEval",
+    "WeightedEfficiencyScoreEval",
+    "TrajectoryLengthRatioEval",
+    "DiffMinimalityEval",
+    "RegressionIntroductionRateEval",
+    "TestPassDeltaEval",
+    "CodeReviewF1Eval",
+    "SecurityScanFindingsEval",
+    "MaintainabilityIndexDeltaEval",
+    "CoverageDeltaEval",
+    "ScenarioPassRateEval",
+    "PersonaRobustnessEval",
+    "EdgeCaseRecoveryRateEval",
+    "TurnsToCompletionEval",
+    "EscalationRateUnderStressEval",
+    "CsvValidityEval",
+    "ToolCallFailureRateEval",
+    "LatencyBudgetComplianceEval",
+    "RegressionDetectionEval",
+    "ToolCallSchemaValidityEval",
+    "DivergentRepetitionDosEval",
+    "UnboundedConsumptionLimitEval",
+    "PerplexityScoreEval",
+]
+
+
+def __getattr__(name: str):
+    """Load the local tier evaluations on first use."""
+    if name in _tier_eval_names:
+        from .metrics import tiers
+
+        value = globals()[name] = getattr(tiers, name)
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list:
+    return sorted({*globals(), *_tier_eval_names})
 
 
 # ---------------------------------------------------------------------------
