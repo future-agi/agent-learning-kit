@@ -874,10 +874,12 @@ def test_autoeval_completed_call_returning_scoreless_error(
         (None, True, True),
     ],
 )
-@pytest.mark.parametrize("copy_result", [False, True], ids=["original", "replace"])
+@pytest.mark.parametrize("copied", ["original", "copy", "pickle", "replace"])
 def test_autoeval_framework_pass_uses_verdict_then_threshold(
-    monkeypatch, score, verdict, expected_pass, copy_result
+    monkeypatch, score, verdict, expected_pass, copied
 ):
+    import copy
+    import pickle
     from dataclasses import replace
 
     from fi.evals.autoeval.config import AutoEvalConfig, EvalConfig
@@ -887,7 +889,13 @@ def test_autoeval_framework_pass_uses_verdict_then_threshold(
     class VerdictEval:
         def evaluate(self, inputs):
             result = EvalResult(eval_name="VerdictEval", score=score, passed=verdict)
-            return replace(result) if copy_result else result
+            return {
+                "original": lambda: result,
+                "copy": lambda: copy.copy(result),
+                "pickle": lambda: pickle.loads(pickle.dumps(result)),
+                # Without passed=None the copy has the verdict of the default cutoff as a given one.
+                "replace": lambda: replace(result, passed=verdict),
+            }[copied]()
 
     monkeypatch.setitem(_EVAL_CLASS_REGISTRY, "VerdictEval", VerdictEval)
     config = AutoEvalConfig(
@@ -947,13 +955,14 @@ def test_eval_result_verdict_assigned_after_construction_is_explicit():
     assert supplied.explicit_passed is True
 
 
-def test_replace_uses_new_score_unless_passed_is_supplied():
+def test_replace_keeps_the_verdict_unless_passed_is_none():
     from dataclasses import replace
 
     from fi.evals.core.result import EvalResult
 
     derived = EvalResult("x", score=0.75)
-    rescored = replace(derived, score=0.25)
+    assert replace(derived, score=0.25).passed is True
+    rescored = replace(derived, score=0.25, passed=None)
     assert rescored.passed is False
     assert rescored.explicit_passed is None
 

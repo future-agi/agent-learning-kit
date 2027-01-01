@@ -5,74 +5,59 @@ EvalResult is the ONE result type returned by evaluate() and all engines.
 BatchResult wraps multiple EvalResults when running several evals at once.
 """
 
+import copyreg
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterator, List, Optional
+from weakref import WeakValueDictionary
 
 from ..llm.usage import aggregate_usage
 
+# Results whose verdict the score cutoff made, by id(). The mark is kept here because
+# an attribute or a slot of the result would show in saved data and limit its subclasses.
+_BY_CUTOFF: "WeakValueDictionary[int, EvalResult]" = WeakValueDictionary()
 
-_UNSET: Any = object()
 
-
-@dataclass(init=False)
+@dataclass
 class EvalResult:
     """The unified result type returned by evaluate() and all engines."""
 
-    # Positional matches follow the public constructor, not the internal verdict fields.
-    __match_args__ = ("eval_name", "score", "passed", "reason", "latency_ms", "status", "error", "metadata")
-
     eval_name: str
     score: Optional[float] = None
-    _passed: Optional[bool] = field(init=False)
+    passed: Optional[bool] = None
     reason: str = ""
     latency_ms: float = 0.0
     status: str = "completed"
     error: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
     usage: Optional[Dict[str, Any]] = None
-    # replace() forwards init fields: copy the input verdict, not the derived cutoff.
-    _explicit_passed: Optional[bool] = field(default=None, kw_only=True, repr=False, compare=False)
 
-    def __init__(
-        self,
-        eval_name: str,
-        score: Optional[float] = None,
-        passed: Optional[bool] = _UNSET,
-        reason: str = "",
-        latency_ms: float = 0.0,
-        status: str = "completed",
-        error: Optional[str] = None,
-        metadata: Dict[str, Any] = _UNSET,
-        usage: Optional[Dict[str, Any]] = None,
-        *,
-        _explicit_passed: Optional[bool] = None,
-    ) -> None:
-        self.eval_name = eval_name
-        self.score = score
-        self.reason = reason
-        self.latency_ms = latency_ms
-        self.status = status
-        self.error = error
-        self.metadata = {} if metadata is _UNSET else metadata
-        self.usage = usage
-        # An explicit replace(..., passed=...) wins over the forwarded input,
-        # including passed=None to go back to deriving the verdict from the score.
-        self.passed = _explicit_passed if passed is _UNSET else passed
-        if self.passed is None and score is not None:
-            self._passed = score >= 0.5
+    def __post_init__(self) -> None:
+        # Auto-derive passed from score if not explicitly set. dataclasses.replace()
+        # sets the verdict of the original, unless it is called with passed=None.
+        if self.passed is None and self.score is not None:
+            self.passed = self.score >= 0.5
+            self._by_cutoff = True
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "passed":
+            self._by_cutoff = False
+        super().__setattr__(name, value)
 
     @property
-    def passed(self) -> Optional[bool]:
-        return self._passed
+    def _by_cutoff(self) -> bool:
+        return _BY_CUTOFF.get(id(self)) is self
 
-    @passed.setter
-    def passed(self, value: Optional[bool]) -> None:
-        self._explicit_passed = self._passed = value
+    @_by_cutoff.setter
+    def _by_cutoff(self, value: bool) -> None:
+        if value:
+            _BY_CUTOFF[id(self)] = self
+        else:
+            _BY_CUTOFF.pop(id(self), None)
 
     @property
     def explicit_passed(self) -> Optional[bool]:
         """Verdict supplied by the evaluator, before the default score cutoff."""
-        return self._explicit_passed
+        return None if self._by_cutoff else self.passed
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize result to a dictionary, preserving usage when present."""
@@ -89,6 +74,19 @@ class EvalResult:
         if self.usage is not None:
             data["usage"] = dict(self.usage)
         return data
+
+
+def _reduce_result(result: EvalResult) -> tuple:
+    """Let pickle and copy carry the cutoff mark next to the fields."""
+    make, args, state, *items = result.__reduce_ex__(2)
+    if result._by_cutoff:
+        state = (state, {"_by_cutoff": True})
+    return (make, args, state, *items)
+
+
+# Not a method of the result: a subclass keeps the default protocol, and libraries such
+# as jsonpickle, which look for one on the class, keep writing the plain fields.
+copyreg.pickle(EvalResult, _reduce_result)
 
 
 @dataclass
