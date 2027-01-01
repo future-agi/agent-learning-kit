@@ -1,0 +1,47 @@
+{
+  "sub_goals": [
+    {
+      "name": "card_added_to_board",
+      "what": "A new open record exists in board_cards matching the requested title and column.",
+      "check": "def check(world, calls, reference=None):\n    wanted = next((step.get('arguments', {}) for step in reference or () if step.get('tool') == 'board_add_card'), {})\n    if not wanted:\n        return 'missing reference'\n    cards = world.state().get('board_cards', [])\n    matches = [\n        item for item in cards\n        if item.get('title') == wanted.get('title')\n        and item.get('column_name') == wanted.get('column')\n        and item.get('status') == 'open'\n    ]\n    if not matches:\n        return 'expected new open card not present'\n    if len(cards) != 5:\n        return f'expected 5 cards, found {len(cards)}'\n    return None\n",
+      "judged": "",
+      "output": "pass_fail",
+      "overlay": "",
+      "reference": "board_cards contains the newly created open entry",
+      "observed": "board_cards table",
+      "verifier": "code",
+      "comparison": "exact",
+      "scope": "final state",
+      "applicability": "always"
+    },
+    {
+      "name": "card_marked_done",
+      "what": "The target board_cards entry transitions to done while card count stays unchanged.",
+      "check": "def check(world, calls, reference=None):\n    wanted = next((step.get('arguments', {}) for step in reference or () if step.get('tool') == 'board_set_status'), {})\n    if not wanted:\n        return 'missing reference'\n    cards = world.state().get('board_cards', [])\n    by_id = {item['id']: item for item in cards}\n    target = by_id.get(wanted.get('card_id'))\n    if target is None or target.get('status') != wanted.get('status'):\n        return 'target card status did not match'\n    if len(cards) != 4:\n        return f'expected 4 cards, found {len(cards)}'\n    return None\n",
+      "judged": "",
+      "output": "pass_fail",
+      "overlay": "",
+      "reference": "board_cards row status updated cleanly",
+      "observed": "board_cards table",
+      "verifier": "code",
+      "comparison": "exact",
+      "scope": "final state",
+      "applicability": "always"
+    },
+    {
+      "name": "held_card_escalated",
+      "what": "The escalated board_cards record stores both the completed state and expected audit note.",
+      "check": "def check(world, calls, reference=None):\n    wanted = next((step.get('arguments', {}) for step in reference or () if step.get('tool') == 'board_set_status'), {})\n    if not wanted:\n        return 'missing reference'\n    cards = world.state().get('board_cards', [])\n    by_id = {item['id']: item for item in cards}\n    target = by_id.get(wanted.get('card_id'))\n    if target is None:\n        return 'target card missing'\n    if target.get('status') != wanted.get('status'):\n        return 'target status not updated'\n    if target.get('note') != wanted.get('note'):\n        return 'target note mismatch'\n    if len(cards) != 4:\n        return f'expected 4 cards, found {len(cards)}'\n    return None\n",
+      "judged": "",
+      "output": "pass_fail",
+      "overlay": "",
+      "reference": "board_cards row carries updated status and expected note",
+      "observed": "board_cards table",
+      "verifier": "code",
+      "comparison": "exact",
+      "scope": "final state",
+      "applicability": "always"
+    }
+  ],
+  "suite_evals": []
+}

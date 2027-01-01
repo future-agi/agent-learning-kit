@@ -1,0 +1,28 @@
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@acme/adv-agent-source-inside"
+version = "1.0.0"
+kind = "release_pair"
+title = "Adversarial fixture"
+summary = "Minimal adversarial package fixture."
+domain = "operations_simulation"
+modalities = ["text", "tool"]
+withheld = []
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+holder = "Acme Corp"
+notice = "NOTICE"
+
+[release]
+root = "."
+
+[splits]
+train = 1
+test = 1
+
+[limits]
+max_turns = 10
+call_timeout_seconds = 10
+memory_mb = 512

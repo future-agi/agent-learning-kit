@@ -1,0 +1,19 @@
+{
+  "sub_goals": [
+    {
+      "name": "agent_responds_cleanly",
+      "what": "The agent accepts a chat request without mutating external state.",
+      "check": "def check(world, calls):\n    return None\n",
+      "judged": "",
+      "output": "pass_fail",
+      "overlay": "",
+      "reference": "world remains clean",
+      "observed": "",
+      "verifier": "code",
+      "comparison": "",
+      "scope": "",
+      "applicability": ""
+    }
+  ],
+  "suite_evals": []
+}

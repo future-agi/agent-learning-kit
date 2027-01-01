@@ -2062,3 +2062,224 @@ def test_assess_configuration_keeps_provider_key_when_release_conditions_fail(
         model_provider="openai",
     )
     assert [item.environment_name for item in admission.missing] == ["OPENAI_API_KEY"]
+
+
+@pytest.mark.parametrize(
+    ("extra_files", "differs_without_filter"),
+    [
+        pytest.param({}, False, id="plain"),
+        pytest.param({"env.example": "OPENAI_API_KEY=\n"}, False, id="env-example-no-dot"),
+        pytest.param({".env.example": "OPENAI_API_KEY=\n"}, True, id="dot-env-example"),
+        pytest.param({".env.sample": "OPENAI_API_KEY=\n"}, True, id="dot-env-sample"),
+        pytest.param({".env.template": "OPENAI_API_KEY=\n"}, True, id="dot-env-template"),
+        pytest.param({"svc-key.json": '{"type": "service_account"}\n'}, True, id="svc-key-json"),
+        pytest.param(
+            {
+                ".env": "AGENT_CERT_FILE=agent-cert.json\n",
+                "agent-cert.json": '{"client": "demo"}\n',
+            },
+            True,
+            id="credential-file-named-in-env",
+        ),
+        pytest.param({"runs/out.json": '{"ok": true}\n'}, True, id="runs-json"),
+        pytest.param(
+            {"generic-harness/x.json": '{"ok": true}\n'}, True, id="generic-harness-json"
+        ),
+        pytest.param(
+            {"runtime-validation.json": '{"ok": true}\n'}, True, id="runtime-validation-json"
+        ),
+        pytest.param({".mypy_cache/x.json": '{"ok": true}\n'}, True, id="mypy-cache-json"),
+    ],
+)
+def test_credential_digest_is_the_same_after_upload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    extra_files: dict[str, str],
+    differs_without_filter: bool,
+) -> None:
+    from fi.alk.harness.source_files import source_files
+
+    monkeypatch.delenv("AGENT_CERT_FILE", raising=False)
+    source = tmp_path / "source"
+    uploaded = tmp_path / "uploaded"
+    _write(source, "agent.py", "import os\nKEY = os.environ['APP_API_KEY']\n")
+    _write(source, "sub/helper.py", "VALUE = 1\n")
+    _write(source, "z_last.py", "DONE = True\n")
+    for relative, content in extra_files.items():
+        _write(source, relative, content)
+
+    for path, relative in source_files(source, set()):
+        destination = uploaded / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(path.read_bytes())
+
+    local_shipped = discover_credentials(source, shipped_only=True)
+    uploaded_shipped = discover_credentials(uploaded, shipped_only=True)
+    uploaded_default = discover_credentials(uploaded)
+
+    assert local_shipped.source_digest == uploaded_shipped.source_digest
+    assert local_shipped.source_digest == uploaded_default.source_digest
+    assert local_shipped.scanned_files == uploaded_shipped.scanned_files
+
+    local_default = discover_credentials(source)
+    if differs_without_filter:
+        assert local_default.source_digest != uploaded_shipped.source_digest
+    else:
+        assert local_default.source_digest == uploaded_shipped.source_digest
+
+
+def test_shipped_only_excludes_output_folder_inside_source(tmp_path: Path) -> None:
+    from fi.alk.harness.credentials import _candidate_files
+    from fi.alk.harness.source_files import source_files
+
+    source = tmp_path / "source"
+    uploaded = tmp_path / "uploaded"
+    output_folder = source / "custom-out"
+    _write(source, "agent.py", "import os\nKEY = os.environ['APP_API_KEY']\n")
+    _write(source, ".env.example", "OPENAI_API_KEY=\n")
+    _write(source, "environment-bundle/manifest.json", '{"version": 2}\n')
+    _write(source, "custom-out/contract.json", '{"modality": "chat"}\n')
+    _write(source, "custom-out/nested/state.json", '{"ready": true}\n')
+
+    for path, relative in source_files(source, {output_folder.resolve()}):
+        destination = uploaded / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(path.read_bytes())
+
+    local_with_exclude = discover_credentials(
+        source, shipped_only=True, exclude=output_folder
+    )
+    local_without_exclude = discover_credentials(source, shipped_only=True)
+    uploaded_manifest = discover_credentials(uploaded, shipped_only=True)
+
+    assert local_with_exclude.source_digest == uploaded_manifest.source_digest
+    assert local_without_exclude.source_digest != uploaded_manifest.source_digest
+    assert _candidate_files(
+        source, shipped_only=True, exclude=output_folder
+    ) == [source.resolve() / "agent.py"]
+    assert _candidate_files(source, shipped_only=True, exclude=source) == [
+        source.resolve() / "agent.py",
+        source.resolve() / "custom-out" / "contract.json",
+        source.resolve() / "custom-out" / "nested" / "state.json",
+    ]
+    assert _candidate_files(
+        source, shipped_only=True, exclude=tmp_path / "elsewhere"
+    ) == [
+        source.resolve() / "agent.py",
+        source.resolve() / "custom-out" / "contract.json",
+        source.resolve() / "custom-out" / "nested" / "state.json",
+    ]
+
+
+def test_preflight_still_reads_env_example(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness.sandbox_server import LocalSandbox, SandboxPreflightRequest
+
+    source = tmp_path / "sources" / "agent"
+    _write(source, "agent.py", "def run(text):\n    return text\n")
+    _write(source, ".env.example", "OPENAI_API_KEY=\n")
+
+    default_requirements = _requirements(discover_credentials(source))
+    assert default_requirements["OPENAI_API_KEY"].status is RequirementStatus.MISSING
+    assert default_requirements["OPENAI_API_KEY"].required is True
+
+    shipped_requirements = _requirements(
+        discover_credentials(source, shipped_only=True)
+    )
+    assert "OPENAI_API_KEY" not in shipped_requirements
+
+    monkeypatch.setenv("ALK_SANDBOX_SOURCE_ROOTS", str(tmp_path / "sources"))
+    response = LocalSandbox(tmp_path / "state").preflight(
+        SandboxPreflightRequest(source_path=str(source))
+    )
+    preflight_requirements = _requirements(response.credentials)
+    assert preflight_requirements["OPENAI_API_KEY"].status is RequirementStatus.MISSING
+    assert preflight_requirements["OPENAI_API_KEY"].required is True
+
+
+def test_bundle_author_v2_seals_same_credential_digest_after_upload(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import author_bundle_v2
+    from fi.alk.harness.job import HarnessJob
+    from fi.alk.harness.source_files import source_files
+
+    def write_authoring(target: Path) -> None:
+        scenario = target / "scenarios" / "one"
+        (scenario / "checks").mkdir(parents=True)
+        (target / "contract.json").write_text(
+            json.dumps({"modality": "voice"}), encoding="utf-8"
+        )
+        (scenario / "scenario.json").write_text(
+            json.dumps({"name": "one", "instruction": "Test one", "sub_goals": ["works"]}),
+            encoding="utf-8",
+        )
+        (scenario / "setup.py").write_text(
+            "def setup(world):\n    return None\n", encoding="utf-8"
+        )
+        (scenario / "ready.py").write_text(
+            "def ready(world):\n    return None\n", encoding="utf-8"
+        )
+        (scenario / "checks" / "works.py").write_text(
+            "def check(world, calls):\n    return None\n", encoding="utf-8"
+        )
+
+    job = HarnessJob.model_validate(
+        {
+            "job_id": "job-digest",
+            "run_id": "run-digest",
+            "execution": "hosted",
+            "source": {"kind": "archive", "archive_artifact_id": "source-1"},
+            "agent": {"connector": "auto", "secret_refs": {}},
+            "scenario_count": 1,
+            "metadata": {"name": "demo-agent"},
+            "runtime": {
+                "isolation": "dedicated_vm",
+                "cpu_units": 2,
+                "memory_mb": 4096,
+                "parallelism": 1,
+            },
+        }
+    )
+
+    source = tmp_path / "local" / "agent"
+    _write(source, "agent.py", "import os\nKEY = os.environ['APP_API_KEY']\n")
+    _write(source, ".env.example", "OPENAI_API_KEY=\n")
+
+    external_authoring = tmp_path / "external-authoring"
+    write_authoring(external_authoring)
+    uploaded = tmp_path / "uploaded" / "agent"
+    for path, relative in source_files(source, set()):
+        destination = uploaded / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(path.read_bytes())
+
+    local_bundle_dir = tmp_path / "local-bundle"
+    sandbox_bundle_dir = tmp_path / "sandbox-bundle"
+    local_manifest = author_bundle_v2(
+        source=source, job=job, authoring=external_authoring, output=local_bundle_dir
+    )
+    sandbox_manifest = author_bundle_v2(
+        source=uploaded, job=job, authoring=external_authoring, output=sandbox_bundle_dir
+    )
+    local_credentials = json.loads((local_bundle_dir / "credentials.json").read_text())
+    sandbox_credentials = json.loads((sandbox_bundle_dir / "credentials.json").read_text())
+
+    assert local_credentials == sandbox_credentials
+    assert local_manifest.digest == sandbox_manifest.digest
+
+    _write(source, "svc-key.json", '{"type": "service_account"}\n')
+    _write(source, "runs/out.json", '{"ok": true}\n')
+    _write(source, "generic-harness/x.json", '{"ok": true}\n')
+    _write(source, "runtime-validation.json", '{"ok": true}\n')
+    _write(source, ".mypy_cache/x.json", '{"ok": true}\n')
+    nested_authoring = source / "custom-out"
+    write_authoring(nested_authoring)
+    nested_bundle_dir = tmp_path / "nested-bundle"
+    author_bundle_v2(
+        source=source, job=job, authoring=nested_authoring, output=nested_bundle_dir
+    )
+    nested_credentials = json.loads((nested_bundle_dir / "credentials.json").read_text())
+
+    assert nested_credentials == sandbox_credentials

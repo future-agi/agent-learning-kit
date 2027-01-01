@@ -1,0 +1,73 @@
+{
+  "schema_version": "futureagi.suite-release.v1",
+  "digest": "sha256:d58fb59f331bfd92275c9e8efd96a5e9f4d9061a243ae8ed18797e47a37296f8",
+  "name": "math_ocr_corpus",
+  "source": "corpus",
+  "environment": {
+    "digest": "sha256:fb3a91b41d01b2f192ffcc2405afc1cb321827a8193195b8d9c95b4623c1cbc3"
+  },
+  "scenarios": [],
+  "corpus": {
+    "snapshot": "45e3745b31bd2d4d81796ebc58029c0f8477daf25ecc358ba064fe64805c4786",
+    "adapter": "latex_ocr_fixture",
+    "adapter_version": 1,
+    "license": {
+      "spdx": "CC0-1.0",
+      "commercial_use": true,
+      "text_sha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+      "attribution": "Future AGI synthetic LaTeX-OCR fixture pack (CC0-1.0)"
+    },
+    "verifier_id": "latex_ocr_cer.v1",
+    "evaluation_only": false,
+    "cost_mode": "add",
+    "reward_unit": "script",
+    "hide_task_identity": false,
+    "groups": [
+      {
+        "key": "image_to_latex",
+        "split": "train",
+        "labels": {
+          "family": "image_to_latex"
+        },
+        "count": 16
+      },
+      {
+        "key": "image_to_latex",
+        "split": "test",
+        "labels": {
+          "family": "image_to_latex"
+        },
+        "count": 4
+      }
+    ],
+    "blind_count": 4
+  },
+  "files": [
+    {
+      "path": "ATTRIBUTION.md",
+      "sha256": "8bb9a0224745ed13b9584f30def693e2e64443f94528e029a0fcd49b5dfcd5b2",
+      "size": 125
+    },
+    {
+      "path": "blind.json",
+      "sha256": "6d268f246269ab2697c2506d16d82018c7e46d82986dc22c9bf580e963c81b1a",
+      "size": 204
+    },
+    {
+      "path": "corpus.json",
+      "sha256": "42c40989f00eee4d63301ea3f732c9c8931097f478d91a179be41314a04dc361",
+      "size": 1491
+    },
+    {
+      "path": "provision.json",
+      "sha256": "1d6e49bf38c8ba88aa836bbdb4c1e11e895db33bc2c84eeeaadbd0b71adeed32",
+      "size": 57
+    }
+  ],
+  "provenance": {
+    "generator": "fi.alk.harness",
+    "generator_version": "1",
+    "derived_from": null
+  },
+  "metadata": {}
+}

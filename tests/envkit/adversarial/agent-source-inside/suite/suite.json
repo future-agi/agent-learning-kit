@@ -1,0 +1,11 @@
+{
+  "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "environment": {
+    "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "files": [],
+  "name": "agent_embedded_world_base",
+  "policy_profile": {},
+  "scenarios": [],
+  "schema_version": "futureagi.suite-release.v1"
+}

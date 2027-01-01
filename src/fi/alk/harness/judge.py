@@ -188,7 +188,7 @@ def judge_model() -> str:
     return os.environ.get(JUDGE_MODEL_ALIAS, "").strip() or chosen_model()
 
 
-_REACHABLE_TIMEOUT_SECONDS = 20
+_REACHABLE_TIMEOUT_SECONDS = 60
 # A transient failure (a timeout, a dropped connection, a 429 or a 5xx) is asked again after a pause, so a
 # moment of gateway load does not record the judge as unreachable for the whole certificate; a refusal that
 # will not change is not asked again.

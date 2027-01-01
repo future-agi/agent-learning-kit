@@ -1,0 +1,7 @@
+{
+  "schema_version": "futureagi.environment-release.v1",
+  "digest": "sha256:fb3a91b41d01b2f192ffcc2405afc1cb321827a8193195b8d9c95b4623c1cbc3",
+  "name": "math_ocr_corpus",
+  "source": "corpus",
+  "adapter": "latex_ocr_fixture"
+}

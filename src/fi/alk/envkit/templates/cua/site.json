@@ -1,0 +1,15 @@
+{
+  "host": "app.deskboard.test",
+  "name": "Deskboard",
+  "kind": "Task board",
+  "version": "1.0",
+  "pages": [
+    "/",
+    "/open",
+    "/done",
+    "/new"
+  ],
+  "seed_label": "Seed A · 4 cards",
+  "reset_method": "Snapshot of the seed",
+  "changes": "First template release"
+}

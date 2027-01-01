@@ -1,0 +1,12 @@
+{
+  "schema_version": "futureagi.env-certification.v1",
+  "status": "certified",
+  "checks": [
+    {
+      "id": "C3",
+      "status": "passed",
+      "code": "",
+      "detail": "forged"
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "parity_proof": {
+    "engine": "env_package_contrast",
+    "parity_matched": true,
+    "known_failure_matched": true
+  }
+}

@@ -1,0 +1,15 @@
+version = "1.0"
+
+[task]
+name = "order-totals-harbor/fix-order-totals"
+description = "Fix summarize.py so summary.json counts only paid orders."
+
+[metadata]
+split = "train"
+category = "bug_fix"
+
+[agent]
+timeout_sec = 30
+
+[verifier]
+timeout_sec = 30

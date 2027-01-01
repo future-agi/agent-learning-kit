@@ -154,6 +154,10 @@ documents = [
 embeddings = [
     { name = "sentence-transformers" },
 ]
+env = [
+    { name = "fastapi" },
+    { name = "uvicorn" },
+]
 environment-inputs = [
     { name = "pypdf" },
 ]
@@ -257,6 +261,7 @@ dev = [
     { name = "fastapi" },
     { name = "hatchling" },
     { name = "hypothesis" },
+    { name = "psycopg", extra = ["binary"] },
     { name = "pypdf" },
     { name = "pytest" },
     { name = "ruff" },
@@ -287,6 +292,7 @@ requires-dist = [
     { name = "defusedxml", marker = "extra == 'cua-render'", specifier = ">=0.7.1" },
     { name = "defusedxml", marker = "extra == 'port-envs'", specifier = ">=0.7.1" },
     { name = "dockerfile-parse", marker = "extra == 'scan-static'", specifier = ">=2.0.0,<3" },
+    { name = "fastapi", marker = "extra == 'env'", specifier = ">=0.115,<1" },
     { name = "fastapi", marker = "extra == 'harness-ui'", specifier = ">=0.115,<1" },
     { name = "fi-instrumentation-otel", specifier = ">=0.1.16" },
     { name = "gepa", specifier = ">=0.0.17" },
@@ -363,10 +369,11 @@ requires-dist = [
     { name = "trl", marker = "python_full_version >= '3.11' and extra == 'trainer-sft'", specifier = "==1.19.0" },
     { name = "trl", marker = "python_full_version >= '3.11' and extra == 'trainer-trl'", specifier = "==1.19.0" },
     { name = "typer", specifier = ">=0.9.0,<1.0.0" },
+    { name = "uvicorn", marker = "extra == 'env'", specifier = ">=0.30,<1" },
     { name = "uvicorn", marker = "extra == 'harness-ui'", specifier = ">=0.30,<1" },
     { name = "verl", marker = "python_full_version >= '3.11' and extra == 'trainer-verl'", specifier = "==0.9.0" },
 ]
-provides-extras = ["simulate", "evaluation", "optimize", "livekit", "langchain", "pipecat", "mcp", "a2a", "nli", "trainer-trl", "trainer-sft", "trainer-verl", "trainer-tinker", "bench-chem", "bench-or", "corpora", "cua-render", "port-envs", "embeddings", "harness-ui", "harness-stores", "harness-browser", "scan-static", "scan-llm", "documents", "hosted-tracing", "feedback", "environment-inputs", "notebook", "trinity", "all"]
+provides-extras = ["simulate", "evaluation", "optimize", "livekit", "langchain", "pipecat", "mcp", "a2a", "nli", "trainer-trl", "trainer-sft", "trainer-verl", "trainer-tinker", "bench-chem", "bench-or", "corpora", "cua-render", "port-envs", "embeddings", "harness-ui", "env", "harness-stores", "harness-browser", "scan-static", "scan-llm", "documents", "hosted-tracing", "feedback", "environment-inputs", "notebook", "trinity", "all"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -374,6 +381,7 @@ dev = [
     { name = "fastapi", specifier = ">=0.115,<1" },
     { name = "hatchling", specifier = ">=1.25" },
     { name = "hypothesis", specifier = ">=6.140" },
+    { name = "psycopg", extras = ["binary"], specifier = ">=3.2" },
     { name = "pypdf", specifier = ">=7.0.1,<8" },
     { name = "pytest", specifier = ">=8.3" },
     { name = "ruff", specifier = ">=0.9" },

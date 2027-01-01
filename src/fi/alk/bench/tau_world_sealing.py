@@ -32,6 +32,7 @@ from .runner_protocol import (
     WORLD_RUNTIME_CARD_ARITHMETIC,
     WORLD_RUNTIME_CONTAINER_SHELL,
     WORLD_RUNTIME_DISCRETE_EVENT_OPS,
+    WORLD_RUNTIME_ENV_PACKAGE,
     WORLD_RUNTIME_FUNCTION_CALLING,
     WORLD_RUNTIME_HARBOR_BUNDLE,
     WORLD_RUNTIME_NOTEBOOK_CELLS,
@@ -72,6 +73,7 @@ BENCHMARK_WORLD_RUNTIMES = frozenset(
         WORLD_RUNTIME_STATEFUL_GAME,
         WORLD_RUNTIME_CARD_ARITHMETIC,
         WORLD_RUNTIME_NOTEBOOK_CELLS,
+        WORLD_RUNTIME_ENV_PACKAGE,
     }
 )
 # Wave 1 & Phase 2 promoted world runtimes (kept for backwards-compatible introspection).
@@ -358,6 +360,24 @@ def _resolve_unpacked_release_dirs(
                     f"not an unpacked directory: {env_src}"
                 )
             env_root = env_src
+        elif (
+            not (env_src / "environment").is_symlink()
+            and (env_src / "environment" / "world" / "world_config.json").is_file()
+        ):
+            if expected_env_digest is not None:
+                raise BenchError(
+                    "expected_env_digest requires a sealed environment tarball archive, "
+                    f"not an unpacked directory: {env_src}"
+                )
+            env_root = env_src / "environment"
+            if (
+                unpack_suite
+                and auto_discover_suite
+                and suite_src is None
+                and not (env_src / "suite").is_symlink()
+                and (env_src / "suite").is_dir()
+            ):
+                suite_src = env_src / "suite"
         else:
             raise BenchError(
                 f"environment release path {env_src} does not contain "

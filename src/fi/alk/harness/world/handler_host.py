@@ -43,6 +43,7 @@ import contextvars
 import json
 import os
 import pwd
+import re
 import selectors
 import stat
 import subprocess
@@ -70,6 +71,8 @@ IN_PROCESS = "in-process"
 _SUBUID = Path("/etc/subuid")
 _SUBGID = Path("/etc/subgid")
 _HIDDEN = ("/run", "/work", "/home", "/tmp")
+_DEFAULT_TMP_SIZE = "1m"
+_TMP_SIZE_PATTERN = re.compile(r"[1-9][0-9]*[kmgKMG]?")
 _CHILD = (Path(__file__).with_name("handler_child.py")).read_text(encoding="utf-8")
 # The child's one kit module, sent over stdin during bootstrap (rather than argv, which caps at
 # 128 KiB on Linux MAX_ARG_STRLEN) because the namespace hides the checkout.
@@ -362,19 +365,55 @@ def mountable_source(source: Path | None):
             scratch.cleanup()
 
 
-def _command(mode: str, *, mapped_user: bool = False, source: bool = False) -> list[str]:
-    python = [sys.executable, "-B", "-I", "-c", _CHILD]
+def _validate_tmp_size(tmp_size: str | None) -> str:
+    effective_tmp_size = _DEFAULT_TMP_SIZE if tmp_size is None else tmp_size
+    if (
+        not isinstance(effective_tmp_size, str)
+        or _TMP_SIZE_PATTERN.fullmatch(effective_tmp_size) is None
+    ):
+        raise ValueError(f"invalid tmpfs size: {effective_tmp_size!r}")
+    return effective_tmp_size
+
+
+def _command(
+    mode: str,
+    *,
+    mapped_user: bool = False,
+    source: bool = False,
+    program: str | None = None,
+    tmp_size: str | None = None,
+) -> list[str]:
+    if program is not None and (not isinstance(program, str) or not program.strip()):
+        raise ValueError("program must be a non-empty string")
+    effective_tmp_size = _validate_tmp_size(tmp_size)
+    python = [sys.executable, "-B", "-I", "-c", _CHILD if program is None else program]
     if mode == "process":
         return python
-    return namespace_command(python, mapped_user=mapped_user, source=source)
+    if program is None and tmp_size is None:
+        return namespace_command(python, mapped_user=mapped_user, source=source)
+    return namespace_command(
+        python,
+        mapped_user=mapped_user,
+        source=source,
+        tmp_size=effective_tmp_size,
+        bounding_set="-all" if program is None else "-all,+sys_admin,+setpcap",
+    )
 
 
 def namespace_command(
-    python: list[str], *, network: bool = False, mapped_user: bool = False, source: bool = False
+    python: list[str],
+    *,
+    network: bool = False,
+    mapped_user: bool = False,
+    source: bool = False,
+    tmp_size: str | None = None,
+    bounding_set: str = "-all",
 ) -> list[str]:
+    effective_tmp_size = _validate_tmp_size(tmp_size)
     mounts = []
     for path in _HIDDEN:
-        mounts.append(f"mount -t tmpfs -o size=1m,mode=0755 none {path}")
+        mount_size = effective_tmp_size if path == "/tmp" else _DEFAULT_TMP_SIZE
+        mounts.append(f"mount -t tmpfs -o size={mount_size},mode=0755 none {path}")
         if source and path == "/run":
             # Keep only the agent tree visible when its parent is hidden.
             mounts.extend([
@@ -402,21 +441,39 @@ def namespace_command(
         "handler-child",
         "setpriv",
         "--no-new-privs",
-        "--bounding-set=-all",
+        f"--bounding-set={bounding_set}",
         *python,
     ]
 
 
 class _Child:
-    def __init__(self, mode: str, *, source_root: Path | None = None) -> None:
+    def __init__(
+        self,
+        mode: str,
+        *,
+        source_root: Path | None = None,
+        program: str | None = None,
+        tmp_size: str | None = None,
+    ) -> None:
         self.mode = mode
         identity = _source_handler_identity() if source_root and mode == "namespace" else {}
         try:
-            command = (
-                _command(mode, mapped_user=bool(identity), source=True)
-                if source_root
-                else _command(mode)
-            )
+            if source_root:
+                command = (
+                    _command(mode, mapped_user=bool(identity), source=True)
+                    if program is None and tmp_size is None
+                    else _command(
+                        mode,
+                        mapped_user=bool(identity),
+                        source=True,
+                        program=program,
+                        tmp_size=tmp_size,
+                    )
+                )
+            elif program is None and tmp_size is None:
+                command = _command(mode)
+            else:
+                command = _command(mode, program=program, tmp_size=tmp_size)
             self.process = subprocess.Popen(
                 command,
                 **identity,
@@ -443,11 +500,12 @@ class _Child:
         self.stderr = b""
         self.drain = threading.Thread(target=self._drain_stderr, daemon=True)
         self.drain.start()
-        try:
-            self.send({"world_door": _WORLD_DOOR})
-        except Exception:
-            self.close()
-            raise
+        if program is None:
+            try:
+                self.send({"world_door": _WORLD_DOOR})
+            except Exception:
+                self.close()
+                raise
 
     def _drain_stderr(self) -> None:
         stream = self.process.stderr

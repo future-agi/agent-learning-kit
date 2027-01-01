@@ -256,6 +256,7 @@ def test_failed_compose_teardown_keeps_the_environment_running(
             )
             return 0
 
+        monkeypatch.setenv("AGENTCC_API_KEY", "scripted-model-key")
         monkeypatch.setattr(cli, "_AUTO_EVENT_SINK", None)
         monkeypatch.setattr(cli.spend, "journal_to", lambda _path: None)
         monkeypatch.setattr(cli, "_understand", ok)

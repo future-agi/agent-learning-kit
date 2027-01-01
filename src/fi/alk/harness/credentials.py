@@ -646,6 +646,8 @@ def discover_credentials(
     template_secrets_required: bool = True,
     agent_subfolder: str | None = None,
     agent_compose_file: str | None = None,
+    shipped_only: bool = False,
+    exclude: str | Path | None = None,
 ) -> CredentialManifest:
     """Inspect declarations and environment reads without executing submitted code.
 
@@ -682,7 +684,13 @@ def discover_credentials(
     scope = agent_scope(root, agent_subfolder) if agent_subfolder else None
     named_compose = (root / agent_compose_file).resolve() if agent_compose_file else None
 
-    candidates = _candidate_files(root, scan_paths=scan_paths)
+    excluded = Path(exclude).expanduser().resolve() if exclude is not None else None
+    candidates = _candidate_files(
+        root,
+        scan_paths=scan_paths,
+        shipped_only=shipped_only,
+        exclude=excluded,
+    )
     if scope is not None:
         # The file limit must not leave the agent's own files unread.
         candidates.sort(
@@ -2128,8 +2136,13 @@ def imported_by_agent(
 
 
 def _candidate_files(
-    root: Path, *, scan_paths: Iterable[str | Path] | None = None
+    root: Path,
+    *,
+    scan_paths: Iterable[str | Path] | None = None,
+    shipped_only: bool = False,
+    exclude: Path | None = None,
 ) -> list[Path]:
+    root = root.expanduser().resolve()
     scopes: list[Path] | None = None
     if scan_paths is not None:
         scopes = []
@@ -2141,8 +2154,22 @@ def _candidate_files(
                 continue
             if candidate.exists():
                 scopes.append(candidate)
+    excluded_path = Path(exclude).expanduser().resolve() if exclude is not None else None
+    if excluded_path is not None and (
+        excluded_path == root or not excluded_path.is_relative_to(root)
+    ):
+        excluded_path = None
+    if shipped_only:
+        from .source_files import source_files
+
+        exclusions = {excluded_path} if excluded_path is not None else set()
+        raw_paths: Iterable[Path] = sorted(
+            path for path, _ in source_files(root, exclusions)
+        )
+    else:
+        raw_paths = sorted(root.rglob("*"))
     result: list[Path] = []
-    for path in sorted(root.rglob("*")):
+    for path in raw_paths:
         try:
             relative = path.relative_to(root)
         except ValueError:
@@ -2150,6 +2177,12 @@ def _candidate_files(
         if any(part in _IGNORED_PARTS for part in relative.parts):
             continue
         if path.is_symlink() or not path.is_file():
+            continue
+        if (
+            not shipped_only
+            and excluded_path is not None
+            and path.is_relative_to(excluded_path)
+        ):
             continue
         if scopes is not None and not any(
             path == scope or (scope.is_dir() and scope in path.parents)

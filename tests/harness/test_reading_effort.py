@@ -29,6 +29,7 @@ from fi.alk.harness.backends import (
     ToolSpec,
     WorkerSpec,
 )
+from fi.alk.harness import backends as harness_backends
 from fi.alk.harness.backends import claude as claude_backend
 from fi.alk.harness.backends.claude import ClaudeBackend, _child_of, _definition
 from fi.alk.harness.chat_policy import apply_chat_policy, load_chat_policy
@@ -524,6 +525,8 @@ def test_read_only_session_understand_and_pairing_preread_leave_effort_unset(
     # Pairing-check pre-read routes through cli.main(["understand", ...]) -> open_stage.
     backend = _FakeBackend()
     monkeypatch.setattr(session, "resolve", lambda *_a, **_k: backend)
+    # cli.main checks the model key through backends.resolve before it runs the stage.
+    monkeypatch.setattr(harness_backends, "resolve", lambda *_a, **_k: backend)
     monkeypatch.setattr(
         hosted_agent_reading.hosted_authoring_entrypoint,
         "configure_authoring_credentials",

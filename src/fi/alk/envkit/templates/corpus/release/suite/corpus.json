@@ -1,0 +1,62 @@
+{
+  "schema_version": "futureagi.corpus.v1",
+  "snapshot": "45e3745b31bd2d4d81796ebc58029c0f8477daf25ecc358ba064fe64805c4786",
+  "adapter": "latex_ocr_fixture",
+  "adapter_version": 1,
+  "split_rule": "published",
+  "render": {
+    "max_page_megapixels": 4.0,
+    "max_source_megapixels": 50.0,
+    "page_jpeg_quality": 90,
+    "audio_sample_rate": 16000,
+    "audio_channels": 1,
+    "audio_min_seconds": 0.5,
+    "audio_max_seconds": 60.0,
+    "strip_metadata": true
+  },
+  "groups": [
+    {
+      "key": "image_to_latex",
+      "split": "train",
+      "labels": {
+        "family": "image_to_latex"
+      },
+      "count": 16
+    },
+    {
+      "key": "image_to_latex",
+      "split": "test",
+      "labels": {
+        "family": "image_to_latex"
+      },
+      "count": 4
+    }
+  ],
+  "shards": [
+    {
+      "group": 0,
+      "first": 0,
+      "count": 16,
+      "path": "shards/0000_train_image_to_latex_00000.sqlite.gz",
+      "size": 1217,
+      "sha256": "4c871d865fd147c374647234b44e02c58c09c0526d147cf948eff0a3c92fb354"
+    },
+    {
+      "group": 1,
+      "first": 0,
+      "count": 4,
+      "path": "shards/0001_test_image_to_latex_00000.sqlite.gz",
+      "size": 724,
+      "sha256": "fbe96f77c8cb21957d188901c7c3cde2fe2457a4c405109fa6657c8125c49eac"
+    }
+  ],
+  "sources": [
+    {
+      "path": "math_ocr.parquet",
+      "size": 2283,
+      "etag": null,
+      "sha256": "971877dc99da74147ddb72c39a7ca0a9b542bd8f230e0cf216933d7a65d00e17",
+      "remote_url": null
+    }
+  ]
+}
