@@ -2402,7 +2402,7 @@ def test_cli_run_quiet_reports_an_evaluation_error_on_stderr_and_fails(monkeypat
     assert result.exit_code == ExitCode.EVALUATION_ERROR
     assert failure in result.stderr
     assert EVAL_NAME in result.stderr
-    assert failure not in result.stdout
+    assert result.stdout.count(failure) == len(cases)  # One failed row per case in the report.
     assert "Traceback" not in result.stdout
     assert "Traceback" not in result.stderr
     assert backend.posts == []
@@ -2420,8 +2420,11 @@ def test_cli_run_quiet_json_reports_an_unbatchable_case_set_once_on_stderr(monke
 
     assert backend.posts == []
     assert result.exit_code == ExitCode.EVALUATION_ERROR
-    # stdout carries only the (empty) report; the error panel is on stderr, once.
-    assert json.loads(result.stdout) == []
+    # stdout carries only the report, with a failed row per case; the error panel is on
+    # stderr, once.
+    assert [(row["name"], row["output"]) for row in json.loads(result.stdout)] == [
+        (EVAL_NAME, None), (EVAL_NAME, None),
+    ]
     assert "Evaluation" in result.stderr
     assert "batch" in result.stderr
     assert result.stderr.count(EVAL_NAME) == 1
@@ -2457,7 +2460,7 @@ def test_agent_learn_eval_cli_run_quiet_exits_one_when_an_evaluation_raises(
     assert exit_code == 1
     streams = capsys.readouterr()
     assert failure in streams.err
-    assert failure not in streams.out
+    assert streams.out.count(failure) == 2  # One failed row per case in the report.
     assert backend.posts == []
 
 

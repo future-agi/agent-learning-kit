@@ -148,6 +148,17 @@ COMMON_PATTERNS: Dict[str, RegexPattern] = {
 }
 
 
+def check_pattern_names(names: List[str]) -> None:
+    """Raise ValueError naming every unknown pre-defined pattern and the valid ones."""
+    unknown = [name for name in names if name not in COMMON_PATTERNS]
+    if unknown:
+        valid = ", ".join(sorted(COMMON_PATTERNS))
+        raise ValueError(
+            f"Unknown regex pattern(s): {', '.join(repr(n) for n in unknown)}; "
+            f"valid patterns: {valid}"
+        )
+
+
 @register_scanner("regex")
 class RegexScanner(BaseScanner):
     """
@@ -207,13 +218,7 @@ class RegexScanner(BaseScanner):
 
         # Add pre-defined patterns
         if patterns:
-            unknown = [name for name in patterns if name not in COMMON_PATTERNS]
-            if unknown:
-                valid = ", ".join(sorted(COMMON_PATTERNS))
-                raise ValueError(
-                    f"Unknown regex pattern(s): {', '.join(repr(n) for n in unknown)}; "
-                    f"valid patterns: {valid}"
-                )
+            check_pattern_names(patterns)
             for name in patterns:
                 self.patterns.append(COMMON_PATTERNS[name])
 

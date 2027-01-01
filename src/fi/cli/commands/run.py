@@ -8,6 +8,7 @@ from enum import Enum
 
 import typer
 from rich.console import Console
+from rich.highlighter import RegexHighlighter
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.text import Text
 
@@ -37,6 +38,12 @@ def _cli_result(row: Optional["EvalResult"]) -> Optional["EvalResult"]:
     if row is not None and row.poll_failure is not None:
         return row.model_copy(update={"output": None})
     return row
+
+
+class _MarkColours(RegexHighlighter):
+    """Colour the mark that starts a progress line; the text after it stays as it is."""
+
+    highlights = [r"^(?P<green>✓)|^(?P<red>✗)"]
 
 
 class ExecutionModeOption(str, Enum):
@@ -301,8 +308,6 @@ def run(
     # Templates whose test cases the evaluator refused to send as one batch.
     # Nothing ran for them, so the run fails instead of passing with no rows.
     unbatchable_templates = []
-    # Templates whose evaluation raised under -q; the run exits non-zero for them.
-    failed_templates = []
 
     def evaluate_in_cloud(template: str, data: Any):
         try:
@@ -387,7 +392,12 @@ def run(
     if not quiet:
         with Progress(
             SpinnerColumn(),
-            TextColumn("{task.description}", style="progress.description", markup=False),
+            TextColumn(
+                "{task.description}",
+                style="progress.description",
+                markup=False,
+                highlighter=_MarkColours(),
+            ),
             console=diagnostics,
         ) as progress:
             for eval_def in evaluations:
@@ -412,7 +422,8 @@ def run(
                 progress.remove_task(task)
     else:
         # No progress display under -q: print each evaluation error to stderr
-        # (stdout may carry the report) and fail the run once all have been tried.
+        # (stdout may carry the report). The report and the saved run get the same
+        # failed rows as without -q, and the run fails once all have been tried.
         errors = Console(stderr=True)
         for eval_def in evaluations:
             refused = len(unbatchable_templates)
@@ -420,12 +431,13 @@ def run(
                 run_evaluation(eval_def)
             except Exception as e:
                 had_evaluation_error = True
-                failed_templates.append(eval_def["template"])
+                _record_failed_evaluation(eval_def, str(e))
                 if len(unbatchable_templates) > refused:
                     continue  # Reported once, in the error panel below.
                 shown_template = terminal_safe(eval_def["template"], multiline=False)
                 errors.print(
-                    Text(f"Error running {shown_template}: {terminal_safe(e)}", style="red")
+                    Text(f"Error running {shown_template}: {terminal_safe(e)}", style="red"),
+                    soft_wrap=True,  # One line per error, whatever the width of a log.
                 )
 
     # Show execution summary in hybrid mode
@@ -470,11 +482,6 @@ def run(
             print_error(message)  # The shared console is print_error's default.
         else:
             print_error(message, console=diagnostics)  # Keep stdout for the report.
-        raise typer.Exit(ExitCode.EVALUATION_ERROR)
-
-    # An evaluation that raised under -q was reported on stderr above; fail the
-    # run so it is not saved or checked as a pass.
-    if failed_templates:
         raise typer.Exit(ExitCode.EVALUATION_ERROR)
 
     # Save run to history

@@ -213,6 +213,7 @@ class Guardrails:
             ScannerAction,
             COMMON_PATTERNS,
         )
+        from fi.evals.guardrails.scanners.regex import check_pattern_names
 
         scanners = []
 
@@ -266,9 +267,8 @@ class Guardrails:
             # RegexScanner per action: each predefined pattern by its own action
             # (e.g. "ssn" blocks), each custom pattern by its configured action.
             predefined: Dict[ScannerAction, List[str]] = {}
+            check_pattern_names(scanner_config.predefined_patterns)
             for name in scanner_config.predefined_patterns:
-                if name not in COMMON_PATTERNS:
-                    raise ValueError(f"Unknown predefined regex pattern: {name!r}")
                 predefined.setdefault(COMMON_PATTERNS[name].action, []).append(name)
             groups: Dict[ScannerAction, List[RegexPattern]] = {action: [] for action in predefined}
             for pattern_config in scanner_config.regex_patterns:

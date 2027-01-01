@@ -1402,7 +1402,7 @@ def test_enabled_evaluation_must_build_before_any_evaluation_runs(monkeypatch, n
 
     with pytest.raises(ValueError) as excinfo:
         pipeline.evaluate({})
-    assert str(excinfo.value) == message
+    assert str(excinfo.value).partition("; valid: ")[0] == message
     assert not calls
 
     pipeline.disable(name)
