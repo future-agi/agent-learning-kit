@@ -44,6 +44,7 @@ import json
 import os
 import pwd
 import selectors
+import signal
 import stat
 import subprocess
 import sys
@@ -87,6 +88,15 @@ _MOST_IDLE = 4
 _NO_NAMESPACE_HINT = (
     "Bundle proofs require working user namespaces. "
     "ALK_HANDLER_ISOLATION=process is only an option for trusted local runs."
+)
+_LOCAL_NO_NAMESPACE_HINT = (
+    "This computer cannot isolate scenario code. If you trust that code, set "
+    "ALK_HANDLER_ISOLATION=process in your shell to run it without a sandbox. "
+    "A .env in an agent's folder cannot set it."
+)
+_PROCESS_MODE_WARNING = (
+    "warning: ALK_HANDLER_ISOLATION=process: handler, setup, ready and check code runs without "
+    "a sandbox. It can read your files and use the network. Use it only for code you trust."
 )
 
 
@@ -136,12 +146,74 @@ def proving_bundle():
 @contextlib.contextmanager
 def trusted_local_run():
     """Mark a trusted local CLI entrypoint so explicit `ALK_HANDLER_ISOLATION=process` is honored
-    when hosted isolation (`ALK_PROCESS_ISOLATION=required` / `PER_USER`) is not enabled."""
+    when hosted isolation (`ALK_PROCESS_ISOLATION=required` / `PER_USER`) is not enabled.
+
+    Only a command a person starts on their own computer may enter it. Code that a server also
+    calls with somebody else's source must not."""
     token = trusted_local.set(True)
     try:
         yield
     finally:
         trusted_local.reset(token)
+
+
+@contextlib.contextmanager
+def own_code_run():
+    """`trusted_local_run` for a command that takes a person's own agent or environment: it says
+    what choosing `process` gives up."""
+    with trusted_local_run():
+        if _allow_local_process_mode():
+            print(_PROCESS_MODE_WARNING, file=sys.stderr, flush=True)
+        yield
+
+
+def require_isolation() -> None:
+    """Raise `HandlerHostError` when this run's scenario code could not start, so that a run can
+    stop before it pays for a model. `in-process` is for test suites, which have no namespace."""
+    if _allow_local_process_mode() or isolation_mode() is None:
+        return
+    command = namespace_command([sys.executable, "-I", "-c", "pass"])
+    # When the kernel refuses the namespace, `unshare` can exit and leave the process it forked to
+    # map the ids, which keeps every stream it was given open. So nothing here waits on a pipe, and
+    # the whole group is ended.
+    with tempfile.TemporaryFile() as output:
+        try:
+            probe = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=output,
+                env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+                cwd="/",
+                start_new_session=True,
+            )
+        except OSError as exc:
+            raise HandlerHostError(
+                f"could not start the isolated handler process (namespace): {exc}; "
+                f"{_no_namespace_hint()}"
+            ) from exc
+        try:
+            failed = probe.wait(DEFAULT_TIMEOUT_SECONDS) != 0
+        except subprocess.TimeoutExpired:
+            failed = True
+        finally:
+            with contextlib.suppress(OSError):
+                os.killpg(probe.pid, signal.SIGKILL)
+        if failed:
+            output.seek(0)
+            said = output.read().decode("utf-8", "replace")[-600:].strip()
+            raise HandlerHostError(
+                "the isolated handler process (namespace) "
+                + ("did not start" if probe.returncode is None else "exited")
+                + (f"; {said}" if said else "")
+                + f"; {_no_namespace_hint()}"
+            )
+
+
+def _no_namespace_hint() -> str:
+    if trusted_local.get() and not _hosted_isolation_required():
+        return _LOCAL_NO_NAMESPACE_HINT
+    return _NO_NAMESPACE_HINT
 
 
 def _hosted_isolation_required() -> bool:
@@ -284,7 +356,7 @@ def _subordinate_id(ranges: Path) -> int:
         lines = ranges.read_text(encoding="utf-8").splitlines()
     except OSError as exc:
         raise HandlerHostError(
-            f"could not read {ranges}: {exc}; {_NO_NAMESPACE_HINT}"
+            f"could not read {ranges}: {exc}; {_no_namespace_hint()}"
         ) from exc
     for line in lines:
         owner, _, rest = line.strip().partition(":")
@@ -293,7 +365,7 @@ def _subordinate_id(ranges: Path) -> int:
             return int(start)
     raise HandlerHostError(
         f"user {uid} has no range in {ranges}, so it cannot isolate handlers; "
-        f"{_NO_NAMESPACE_HINT}"
+        f"{_no_namespace_hint()}"
     )
 
 
@@ -434,7 +506,7 @@ class _Child:
         except OSError as exc:
             raise HandlerHostError(
                 f"could not start the isolated handler process ({mode}): {exc}"
-                + (f"; {_NO_NAMESPACE_HINT}" if mode == "namespace" else "")
+                + (f"; {_no_namespace_hint()}" if mode == "namespace" else "")
             ) from exc
         self.selector = selectors.DefaultSelector()
         self.selector.register(self.process.stdout, selectors.EVENT_READ)
@@ -497,7 +569,7 @@ class _Child:
             + (f"; {stderr.strip()}" if stderr.strip() else "")
             # `unshare` starts on a host that then refuses the namespace (a restricted kernel, a
             # container's seccomp profile) and exits; its stderr alone does not say what to set.
-            + (f"; {_NO_NAMESPACE_HINT}" if self.mode == "namespace" else "")
+            + (f"; {_no_namespace_hint()}" if self.mode == "namespace" else "")
         )
 
     def close(self) -> None:

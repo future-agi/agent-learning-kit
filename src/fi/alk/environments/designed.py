@@ -39,6 +39,7 @@ from fi.alk.harness.releases import (
     seal_suite_release,
     world_tool_specs,
 )
+from fi.alk.harness.world.handler_host import own_code_run, trusted_local_run
 from fi.alk.harness.world.runtime import GeneratedWorld
 from fi.alk.harness.world.snapshot import save
 
@@ -218,15 +219,17 @@ def main(here: Path, argv: list[str] | None = None) -> int:
     out = Path(args.out)
     if out.exists() and any(out.iterdir()):
         parser.error(f"{out} is not empty")
+    packaged = here.resolve().parent == Path(__file__).resolve().parent
     try:
-        environment = build_environment(here, out / "environment")
-        suite_digest = build_suite(
-            here,
-            out / "suite",
-            out / "environment",
-            postgres_dsn=args.postgres_dsn,
-            trusted_source=here.resolve().parent == Path(__file__).resolve().parent,
-        )
+        with trusted_local_run() if packaged else own_code_run():
+            environment = build_environment(here, out / "environment")
+            suite_digest = build_suite(
+                here,
+                out / "suite",
+                out / "environment",
+                postgres_dsn=args.postgres_dsn,
+                trusted_source=packaged,
+            )
     except ReleaseError as exc:
         print(json.dumps({"error": exc.code, "detail": exc.detail}), file=sys.stderr)
         return 1

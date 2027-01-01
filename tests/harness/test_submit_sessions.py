@@ -53,6 +53,7 @@ def test_local_certified_run_records_digest(auto_args, monkeypatch):
             'schema_version': 'futureagi.environment-bundle.v2', 'digest': 'sha256:' + 'b' * 64}))
         return status_for(job)
     monkeypatch.setattr(HarnessExecutor, 'run', execute)
+    monkeypatch.setenv('ALK_HANDLER_ISOLATION', 'process')
     assert asyncio.run(cli._auto(auto_args)) == 0
     record = json.loads((Path(auto_args.out) / 'session.json').read_text())
     assert record['where'] == 'local' and record['bundle_digest'] == 'sha256:' + 'b' * 64
